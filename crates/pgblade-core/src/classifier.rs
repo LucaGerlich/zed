@@ -231,23 +231,42 @@ pub enum TransactionEffect {
     EndOnSuccess,
     /// Rolls back to a savepoint: the transaction stays open, and is usable again after it.
     RollbackToSavepoint,
+    /// `COMMIT AND CHAIN` / `ROLLBACK AND CHAIN`: the transaction ends and a new one starts
+    /// at once, so the session stays in a transaction.
+    Chain,
 }
 
 pub fn transaction_effect(sql: &str) -> TransactionEffect {
-    let words = leading_words(sql, 3);
+    let words = leading_words(sql, 5);
     let word = |index: usize| words.get(index).map(String::as_str);
     match word(0) {
         Some("BEGIN" | "START") => TransactionEffect::Begin,
         Some("ROLLBACK") if rollback_targets_savepoint(word(1), word(2)) => {
             TransactionEffect::RollbackToSavepoint
         }
-        Some("COMMIT" | "END" | "ABORT" | "ROLLBACK") => match word(1) {
-            Some("TO" | "PREPARED") => TransactionEffect::None,
-            Some("AND") if word(2) != Some("NO") => TransactionEffect::None,
-            _ => TransactionEffect::End,
-        },
+        Some("COMMIT" | "END" | "ABORT" | "ROLLBACK") => end_effect(&words),
         Some("PREPARE") if word(1) == Some("TRANSACTION") => TransactionEffect::EndOnSuccess,
         _ => TransactionEffect::None,
+    }
+}
+
+/// The effect of `COMMIT|END|ABORT|ROLLBACK [WORK|TRANSACTION] [AND [NO] CHAIN]`. Words are
+/// the statement's leading words, upper-cased.
+fn end_effect(words: &[String]) -> TransactionEffect {
+    let mut index = 1;
+    if matches!(
+        words.get(index).map(String::as_str),
+        Some("WORK" | "TRANSACTION")
+    ) {
+        index += 1;
+    }
+    match words.get(index).map(String::as_str) {
+        Some("TO" | "PREPARED") => TransactionEffect::None,
+        Some("AND") => match words.get(index + 1).map(String::as_str) {
+            Some("CHAIN") => TransactionEffect::Chain,
+            _ => TransactionEffect::End,
+        },
+        _ => TransactionEffect::End,
     }
 }
 
@@ -303,7 +322,7 @@ fn reindex_command(tokens: &[Token]) -> Option<String> {
                     break;
                 }
                 token if token_word(token).as_deref() == Some("CONCURRENTLY") => {
-                    concurrently = true;
+                    concurrently = !option_is_disabled(tokens.get(position + 1));
                 }
                 _ => {}
             }
@@ -317,6 +336,15 @@ fn reindex_command(tokens: &[Token]) -> Option<String> {
         "DATABASE" | "SYSTEM" => Some(format!("REINDEX {kind}")),
         "INDEX" | "TABLE" | "SCHEMA" if concurrently => Some("REINDEX CONCURRENTLY".to_string()),
         _ => None,
+    }
+}
+
+/// `CONCURRENTLY` alone or with `true`, `on` or `1` is on; `false`, `off` or `0` turn it off.
+fn option_is_disabled(value: Option<&Token>) -> bool {
+    match value {
+        Some(Token::Number(number, _)) => number == "0",
+        Some(token) => matches!(token_word(token).as_deref(), Some("FALSE" | "OFF")),
+        None => false,
     }
 }
 
@@ -590,9 +618,14 @@ mod tests {
         );
         assert_eq!(transaction_effect("ROLLBACK PREPARED 'x'"), None);
         assert_eq!(transaction_effect("COMMIT PREPARED 'x'"), None);
-        assert_eq!(transaction_effect("ROLLBACK PREPARED 'x'"), None);
-        assert_eq!(transaction_effect("COMMIT AND CHAIN"), None);
         assert_eq!(transaction_effect("COMMIT AND NO CHAIN"), End);
+        assert_eq!(transaction_effect("ROLLBACK AND NO CHAIN"), End);
+        assert_eq!(transaction_effect("COMMIT AND CHAIN"), Chain);
+        assert_eq!(transaction_effect("ROLLBACK AND CHAIN"), Chain);
+        assert_eq!(transaction_effect("COMMIT WORK AND CHAIN"), Chain);
+        assert_eq!(transaction_effect("ROLLBACK TRANSACTION AND CHAIN"), Chain);
+        assert_eq!(transaction_effect("COMMIT WORK"), End);
+        assert_eq!(transaction_effect("ROLLBACK"), End);
         assert_eq!(transaction_effect("PREPARE TRANSACTION 'x'"), EndOnSuccess);
         assert_eq!(transaction_effect("PREPARE stmt AS SELECT 1"), None);
         assert_eq!(transaction_effect("SELECT 1"), None);
@@ -786,6 +819,22 @@ mod tests {
         assert_eq!(
             non_transactional_command("REINDEX SYSTEM").as_deref(),
             Some("REINDEX SYSTEM")
+        );
+        assert_eq!(
+            non_transactional_command("REINDEX (CONCURRENTLY true) TABLE t").as_deref(),
+            Some("REINDEX CONCURRENTLY")
+        );
+        assert_eq!(
+            non_transactional_command("REINDEX (CONCURRENTLY false) TABLE t"),
+            None
+        );
+        assert_eq!(
+            non_transactional_command("REINDEX (CONCURRENTLY off) INDEX i"),
+            None
+        );
+        assert_eq!(
+            non_transactional_command("REINDEX (CONCURRENTLY 0) TABLE t"),
+            None
         );
         assert_eq!(non_transactional_command("REINDEX TABLE database"), None);
         assert_eq!(non_transactional_command("REINDEX TABLE t"), None);

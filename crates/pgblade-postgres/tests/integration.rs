@@ -2580,3 +2580,58 @@ fn rollback_to_savepoint_clears_the_aborted_state_and_commit_persists() {
     assert!(!session.in_transaction());
     assert_eq!(count_rows(&runtime, &table), 1);
 }
+
+#[test]
+fn chained_commit_and_rollback_keep_a_transaction_open() {
+    let runtime = test_runtime();
+    if !require_test_db(&runtime) {
+        return;
+    }
+    let session = manual_session(&runtime);
+    let table = unique_table("t_manual_chain");
+    let _scratch = ScratchTable {
+        runtime: runtime.clone(),
+        name: table.clone(),
+    };
+    create_scratch_table(&runtime, &table);
+    runtime.block_on(async {
+        session.execute_user("BEGIN", 500).await.unwrap();
+        session
+            .execute_user(&format!("INSERT INTO {table} VALUES (1)"), 500)
+            .await
+            .unwrap();
+        assert!(session.execute_user("SELECT 1/0", 500).await.is_err());
+        assert!(session.transaction_aborted());
+
+        // The server turns the failed commit into a rollback and starts the chained transaction
+        let refused = session
+            .execute_user("COMMIT AND CHAIN", 500)
+            .await
+            .unwrap_err();
+        assert!(
+            refused.to_string().contains("nothing was committed"),
+            "unexpected message: {refused}"
+        );
+        assert!(session.in_transaction());
+        assert!(!session.transaction_aborted());
+
+        session
+            .execute_user(&format!("INSERT INTO {table} VALUES (2)"), 500)
+            .await
+            .unwrap();
+        session
+            .execute_user("ROLLBACK AND CHAIN", 500)
+            .await
+            .unwrap();
+        assert!(session.in_transaction());
+        assert!(!session.transaction_aborted());
+
+        session
+            .execute_user(&format!("INSERT INTO {table} VALUES (3)"), 500)
+            .await
+            .unwrap();
+    });
+    runtime.block_on(session.commit()).unwrap();
+    assert!(!session.in_transaction());
+    assert_eq!(count_rows(&runtime, &table), 1);
+}

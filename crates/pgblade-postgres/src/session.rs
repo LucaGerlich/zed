@@ -146,6 +146,10 @@ impl UserConnection {
             && self.transaction_failed_on_server().await?
         {
             self.roll_back_failed_transaction().await;
+            // A chained commit still leaves the session in a new transaction
+            if matches!(transaction_effect(sql), TransactionEffect::Chain) {
+                self.open_user_transaction().await?;
+            }
             return Err(failed_transaction_error());
         }
 
@@ -643,7 +647,7 @@ impl UserConnection {
             TransactionEffect::Begin if succeeded => self.set_in_transaction(true),
             TransactionEffect::End => self.set_in_transaction(false),
             TransactionEffect::EndOnSuccess if succeeded => self.set_in_transaction(false),
-            TransactionEffect::RollbackToSavepoint if succeeded => {
+            TransactionEffect::RollbackToSavepoint | TransactionEffect::Chain if succeeded => {
                 self.transaction_failed.store(false, Ordering::SeqCst)
             }
             _ => {}
