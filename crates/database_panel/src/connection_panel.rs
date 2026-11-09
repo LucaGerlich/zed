@@ -29,7 +29,8 @@ use pgblade_postgres::PostgresDriver;
 use crate::ResultPanel;
 use crate::SqlCompletionProvider;
 use crate::connection_form::{
-    TargetFields, parse_connection_url, ssl_mode_uses_root_cert, validate_target,
+    SaveIdentity, TargetFields, parse_connection_url, parse_port, resolve_save_identity,
+    ssl_mode_uses_root_cert, stored_root_cert, validate_target,
 };
 use crate::connection_picker::ConnectionChoice;
 use crate::connection_registry::ConnectionRegistry;
@@ -334,18 +335,6 @@ fn legacy_password_migrations(
 
 const DEFAULT_SSH_PORT: u16 = 22;
 
-/// Reads a port field. An empty field means the default. Anything else must be a
-/// valid port, so a typo is reported instead of connecting to the default port.
-fn parse_port(text: &str, default: u16) -> Result<u16, String> {
-    let trimmed = text.trim();
-    if trimmed.is_empty() {
-        return Ok(default);
-    }
-    trimmed
-        .parse()
-        .map_err(|_| format!("'{trimmed}' is not a valid port number"))
-}
-
 /// Storage and the database runtime, opened before the panel is created so a
 /// failure can be shown to the user instead of crashing the workspace.
 pub struct PanelServices {
@@ -515,6 +504,7 @@ impl ConnectionPanel {
 
         let url_editor = cx.new(|cx| {
             let mut editor = Editor::single_line(window, cx);
+            editor.set_masked(true, cx);
             editor.set_placeholder_text(
                 "postgres://user:password@host:5432/db?sslmode=require",
                 window,
@@ -750,17 +740,16 @@ impl ConnectionPanel {
             }
         };
 
-        let existing_id = self.editing_connection_id;
+        let editing_id = self.editing_connection_id;
         let host = host.trim().to_string();
         let database = database.trim().to_string();
         let name = match name.trim() {
             "" => format!("{database}@{host}"),
             trimmed => trimmed.to_string(),
         };
-        let root_cert_path = ssl_root_cert.trim();
 
         let profile = ConnectionProfile {
-            id: existing_id.unwrap_or_default(),
+            id: ConnectionId::new(),
             name,
             host,
             port,
@@ -768,20 +757,24 @@ impl ConnectionPanel {
             username: username.trim().to_string(),
             environment: self.form_environment,
             ssl_mode: self.form_ssl_mode,
-            ssl_root_cert: (!root_cert_path.is_empty()).then(|| root_cert_path.to_string()),
+            ssl_root_cert: stored_root_cert(self.form_ssl_mode, &ssl_root_cert),
             read_only_default: self.form_read_only,
             ssh,
         };
 
-        // Only a brand-new connection may reuse an existing profile with the same target.
-        // Edits and copies keep their own id, so they never overwrite another profile.
-        let profile = if existing_id.is_none() && !self.form_is_copy {
+        // Only a new connection is checked against existing profiles
+        let same_target_name = if editing_id.is_none() && !self.form_is_copy {
             match self.storage.find_duplicate(&profile) {
-                Ok(Some(existing_id)) => ConnectionProfile {
-                    id: existing_id,
-                    ..profile
-                },
-                Ok(None) => profile,
+                Ok(Some(existing_id)) => Some(
+                    self.saved_connections
+                        .iter()
+                        .find(|saved| saved.id == existing_id)
+                        .map_or_else(
+                            || "another connection".to_string(),
+                            |saved| saved.name.clone(),
+                        ),
+                ),
+                Ok(None) => None,
                 Err(error) => {
                     self.report_error(
                         format!("Could not check for existing connections: {error}"),
@@ -791,7 +784,23 @@ impl ConnectionPanel {
                 }
             }
         } else {
-            profile
+            None
+        };
+        let identity =
+            match resolve_save_identity(editing_id, self.form_is_copy, same_target_name.as_deref())
+            {
+                Ok(identity) => identity,
+                Err(message) => {
+                    self.report_error(message, cx);
+                    return;
+                }
+            };
+        let profile = ConnectionProfile {
+            id: match identity {
+                SaveIdentity::Edit(id) => id,
+                SaveIdentity::Duplicate | SaveIdentity::New => profile.id,
+            },
+            ..profile
         };
 
         if let Err(error) = self.storage.save_connection(&profile) {
@@ -803,12 +812,18 @@ impl ConnectionPanel {
         self.form_is_copy = false;
         self.reload_saved_connections(cx);
 
-        // An empty password on an edit keeps the keychain entry as it is
-        if existing_id.is_some() && password.is_empty() {
-            self.show_form = false;
-            self.connect_with_stored_password(profile, window, cx);
-        } else {
-            self.store_password_and_connect(profile, password, cx);
+        match (identity, password.is_empty()) {
+            // An empty password on an edit keeps the keychain entry as it is
+            (SaveIdentity::Edit(_), true) => {
+                self.show_form = false;
+                self.connect_with_stored_password(profile, window, cx);
+            }
+            // A copy with no password writes no keychain entry; the empty value is connected as is
+            (SaveIdentity::Duplicate, true) => {
+                self.show_form = false;
+                self.connect(profile, String::new(), cx);
+            }
+            _ => self.store_password_and_connect(profile, password, cx),
         }
     }
 
@@ -953,8 +968,15 @@ impl ConnectionPanel {
             }
         };
 
+        // An empty password on an edit means the keychain copy, as it does on save
+        let stored_credentials_url = self
+            .editing_connection_id
+            .filter(|_| password.is_empty())
+            .map(|id| id.credentials_url());
+        let provider = zed_credentials_provider::global(cx);
+
         let profile = ConnectionProfile {
-            id: pgblade_core::connection::ConnectionId::new(),
+            id: ConnectionId::new(),
             name: "test".to_string(),
             host,
             port,
@@ -962,7 +984,7 @@ impl ConnectionPanel {
             username,
             environment: self.form_environment,
             ssl_mode: self.form_ssl_mode,
-            ssl_root_cert: Some(ssl_root_cert.trim().to_string()).filter(|path| !path.is_empty()),
+            ssl_root_cert: stored_root_cert(self.form_ssl_mode, &ssl_root_cert),
             read_only_default: false,
             ssh: SshConfig::default(),
         };
@@ -974,6 +996,30 @@ impl ConnectionPanel {
         cx.notify();
 
         cx.spawn(async move |this, cx| {
+            let resolved_password = match stored_credentials_url {
+                Some(credentials_url) if password.is_empty() => provider
+                    .read_credentials(&credentials_url, cx)
+                    .await
+                    .and_then(|stored| match stored {
+                        Some((_, bytes)) => String::from_utf8(bytes).map_err(anyhow::Error::from),
+                        None => Ok(String::new()),
+                    }),
+                _ => Ok(password),
+            };
+            let password = match resolved_password {
+                Ok(password) => password,
+                Err(error) => {
+                    this.update(cx, |panel, cx| {
+                        panel.error_message = Some(format!(
+                            "Could not read the password from the keychain: {error}"
+                        ));
+                        cx.notify();
+                    })
+                    .ok();
+                    return;
+                }
+            };
+
             let result = runtime
                 .spawn(async move { driver.connect(&profile, &password).await })
                 .await;

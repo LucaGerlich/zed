@@ -1,7 +1,7 @@
-use pgblade_core::connection::SslMode;
+use pgblade_core::connection::{ConnectionId, SslMode};
 
-const DEFAULT_POSTGRES_PORT: u16 = 5432;
-const INVALID_PERCENT_ENCODING: &str = "URL contains invalid percent-encoding";
+pub const DEFAULT_POSTGRES_PORT: u16 = 5432;
+const PORT_RANGE_MESSAGE: &str = "Port must be a number between 1 and 65535";
 
 /// Connection components parsed from a postgres:// or postgresql:// URL.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -25,9 +25,22 @@ pub struct TargetFields<'a> {
     pub ssl_root_cert: &'a str,
 }
 
-/// Parses a connection URL. A missing `sslmode` defaults to prefer, matching libpq.
-/// The `@` split uses the last occurrence so an unencoded `@` in the password still
-/// resolves to the host separator.
+/// How a saved form relates to the profiles that already exist.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SaveIdentity {
+    /// Editing a profile keeps its id.
+    Edit(ConnectionId),
+    /// A duplicate is an explicit copy, so it may share a target with its original.
+    Duplicate,
+    /// A brand-new profile.
+    New,
+}
+
+/// Parses a connection URL. Errors name the field that failed and never echo the input,
+/// so a password inside the URL cannot leak through an error message or log line.
+///
+/// The first `/` ends the authority, so `?` and `@` inside the password are safe: the
+/// userinfo runs to the last `@` in the authority. A missing `sslmode` defaults to prefer, as in libpq.
 pub fn parse_connection_url(input: &str) -> Result<ConnectionUrl, String> {
     let trimmed = input.trim();
     let rest = trimmed
@@ -35,10 +48,24 @@ pub fn parse_connection_url(input: &str) -> Result<ConnectionUrl, String> {
         .or_else(|| trimmed.strip_prefix("postgresql://"))
         .ok_or("URL must start with postgres:// or postgresql://")?;
 
-    let (main, query) = rest.split_once('?').unwrap_or((rest, ""));
-    let (userinfo, host_and_path) = main.rsplit_once('@').unwrap_or(("", main));
+    let (authority, path_and_query) = match rest.find('/') {
+        Some(index) => (&rest[..index], &rest[index + 1..]),
+        None => (rest, ""),
+    };
+    let (userinfo, host_and_query) = authority.rsplit_once('@').unwrap_or(("", authority));
+    let (host_port, authority_query) = host_and_query
+        .split_once('?')
+        .unwrap_or((host_and_query, ""));
+    let (database, path_query) = path_and_query
+        .split_once('?')
+        .unwrap_or((path_and_query, ""));
+    let query = if path_query.is_empty() {
+        authority_query
+    } else {
+        path_query
+    };
+
     let (username, password) = userinfo.split_once(':').unwrap_or((userinfo, ""));
-    let (host_port, database) = host_and_path.split_once('/').unwrap_or((host_and_path, ""));
     let (host, port) = split_host_and_port(host_port)?;
 
     let mut ssl_mode = SslMode::Prefer;
@@ -46,27 +73,43 @@ pub fn parse_connection_url(input: &str) -> Result<ConnectionUrl, String> {
     for pair in query.split('&').filter(|pair| !pair.is_empty()) {
         let (key, value) = pair.split_once('=').unwrap_or((pair, ""));
         match key {
-            "sslmode" => ssl_mode = parse_ssl_mode(&percent_decode(value)?)?,
-            "sslrootcert" => ssl_root_cert = percent_decode(value)?,
+            "sslmode" => ssl_mode = parse_ssl_mode(&percent_decode(value, "sslmode")?)?,
+            "sslrootcert" => ssl_root_cert = percent_decode(value, "sslrootcert")?,
             _ => {}
         }
     }
 
     Ok(ConnectionUrl {
-        host: percent_decode(host)?,
+        host: percent_decode(host, "host")?,
         port,
-        database: percent_decode(database)?,
-        username: percent_decode(username)?,
-        password: percent_decode(password)?,
+        database: percent_decode(database, "database")?,
+        username: percent_decode(username, "username")?,
+        password: percent_decode(password, "password")?,
         ssl_mode,
         ssl_root_cert,
     })
 }
 
+/// Parses a port field. Empty means `default`; anything else must be a number from 1 to 65535.
+pub fn parse_port(text: &str, default: u16) -> Result<u16, String> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return Ok(default);
+    }
+    match trimmed.parse::<u16>() {
+        Ok(port) if port != 0 => Ok(port),
+        _ => Err(PORT_RANGE_MESSAGE.to_string()),
+    }
+}
+
 /// Checks the target fields of the connection form and returns the parsed port.
 pub fn validate_target(fields: &TargetFields<'_>) -> Result<u16, String> {
-    if fields.host.trim().is_empty() {
+    let host = fields.host.trim();
+    if host.is_empty() {
         return Err("Host is required".to_string());
+    }
+    if host.contains(',') {
+        return Err("Multiple hosts are not supported".to_string());
     }
     if fields.database.trim().is_empty() {
         return Err("Database is required".to_string());
@@ -74,7 +117,7 @@ pub fn validate_target(fields: &TargetFields<'_>) -> Result<u16, String> {
     if fields.username.trim().is_empty() {
         return Err("Username is required".to_string());
     }
-    let port = parse_port(fields.port)?;
+    let port = parse_port(fields.port, DEFAULT_POSTGRES_PORT)?;
     if fields.ssl_mode == SslMode::VerifyCa && fields.ssl_root_cert.trim().is_empty() {
         return Err("Verify CA requires a root certificate".to_string());
     }
@@ -89,41 +132,54 @@ pub fn ssl_mode_uses_root_cert(ssl_mode: SslMode) -> bool {
     )
 }
 
-fn parse_port(text: &str) -> Result<u16, String> {
+/// The root certificate path to store. A path is kept only for modes that read it, so a
+/// profile never carries a path that has no effect.
+pub fn stored_root_cert(ssl_mode: SslMode, text: &str) -> Option<String> {
     let trimmed = text.trim();
-    if trimmed.is_empty() {
-        return Ok(DEFAULT_POSTGRES_PORT);
+    (ssl_mode_uses_root_cert(ssl_mode) && !trimmed.is_empty()).then(|| trimmed.to_string())
+}
+
+/// Decides what a save means for the profile list. Edits keep their own id. Duplicates and
+/// new connections never overwrite another profile; a new connection that targets an existing
+/// server and database is rejected instead.
+pub fn resolve_save_identity(
+    editing: Option<ConnectionId>,
+    is_duplicate: bool,
+    same_target_name: Option<&str>,
+) -> Result<SaveIdentity, String> {
+    if let Some(id) = editing {
+        return Ok(SaveIdentity::Edit(id));
     }
-    match trimmed.parse::<u16>() {
-        Ok(port) if port != 0 => Ok(port),
-        _ => Err("Port must be a number between 1 and 65535".to_string()),
+    if is_duplicate {
+        return Ok(SaveIdentity::Duplicate);
+    }
+    match same_target_name {
+        Some(name) => Err(format!(
+            "A connection to this server and database already exists: '{name}' — edit it or use Duplicate"
+        )),
+        None => Ok(SaveIdentity::New),
     }
 }
 
 fn split_host_and_port(host_port: &str) -> Result<(&str, u16), String> {
+    if host_port.contains(',') {
+        return Err("Multiple hosts are not supported".to_string());
+    }
     let (host, port_text) = if let Some(bracketed) = host_port.strip_prefix('[') {
         let (address, after_bracket) = bracketed
             .split_once(']')
-            .ok_or("IPv6 host in URL is missing ']'")?;
+            .ok_or("URL IPv6 host is missing ']'")?;
         let port_text = match after_bracket {
             "" => "",
             _ => after_bracket
                 .strip_prefix(':')
-                .ok_or("unexpected text after IPv6 host in URL")?,
+                .ok_or("URL host has unexpected text after ']'")?,
         };
         (address, port_text)
     } else {
         host_port.split_once(':').unwrap_or((host_port, ""))
     };
-
-    let port = if port_text.is_empty() {
-        DEFAULT_POSTGRES_PORT
-    } else {
-        port_text
-            .parse::<u16>()
-            .map_err(|_| format!("'{port_text}' is not a valid port number in URL"))?
-    };
-    Ok((host, port))
+    Ok((host, parse_port(port_text, DEFAULT_POSTGRES_PORT)?))
 }
 
 fn parse_ssl_mode(value: &str) -> Result<SslMode, String> {
@@ -133,26 +189,26 @@ fn parse_ssl_mode(value: &str) -> Result<SslMode, String> {
         "require" => Ok(SslMode::Require),
         "verify-ca" => Ok(SslMode::VerifyCa),
         "verify-full" => Ok(SslMode::VerifyFull),
-        other => Err(format!(
-            "sslmode '{other}' is not supported; use disable, prefer, require, verify-ca or verify-full"
-        )),
+        _ => Err(
+            "URL sslmode is not supported; use disable, prefer, require, verify-ca or verify-full"
+                .to_string(),
+        ),
     }
 }
 
-fn percent_decode(input: &str) -> Result<String, String> {
+fn percent_decode(input: &str, field: &str) -> Result<String, String> {
+    let invalid = || format!("URL {field} contains invalid percent-encoding");
     let bytes = input.as_bytes();
     let mut decoded = Vec::with_capacity(bytes.len());
     let mut index = 0;
     while index < bytes.len() {
         if bytes[index] == b'%' {
-            let digits = bytes
-                .get(index + 1..index + 3)
-                .ok_or(INVALID_PERCENT_ENCODING)?;
-            let text = std::str::from_utf8(digits).map_err(|_| INVALID_PERCENT_ENCODING)?;
+            let digits = bytes.get(index + 1..index + 3).ok_or_else(invalid)?;
+            let text = std::str::from_utf8(digits).map_err(|_| invalid())?;
             if !text.bytes().all(|byte| byte.is_ascii_hexdigit()) {
-                return Err(INVALID_PERCENT_ENCODING.to_string());
+                return Err(invalid());
             }
-            let byte = u8::from_str_radix(text, 16).map_err(|_| INVALID_PERCENT_ENCODING)?;
+            let byte = u8::from_str_radix(text, 16).map_err(|_| invalid())?;
             decoded.push(byte);
             index += 3;
         } else {
@@ -160,7 +216,7 @@ fn percent_decode(input: &str) -> Result<String, String> {
             index += 1;
         }
     }
-    String::from_utf8(decoded).map_err(|_| "URL contains invalid UTF-8".to_string())
+    String::from_utf8(decoded).map_err(|_| format!("URL {field} is not valid UTF-8"))
 }
 
 #[cfg(test)]
@@ -221,10 +277,62 @@ mod tests {
     }
 
     #[test]
+    fn question_mark_in_password_is_not_a_query_separator() {
+        let parsed = parse_connection_url("postgres://u:ab?cd@host/db").unwrap();
+        assert_eq!(parsed.password, "ab?cd");
+        assert_eq!(parsed.host, "host");
+        assert_eq!(parsed.port, 5432);
+        assert_eq!(parsed.database, "db");
+    }
+
+    #[test]
+    fn errors_name_the_field_and_never_echo_input() {
+        let port = parse_connection_url("postgres://u:sekret?x@host:bad/db").unwrap_err();
+        assert_eq!(port, "Port must be a number between 1 and 65535");
+
+        let sslmode = parse_connection_url("postgres://u@h/d?sslmode=allow").unwrap_err();
+        assert!(sslmode.starts_with("URL sslmode is not supported"));
+        assert!(!sslmode.contains("allow"));
+
+        let encoding = parse_connection_url("postgres://u:p%zz@h/d").unwrap_err();
+        assert_eq!(encoding, "URL password contains invalid percent-encoding");
+        assert!(!encoding.contains("p%zz"));
+    }
+
+    #[test]
     fn parses_ipv6_host_in_brackets() {
         let parsed = parse_connection_url("postgres://u@[::1]:5433/db").unwrap();
         assert_eq!(parsed.host, "::1");
         assert_eq!(parsed.port, 5433);
+    }
+
+    #[test]
+    fn rejects_unclosed_ipv6_bracket() {
+        let error = parse_connection_url("postgres://u@[::1/db").unwrap_err();
+        assert_eq!(error, "URL IPv6 host is missing ']'");
+    }
+
+    #[test]
+    fn rejects_text_after_ipv6_bracket() {
+        let error = parse_connection_url("postgres://u@[::1]x/db").unwrap_err();
+        assert_eq!(error, "URL host has unexpected text after ']'");
+    }
+
+    #[test]
+    fn rejects_multiple_hosts_in_url() {
+        let error = parse_connection_url("postgres://u@h1:5432,h2:5433/db").unwrap_err();
+        assert_eq!(error, "Multiple hosts are not supported");
+    }
+
+    #[test]
+    fn empty_host_in_url_is_rejected_by_validation() {
+        let parsed = parse_connection_url("postgres://u@:5432/db").unwrap();
+        assert_eq!(parsed.host, "");
+        let fields = target(&parsed.host, "5432", "db", "u", SslMode::Prefer, "");
+        assert_eq!(
+            validate_target(&fields),
+            Err("Host is required".to_string())
+        );
     }
 
     #[test]
@@ -254,12 +362,6 @@ mod tests {
     }
 
     #[test]
-    fn rejects_unknown_sslmode() {
-        let error = parse_connection_url("postgres://u@h/d?sslmode=allow").unwrap_err();
-        assert!(error.contains("'allow' is not supported"));
-    }
-
-    #[test]
     fn rejects_other_schemes() {
         assert!(parse_connection_url("mysql://u@h/d").is_err());
     }
@@ -267,12 +369,6 @@ mod tests {
     #[test]
     fn rejects_invalid_port_in_url() {
         assert!(parse_connection_url("postgres://u@h:notaport/d").is_err());
-    }
-
-    #[test]
-    fn rejects_malformed_percent_encoding() {
-        assert!(parse_connection_url("postgres://u:p%zz@h/d").is_err());
-        assert!(parse_connection_url("postgres://u:p%4@h/d").is_err());
     }
 
     #[test]
@@ -313,6 +409,15 @@ mod tests {
     }
 
     #[test]
+    fn rejects_multiple_hosts_in_form() {
+        let fields = target("a,b", "5432", "shop", "postgres", SslMode::Disable, "");
+        assert_eq!(
+            validate_target(&fields),
+            Err("Multiple hosts are not supported".to_string())
+        );
+    }
+
+    #[test]
     fn rejects_out_of_range_and_non_numeric_ports() {
         for port in ["0", "65536", "-1", "http"] {
             let fields = target("localhost", port, "shop", "postgres", SslMode::Disable, "");
@@ -326,17 +431,9 @@ mod tests {
 
     #[test]
     fn accepts_port_boundaries() {
-        let low = target("localhost", "1", "shop", "postgres", SslMode::Disable, "");
-        let high = target(
-            "localhost",
-            "65535",
-            "shop",
-            "postgres",
-            SslMode::Disable,
-            "",
-        );
-        assert_eq!(validate_target(&low), Ok(1));
-        assert_eq!(validate_target(&high), Ok(65535));
+        assert_eq!(parse_port("1", 22), Ok(1));
+        assert_eq!(parse_port("65535", 22), Ok(65535));
+        assert_eq!(parse_port("", 22), Ok(22));
     }
 
     #[test]
@@ -366,5 +463,50 @@ mod tests {
         assert!(ssl_mode_uses_root_cert(SslMode::Require));
         assert!(ssl_mode_uses_root_cert(SslMode::VerifyCa));
         assert!(ssl_mode_uses_root_cert(SslMode::VerifyFull));
+    }
+
+    #[test]
+    fn stored_root_cert_is_dropped_for_modes_that_ignore_it() {
+        assert_eq!(stored_root_cert(SslMode::Prefer, "/etc/ca.pem"), None);
+        assert_eq!(stored_root_cert(SslMode::Disable, "/etc/ca.pem"), None);
+        assert_eq!(
+            stored_root_cert(SslMode::Require, " /etc/ca.pem "),
+            Some("/etc/ca.pem".to_string())
+        );
+        assert_eq!(stored_root_cert(SslMode::VerifyCa, "  "), None);
+    }
+
+    #[test]
+    fn edit_keeps_its_id_even_when_a_target_matches() {
+        let id = ConnectionId::new();
+        assert_eq!(
+            resolve_save_identity(Some(id), false, Some("prod")),
+            Ok(SaveIdentity::Edit(id))
+        );
+    }
+
+    #[test]
+    fn new_connection_is_rejected_when_target_exists() {
+        let error = resolve_save_identity(None, false, Some("prod")).unwrap_err();
+        assert_eq!(
+            error,
+            "A connection to this server and database already exists: 'prod' — edit it or use Duplicate"
+        );
+    }
+
+    #[test]
+    fn new_connection_without_target_conflict_is_created() {
+        assert_eq!(
+            resolve_save_identity(None, false, None),
+            Ok(SaveIdentity::New)
+        );
+    }
+
+    #[test]
+    fn duplicate_is_allowed_to_share_a_target() {
+        assert_eq!(
+            resolve_save_identity(None, true, Some("prod")),
+            Ok(SaveIdentity::Duplicate)
+        );
     }
 }
