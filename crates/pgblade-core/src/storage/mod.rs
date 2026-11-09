@@ -180,22 +180,27 @@ impl StorageManager {
     pub fn load_legacy_passwords(&self) -> Result<Vec<LegacyPassword>, StorageError> {
         let mut statement = self
             .conn
-            .prepare("SELECT id, password FROM connections WHERE password <> ''")?;
+            .prepare("SELECT rowid, id, password FROM connections WHERE password <> ''")?;
         let rows = statement
             .query_map([], |row| {
                 Ok((
-                    row.get::<_, rusqlite::types::Value>(0)?,
+                    row.get::<_, i64>(0)?,
                     row.get::<_, rusqlite::types::Value>(1)?,
+                    row.get::<_, rusqlite::types::Value>(2)?,
                 ))
             })?
             .collect::<Result<Vec<_>, _>>()?;
 
         let mut legacy = Vec::new();
-        for (id, encoded) in &rows {
+        for (rowid, id, encoded) in &rows {
             match decode_legacy_row(id, encoded) {
                 Ok(entry) => legacy.push(entry),
                 Err(reason) => {
-                    tracing::warn!(reason = %reason, "skipping undecodable legacy password");
+                    tracing::warn!(
+                        rowid,
+                        reason = %reason,
+                        "skipping undecodable legacy password"
+                    );
                 }
             }
         }
