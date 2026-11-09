@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use tokio_postgres::{Client, Row};
 
@@ -44,6 +45,9 @@ const SCHEMAS_SQL: &str = concat!(
 
 const SCHEMA_SNAPSHOT_BEGIN_SQL: &str =
     "BEGIN TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY";
+const SNAPSHOT_SETTINGS_SQL: &str =
+    "SELECT current_setting('transaction_isolation'), current_setting('transaction_read_only')";
+const SNAPSHOT_BEGIN_ATTEMPTS: usize = 2;
 
 const DATABASES_SQL: &str = "SELECT datname::text AS name, \
             datname = current_database() AS is_current, \
@@ -193,7 +197,7 @@ const INDEXES_SQL: &str = concat!(
      JOIN pg_class i ON i.oid = ix.indexrelid \
      JOIN pg_namespace n ON n.oid = t.relnamespace \
      JOIN pg_am am ON am.oid = i.relam \
-     CROSS JOIN LATERAL generate_series(1, ix.indnatts::int) AS k(position) \
+     CROSS JOIN LATERAL generate_series(1, ix.indnkeyatts::int) AS k(position) \
      CROSS JOIN LATERAL (SELECT k.position, pg_get_indexdef(ix.indexrelid, k.position, true) AS definition) key \
      WHERE key.definition IS NOT NULL AND ",
     user_schema_filter!("n.nspname::text"),
@@ -550,33 +554,107 @@ impl CatalogQueries<'_> {
 
 /// Loads every user schema with `SCHEMA_TREE_QUERY_COUNT` catalog queries, all in one
 /// REPEATABLE READ snapshot so the tree is internally consistent.
-pub async fn fetch_schema_tree(client: &Client) -> Result<SchemaTree, QueryError> {
-    fetch_schema_tree_counted(client)
+///
+/// `snapshot_open` is set for as long as the connection may hold this snapshot's transaction.
+/// It is cleared only once a COMMIT or ROLLBACK has been confirmed, so a failed rollback leaves
+/// it set and the owner must discard the connection before using it again.
+pub async fn fetch_schema_tree(
+    client: &Client,
+    snapshot_open: &AtomicBool,
+) -> Result<SchemaTree, QueryError> {
+    fetch_schema_tree_counted(client, snapshot_open)
         .await
         .map(|(tree, _issued)| tree)
 }
 
 /// As `fetch_schema_tree`, and also reports how many catalog queries were issued.
-pub async fn fetch_schema_tree_counted(client: &Client) -> Result<(SchemaTree, usize), QueryError> {
-    client
-        .batch_execute(SCHEMA_SNAPSHOT_BEGIN_SQL)
-        .await
-        .map_err(map_query_error)?;
-    match read_schema_tree(client).await {
+pub async fn fetch_schema_tree_counted(
+    client: &Client,
+    snapshot_open: &AtomicBool,
+) -> Result<(SchemaTree, usize), QueryError> {
+    snapshot_open.store(true, Ordering::SeqCst);
+    match read_in_snapshot(client).await {
         Ok(loaded) => {
-            client
-                .batch_execute("COMMIT")
-                .await
-                .map_err(map_query_error)?;
+            snapshot_open.store(false, Ordering::SeqCst);
             Ok(loaded)
         }
         Err(error) => {
-            if let Err(rollback_error) = client.batch_execute("ROLLBACK").await {
-                tracing::warn!(%rollback_error, "rolling back the schema snapshot failed");
-            }
+            end_open_snapshot(client, snapshot_open).await;
             Err(error)
         }
     }
+}
+
+async fn read_in_snapshot(client: &Client) -> Result<(SchemaTree, usize), QueryError> {
+    begin_verified_snapshot(client).await?;
+    let loaded = read_schema_tree(client).await?;
+    client
+        .batch_execute("COMMIT")
+        .await
+        .map_err(map_query_error)?;
+    Ok(loaded)
+}
+
+/// Starts the snapshot and checks the server agreed to it. A mismatch is retried once from a clean
+/// state, because the snapshot is what makes the tree consistent.
+async fn begin_verified_snapshot(client: &Client) -> Result<(), QueryError> {
+    for attempt in 1..=SNAPSHOT_BEGIN_ATTEMPTS {
+        client
+            .batch_execute(SCHEMA_SNAPSHOT_BEGIN_SQL)
+            .await
+            .map_err(map_query_error)?;
+        let settings = client
+            .query_one(SNAPSHOT_SETTINGS_SQL, &[])
+            .await
+            .map_err(map_query_error)?;
+        let isolation: String = settings.get(0);
+        let read_only: String = settings.get(1);
+        if snapshot_settings_match(&isolation, &read_only) {
+            return Ok(());
+        }
+        client
+            .batch_execute("ROLLBACK")
+            .await
+            .map_err(map_query_error)?;
+        if attempt == SNAPSHOT_BEGIN_ATTEMPTS {
+            return Err(QueryError::Other {
+                message: format!(
+                    "the schema snapshot could not be started (isolation '{isolation}', read only '{read_only}')"
+                ),
+            });
+        }
+    }
+    Err(QueryError::Other {
+        message: "the schema snapshot could not be started".to_string(),
+    })
+}
+
+/// Ends a transaction left open by a failed load. Only a confirmed ROLLBACK clears
+/// `snapshot_open`; otherwise the connection stays marked for discarding.
+async fn end_open_snapshot(client: &Client, snapshot_open: &AtomicBool) {
+    match client.batch_execute("ROLLBACK").await {
+        Ok(()) => snapshot_open.store(false, Ordering::SeqCst),
+        Err(rollback_error) => {
+            tracing::warn!(%rollback_error, "rolling back the schema snapshot failed");
+        }
+    }
+}
+
+/// Whether the server reports the snapshot settings the schema load depends on.
+pub(crate) fn snapshot_settings_match(isolation: &str, read_only: &str) -> bool {
+    isolation == "repeatable read" && read_only == "on"
+}
+
+/// PostgreSQL resolves a catalog function's OID after the statement snapshot, so a table or
+/// function dropped by another session in between fails with this internal error. A retry sees
+/// the new catalog.
+pub(crate) fn is_concurrent_catalog_change(error: &QueryError) -> bool {
+    matches!(
+        error,
+        QueryError::Postgres(details)
+            if details.code == "XX000"
+                && details.message.starts_with("could not open relation with OID")
+    )
 }
 
 async fn read_schema_tree(client: &Client) -> Result<(SchemaTree, usize), QueryError> {
@@ -860,9 +938,10 @@ mod tests {
         };
 
         runtime.block_on(async {
-            let (baseline, baseline_issued) = fetch_schema_tree_counted(&client)
-                .await
-                .expect("baseline tree should load");
+            let (baseline, baseline_issued) =
+                fetch_schema_tree_counted(&client, &AtomicBool::new(false))
+                    .await
+                    .expect("baseline tree should load");
             assert_eq!(baseline_issued, SCHEMA_TREE_QUERY_COUNT);
             assert!(!baseline.schemas.is_empty());
 
@@ -870,7 +949,7 @@ mod tests {
                 .batch_execute(PROBE_SQL)
                 .await
                 .expect("probe objects should be created");
-            let grown = fetch_schema_tree_counted(&client).await;
+            let grown = fetch_schema_tree_counted(&client, &AtomicBool::new(false)).await;
             client
                 .batch_execute("DROP SCHEMA pgblade_query_probe CASCADE")
                 .await
@@ -892,6 +971,42 @@ mod tests {
                     .all(|table| table.constraints.len() == 1)
             );
         });
+    }
+
+    #[test]
+    fn snapshot_must_be_repeatable_read_and_read_only() {
+        assert!(snapshot_settings_match("repeatable read", "on"));
+        assert!(!snapshot_settings_match("read committed", "on"));
+        assert!(!snapshot_settings_match("repeatable read", "off"));
+    }
+
+    #[test]
+    fn only_a_concurrent_catalog_drop_is_retried() {
+        let details = |code: &str, message: &str| {
+            QueryError::Postgres(Box::new(pgblade_core::error::PostgresErrorDetails {
+                code: code.to_string(),
+                severity: "ERROR".to_string(),
+                message: message.to_string(),
+                detail: None,
+                hint: None,
+                position: None,
+            }))
+        };
+        assert!(is_concurrent_catalog_change(&details(
+            "XX000",
+            "could not open relation with OID 33447"
+        )));
+        assert!(!is_concurrent_catalog_change(&details(
+            "XX000",
+            "some other internal error"
+        )));
+        assert!(!is_concurrent_catalog_change(&details(
+            "42P01",
+            "could not open relation with OID 1"
+        )));
+        assert!(!is_concurrent_catalog_change(&QueryError::Other {
+            message: "could not open relation with OID 1".to_string(),
+        }));
     }
 
     #[test]
@@ -923,7 +1038,7 @@ mod tests {
                 .batch_execute(TRIGGER_PROBE_SQL)
                 .await
                 .expect("trigger probe should be created");
-            let tree = fetch_schema_tree(&client).await;
+            let tree = fetch_schema_tree(&client, &AtomicBool::new(false)).await;
             client
                 .batch_execute("DROP SCHEMA pgblade_trigger_probe CASCADE")
                 .await

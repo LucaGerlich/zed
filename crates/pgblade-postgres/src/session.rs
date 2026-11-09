@@ -2,6 +2,7 @@ use std::future::Future;
 use std::pin::pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, PoisonError, RwLock};
+use std::time::Duration;
 
 use async_trait::async_trait;
 use futures::StreamExt;
@@ -43,12 +44,106 @@ type NoParams = Vec<&'static (dyn ToSql + Sync)>;
 /// Introspection and `execute` run on the metadata connection so they stay
 /// responsive while the user connection holds a transaction or open cursor.
 pub struct PostgresSession {
-    metadata: Arc<Client>,
-    /// Held by every metadata operation, so none can run inside the schema snapshot transaction.
-    metadata_gate: Arc<Mutex<()>>,
+    metadata: Arc<MetadataConnection>,
     user: Arc<UserConnection>,
     runtime: Arc<Runtime>,
     server_version: String,
+}
+
+/// Waits between retries of a schema load that raced a concurrent DROP.
+const CATALOG_RETRY_DELAYS: [Duration; 2] = [Duration::from_millis(50), Duration::from_millis(150)];
+
+/// The metadata connection. Its gate is held by every operation on it, so no operation can run
+/// inside another's snapshot transaction.
+///
+/// A snapshot that did not end cleanly leaves `snapshot_open` set. The next operation then
+/// replaces the connection, which ends any transaction the server still holds.
+struct MetadataConnection {
+    gate: Arc<Mutex<()>>,
+    client: std::sync::Mutex<Option<Arc<Client>>>,
+    snapshot_open: AtomicBool,
+    connector: UserConnector,
+    runtime: Arc<Runtime>,
+}
+
+/// One metadata operation: the gate is held for as long as this value lives.
+struct MetadataTurn {
+    _gate: tokio::sync::OwnedMutexGuard<()>,
+    client: Arc<Client>,
+}
+
+impl MetadataConnection {
+    fn new(client: Client, connector: UserConnector, runtime: Arc<Runtime>) -> Self {
+        Self {
+            gate: Arc::new(Mutex::new(())),
+            client: std::sync::Mutex::new(Some(Arc::new(client))),
+            snapshot_open: AtomicBool::new(false),
+            connector,
+            runtime,
+        }
+    }
+
+    fn current_client(&self) -> Option<Arc<Client>> {
+        self.client
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    fn is_closed(&self) -> bool {
+        self.current_client()
+            .is_none_or(|client| client.is_closed())
+    }
+
+    async fn turn(&self) -> Result<MetadataTurn, QueryError> {
+        let gate = Arc::clone(&self.gate).lock_owned().await;
+        let client = self.usable_client().await?;
+        Ok(MetadataTurn {
+            _gate: gate,
+            client,
+        })
+    }
+
+    /// Must be called with the gate held.
+    async fn usable_client(&self) -> Result<Arc<Client>, QueryError> {
+        if let Some(client) = self.current_client()
+            && !client.is_closed()
+            && !self.snapshot_open.load(Ordering::SeqCst)
+        {
+            return Ok(client);
+        }
+        let connector = self.connector.clone();
+        let reopened = self
+            .runtime
+            .spawn(async move { connector.open().await })
+            .await
+            .map_err(|join_error| QueryError::Other {
+                message: format!("runtime error while reconnecting metadata: {join_error}"),
+            })?
+            .map_err(map_query_error)?;
+        let client = Arc::new(reopened);
+        *self.client.lock().unwrap_or_else(PoisonError::into_inner) = Some(Arc::clone(&client));
+        self.snapshot_open.store(false, Ordering::SeqCst);
+        Ok(client)
+    }
+
+    /// Retries only the concurrent-DDL race, with a bounded backoff.
+    async fn load_schema_tree(&self) -> Result<pgblade_core::schema::SchemaTree, QueryError> {
+        let _gate = Arc::clone(&self.gate).lock_owned().await;
+        let mut retry_delays = CATALOG_RETRY_DELAYS.iter();
+        loop {
+            let client = self.usable_client().await?;
+            match crate::introspection::fetch_schema_tree(&client, &self.snapshot_open).await {
+                Err(error) if crate::introspection::is_concurrent_catalog_change(&error) => {
+                    match retry_delays.next() {
+                        Some(delay) => tokio::time::sleep(*delay).await,
+                        None => return Err(error),
+                    }
+                }
+                other => return other,
+            }
+        }
+    }
 }
 
 /// The user connection and its cursor state.
@@ -106,8 +201,11 @@ impl PostgresSession {
         connector: UserConnector,
     ) -> Self {
         Self {
-            metadata: Arc::new(metadata),
-            metadata_gate: Arc::new(Mutex::new(())),
+            metadata: Arc::new(MetadataConnection::new(
+                metadata,
+                connector.clone(),
+                runtime.clone(),
+            )),
             user: Arc::new(UserConnection {
                 client: RwLock::new(Some(Arc::new(user))),
                 connector,
@@ -743,14 +841,18 @@ impl UserConnection {
 #[async_trait]
 impl DatabaseSession for PostgresSession {
     async fn execute(&self, sql: &str) -> Result<ResultSet, QueryError> {
-        let _metadata_turn = self.metadata_gate.lock().await;
+        let metadata = self.metadata.turn().await?;
         // Prepare the statement to get column metadata
-        let stmt = self.metadata.prepare(sql).await.map_err(map_query_error)?;
+        let stmt = metadata
+            .client
+            .prepare(sql)
+            .await
+            .map_err(map_query_error)?;
         let columns = extract_columns(stmt.columns());
 
         let no_params: NoParams = Vec::new();
-        let stream = self
-            .metadata
+        let stream = metadata
+            .client
             .query_raw(&stmt, no_params)
             .await
             .map_err(map_query_error)?;
@@ -862,8 +964,9 @@ impl DatabaseSession for PostgresSession {
     }
 
     async fn ping(&self) -> Result<(), QueryError> {
-        let _metadata_turn = self.metadata_gate.lock().await;
-        self.metadata
+        let metadata = self.metadata.turn().await?;
+        metadata
+            .client
             .simple_query("SELECT 1")
             .await
             .map(|_| ())
@@ -896,19 +999,17 @@ impl DatabaseSession for PostgresSession {
     }
 
     async fn list_databases(&self) -> Result<Vec<pgblade_core::schema::DatabaseInfo>, QueryError> {
-        let _metadata_turn = self.metadata_gate.lock().await;
-        crate::introspection::fetch_databases(&self.metadata).await
+        let metadata = self.metadata.turn().await?;
+        crate::introspection::fetch_databases(&metadata.client).await
     }
 
     /// Runs on a spawned task so a dropped caller cannot leave the snapshot transaction open:
     /// the task keeps the gate until it has committed or rolled back.
     async fn load_schema_tree(&self) -> Result<pgblade_core::schema::SchemaTree, QueryError> {
-        let metadata = self.metadata.clone();
-        let gate = self.metadata_gate.clone();
-        let load = self.runtime.spawn(async move {
-            let _metadata_turn = gate.lock().await;
-            crate::introspection::fetch_schema_tree(&metadata).await
-        });
+        let metadata = Arc::clone(&self.metadata);
+        let load = self
+            .runtime
+            .spawn(async move { metadata.load_schema_tree().await });
         match load.await {
             Ok(result) => result,
             Err(join_error) => {
@@ -1060,6 +1161,8 @@ mod tests {
             for _ in 0..50 {
                 let row = session
                     .metadata
+                    .current_client()
+                    .expect("metadata client")
                     .query_one(
                         "SELECT count(*) FROM pg_stat_activity WHERE pid = $1",
                         &[&user_pid],
@@ -1077,5 +1180,75 @@ mod tests {
             !backend_present,
             "the lost backend should end at the reset, not at the next operation"
         );
+    }
+
+    #[test]
+    fn metadata_connection_is_replaced_when_a_snapshot_was_left_open() {
+        let runtime = Arc::new(
+            Builder::new_multi_thread()
+                .worker_threads(2)
+                .enable_all()
+                .build()
+                .expect("test runtime"),
+        );
+        let config = test_config();
+        let clients = runtime.block_on(async {
+            let metadata = open_client(&config).await?;
+            let user = open_client(&config).await?;
+            Some((metadata, user))
+        });
+        let Some((metadata, user)) = clients else {
+            if std::env::var("PGBLADE_REQUIRE_TEST_DB").is_ok_and(|value| !value.is_empty()) {
+                panic!("test database is required but unreachable");
+            }
+            eprintln!("SKIPPING: test database not available");
+            return;
+        };
+        let session = PostgresSession::new(
+            metadata,
+            user,
+            runtime.clone(),
+            String::new(),
+            UserConnector::new(config, None, false),
+        );
+
+        let backend_before = runtime.block_on(async { backend_pid(&session).await });
+        runtime.block_on(async {
+            session
+                .metadata
+                .current_client()
+                .expect("metadata client")
+                .batch_execute("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY")
+                .await
+                .expect("open a transaction on the metadata connection");
+        });
+        session.metadata.snapshot_open.store(true, Ordering::SeqCst);
+
+        let (backend_after, isolation) = runtime.block_on(async {
+            let pid = backend_pid(&session).await;
+            let result = session
+                .execute("SELECT current_setting('transaction_isolation')")
+                .await
+                .expect("metadata query after the left-open snapshot");
+            (pid, result.rows[0][0].clone())
+        });
+        assert_ne!(backend_before, backend_after, "the connection is replaced");
+        assert_ne!(
+            isolation,
+            CellValue::Text("repeatable read".to_string()),
+            "the left-open transaction is gone"
+        );
+    }
+
+    async fn backend_pid(session: &PostgresSession) -> i64 {
+        match session
+            .execute("SELECT pg_backend_pid()::bigint")
+            .await
+            .expect("pid query")
+            .rows[0][0]
+        {
+            CellValue::Integer(pid) => pid,
+            ref other => panic!("expected an integer pid, got {other:?}"),
+        }
     }
 }

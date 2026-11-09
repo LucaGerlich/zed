@@ -1569,10 +1569,9 @@ fn schema_tree_shows_expression_index_by_its_expression() {
         &format!("CREATE INDEX {index} ON public.{table} (lower(email), note)"),
     );
 
-    let tree = runtime
-        .block_on(async { session.load_schema_tree().await })
-        .expect("schema tree should load");
+    let tree = runtime.block_on(async { session.load_schema_tree().await });
     run_admin_sql(&runtime, &format!("DROP TABLE public.{table}"));
+    let tree = tree.expect("schema tree should load");
 
     let entry = find_table(&tree, "public", &table);
     let shown = entry
@@ -1584,6 +1583,37 @@ fn schema_tree_shows_expression_index_by_its_expression() {
         shown.columns,
         vec!["lower(email)".to_string(), "note".to_string()]
     );
+}
+
+#[test]
+fn schema_tree_lists_only_key_columns_of_an_index() {
+    let runtime = test_runtime();
+    if !require_test_db(&runtime) {
+        return;
+    }
+    let session = connect_with(&runtime, &test_profile());
+    let table = unique_table("t_include_idx");
+    let index = format!("{table}_email_key");
+    run_admin_sql(
+        &runtime,
+        &format!("CREATE TABLE public.{table} (email text, note text)"),
+    );
+    run_admin_sql(
+        &runtime,
+        &format!("CREATE INDEX {index} ON public.{table} (email) INCLUDE (note)"),
+    );
+
+    let tree = runtime.block_on(async { session.load_schema_tree().await });
+    run_admin_sql(&runtime, &format!("DROP TABLE public.{table}"));
+    let tree = tree.expect("schema tree should load");
+
+    let entry = find_table(&tree, "public", &table);
+    let shown = entry
+        .indexes
+        .iter()
+        .find(|candidate| candidate.name == index)
+        .expect("covering index should be listed");
+    assert_eq!(shown.columns, vec!["email".to_string()]);
 }
 
 #[test]
@@ -1607,6 +1637,23 @@ fn schema_load_leaves_metadata_connection_outside_its_snapshot() {
             after.rows[0][0],
             CellValue::Text("repeatable read".to_string()),
             "the snapshot transaction must end with the load"
+        );
+
+        assert!(
+            session
+                .execute("SELECT * FROM pgblade_no_such_table_for_snapshot_test")
+                .await
+                .is_err(),
+            "the bad query should fail"
+        );
+        let usable = session
+            .execute("SELECT current_setting('transaction_isolation')")
+            .await
+            .expect("metadata connection should stay usable after a failed query");
+        assert_ne!(
+            usable.rows[0][0],
+            CellValue::Text("repeatable read".to_string()),
+            "a failed query must not leave a snapshot transaction open"
         );
     });
 }
