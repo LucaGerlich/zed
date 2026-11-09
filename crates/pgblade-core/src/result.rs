@@ -22,6 +22,9 @@ pub enum CellValue {
     Time(String),
     Uuid(String),
     Array(Vec<CellValue>),
+    Numeric(String),
+    Interval(String),
+    Unsupported { type_name: String },
 }
 
 impl CellValue {
@@ -39,7 +42,13 @@ impl CellValue {
             Self::Text(s) => s.clone(),
             Self::Bytes(b) => format!("\\x{}", hex_encode(b)),
             Self::Json(s) => s.clone(),
-            Self::Timestamp(s) | Self::Date(s) | Self::Time(s) | Self::Uuid(s) => s.clone(),
+            Self::Timestamp(s)
+            | Self::Date(s)
+            | Self::Time(s)
+            | Self::Uuid(s)
+            | Self::Numeric(s)
+            | Self::Interval(s) => s.clone(),
+            Self::Unsupported { type_name } => format!("<{type_name}>"),
             Self::Array(items) => {
                 let inner: Vec<String> = items.iter().map(|v| v.display()).collect();
                 format!("{{{}}}", inner.join(","))

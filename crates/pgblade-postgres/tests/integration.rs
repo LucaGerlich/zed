@@ -318,3 +318,115 @@ fn handles_multiple_result_rows() {
         other => panic!("expected Integer(100), got: {other:?}"),
     }
 }
+
+#[test]
+fn typed_values_decode() {
+    let runtime = test_runtime();
+    if !require_test_db(&runtime) {
+        return;
+    }
+
+    let driver = PostgresDriver::new(runtime.clone());
+    let profile = test_profile();
+
+    let (result_set, seeded) = runtime
+        .block_on(async {
+            let session = driver.connect(&profile, test_password()).await?;
+            let to_error = |e: QueryError| ConnectionError::Other {
+                message: e.to_string(),
+            };
+            let typed = session
+                .execute(
+                    "SELECT \
+					12.50::numeric(12,2), 'NaN'::numeric, NULL::numeric, ''::text, \
+					'2026-01-15'::date, '2026-01-15 10:23:45.123+01'::timestamptz, \
+					'2026-01-15 10:23:45'::timestamp, 'infinity'::timestamp, \
+					'04:05:06.5'::time, '1 year 2 mons 3 days 04:05:06.5'::interval, \
+					'192.168.0.1/24'::inet, '10.0.0.0/8'::cidr, '08:00:2b:01:02:03'::macaddr, \
+					12.34::money, ARRAY[1,NULL,3], '{{1,2},{3,4}}'::int[], \
+					'paid'::sales.order_status, '[1,10)'::int4range, 'a b'::tsvector, \
+					'{\"a\":1}'::jsonb",
+                )
+                .await
+                .map_err(to_error)?;
+            let seeded = session
+                .execute(
+                    "SELECT balance, created_at, last_login, tags, born_on FROM public.users \
+					WHERE balance IS NOT NULL AND last_login IS NOT NULL AND tags IS NOT NULL \
+					AND born_on IS NOT NULL LIMIT 1",
+                )
+                .await
+                .map_err(to_error)?;
+            Ok::<_, ConnectionError>((typed, seeded))
+        })
+        .expect("queries should succeed");
+
+    let row = &result_set.rows[0];
+    let text = |index: usize| match &row[index] {
+        CellValue::Text(v)
+        | CellValue::Numeric(v)
+        | CellValue::Date(v)
+        | CellValue::Timestamp(v)
+        | CellValue::Time(v)
+        | CellValue::Interval(v) => v.clone(),
+        other => panic!("column {index}: unexpected {other:?}"),
+    };
+
+    assert_eq!(text(0), "12.50");
+    assert!(matches!(row[0], CellValue::Numeric(_)));
+    assert_eq!(text(1), "NaN");
+    assert!(matches!(row[2], CellValue::Null));
+    assert!(matches!(&row[3], CellValue::Text(v) if v.is_empty()));
+    assert!(matches!(row[4], CellValue::Date(_)));
+    assert_eq!(text(4), "2026-01-15");
+    assert!(matches!(row[5], CellValue::Timestamp(_)));
+    assert_eq!(text(5), "2026-01-15 09:23:45.123+00");
+    assert!(matches!(row[6], CellValue::Timestamp(_)));
+    assert_eq!(text(6), "2026-01-15 10:23:45");
+    assert!(matches!(row[7], CellValue::Text(_)));
+    assert_eq!(text(7), "infinity");
+    assert!(matches!(row[8], CellValue::Time(_)));
+    assert_eq!(text(8), "04:05:06.5");
+    assert!(matches!(row[9], CellValue::Interval(_)));
+    assert_eq!(text(9), "1 year 2 mons 3 days 04:05:06.5");
+    assert_eq!(text(10), "192.168.0.1/24");
+    assert_eq!(text(11), "10.0.0.0/8");
+    assert_eq!(text(12), "08:00:2b:01:02:03");
+    assert!(matches!(row[13], CellValue::Numeric(_)));
+    assert_eq!(text(13), "12.34");
+    match &row[14] {
+        CellValue::Array(items) => {
+            assert_eq!(items.len(), 3);
+            assert!(matches!(items[0], CellValue::Integer(1)));
+            assert!(items[1].is_null());
+            assert!(matches!(items[2], CellValue::Integer(3)));
+        }
+        other => panic!("expected array, got {other:?}"),
+    }
+    match &row[15] {
+        CellValue::Array(rows) => {
+            assert_eq!(rows.len(), 2);
+            assert_eq!(rows[0].display(), "{1,2}");
+            assert_eq!(rows[1].display(), "{3,4}");
+            assert!(rows.iter().all(|r| matches!(r, CellValue::Array(_))));
+        }
+        other => panic!("expected nested array, got {other:?}"),
+    }
+    assert_eq!(text(16), "paid");
+    assert_eq!(text(17), "[1,10)");
+    assert!(matches!(&row[18], CellValue::Unsupported { type_name } if type_name == "tsvector"));
+    assert_eq!(row[18].display(), "<tsvector>");
+    assert!(matches!(&row[19], CellValue::Json(v) if v.replace(' ', "") == "{\"a\":1}"));
+
+    assert_eq!(
+        seeded.rows.len(),
+        1,
+        "seed data needs a fully populated user"
+    );
+    for cell in &seeded.rows[0] {
+        assert!(
+            !cell.is_null(),
+            "non-NULL column decoded as NULL: {seeded:?}"
+        );
+    }
+}

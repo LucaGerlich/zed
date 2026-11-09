@@ -1,6 +1,18 @@
+use std::error::Error;
+use std::net::{Ipv4Addr, Ipv6Addr};
+
 use pgblade_core::result::{CellValue, ColumnMeta};
 use tokio_postgres::Row;
-use tokio_postgres::types::Type;
+use tokio_postgres::types::{FromSql, Kind, Type};
+
+type DecodeError = Box<dyn Error + Sync + Send>;
+
+const MICROS_PER_SECOND: i64 = 1_000_000;
+const MICROS_PER_MINUTE: i64 = 60 * MICROS_PER_SECOND;
+const MICROS_PER_HOUR: i64 = 60 * MICROS_PER_MINUTE;
+const MICROS_PER_DAY: i64 = 24 * MICROS_PER_HOUR;
+/// Days between 1970-01-01 and the Postgres epoch 2000-01-01.
+const POSTGRES_EPOCH_DAYS_FROM_UNIX: i64 = 10_957;
 
 /// Extract column metadata from a prepared statement's columns.
 pub fn extract_columns(columns: &[tokio_postgres::Column]) -> Vec<ColumnMeta> {
@@ -8,114 +20,663 @@ pub fn extract_columns(columns: &[tokio_postgres::Column]) -> Vec<ColumnMeta> {
         .iter()
         .map(|col| ColumnMeta {
             name: col.name().to_string(),
-            type_name: col.type_().name().to_string(),
+            type_name: display_type_name(col.type_()),
             nullable: true, // tokio-postgres doesn't expose nullability from Statement
         })
         .collect()
 }
 
+fn display_type_name(pg_type: &Type) -> String {
+    match pg_type.kind() {
+        Kind::Array(member) => format!("{}[]", display_type_name(member)),
+        _ => pg_type.name().to_string(),
+    }
+}
+
 /// Convert a single row into a Vec<CellValue>, one per column.
 ///
-/// Each column is converted based on its Postgres type OID.
-/// If a type isn't explicitly handled, it falls back to text representation.
+/// A non-NULL value never becomes `CellValue::Null`: undecodable values
+/// become `CellValue::Unsupported`.
 pub fn convert_row(row: &Row) -> Vec<CellValue> {
-    let columns = row.columns();
-    (0..columns.len())
-        .map(|i| convert_cell(row, i, columns[i].type_()))
+    row.columns()
+        .iter()
+        .enumerate()
+        .map(|(index, column)| match row.try_get::<_, PgCell>(index) {
+            Ok(PgCell(value)) => value,
+            Err(error) => {
+                tracing::warn!(
+                    column = column.name(),
+                    type_name = column.type_().name(),
+                    %error,
+                    "failed to decode column value"
+                );
+                CellValue::Unsupported {
+                    type_name: display_type_name(column.type_()),
+                }
+            }
+        })
         .collect()
 }
 
-/// Convert a single cell value based on its Postgres type.
-///
-/// TODO: This is a contribution point for the user.
-/// The decision of how each Postgres type maps to CellValue
-/// is a UX choice. For example:
-///   - Should `numeric` be Float (lossy) or Text (exact)?
-///   - Should `jsonb` be Json or Text?
-///   - Should arrays be represented as Array or Text?
-fn convert_cell(row: &Row, idx: usize, pg_type: &Type) -> CellValue {
-    convert_cell_basic(row, idx, pg_type)
+/// Decodes any Postgres value from the binary wire format into a `CellValue`.
+struct PgCell(CellValue);
+
+impl<'a> FromSql<'a> for PgCell {
+    fn from_sql(pg_type: &Type, raw: &'a [u8]) -> Result<Self, DecodeError> {
+        decode_value(pg_type, raw).map(PgCell)
+    }
+
+    fn from_sql_null(_pg_type: &Type) -> Result<Self, DecodeError> {
+        Ok(PgCell(CellValue::Null))
+    }
+
+    fn accepts(_pg_type: &Type) -> bool {
+        true
+    }
 }
 
-/// Basic type conversion — gets us running. User can refine later.
-fn convert_cell_basic(row: &Row, idx: usize, pg_type: &Type) -> CellValue {
-    match *pg_type {
-        Type::BOOL => row
-            .try_get::<_, Option<bool>>(idx)
-            .ok()
-            .flatten()
-            .map(CellValue::Boolean)
-            .unwrap_or(CellValue::Null),
+fn decode_value(pg_type: &Type, raw: &[u8]) -> Result<CellValue, DecodeError> {
+    match pg_type.kind() {
+        Kind::Enum(_) => return Ok(CellValue::Text(utf8(raw)?)),
+        Kind::Domain(underlying) => return decode_value(underlying, raw),
+        Kind::Array(member) => return decode_array(member, raw),
+        Kind::Range(member) => return decode_range(member, raw),
+        _ => {}
+    }
 
-        Type::INT2 => row
-            .try_get::<_, Option<i16>>(idx)
-            .ok()
-            .flatten()
-            .map(|v| CellValue::Integer(v as i64))
-            .unwrap_or(CellValue::Null),
+    let value = match *pg_type {
+        Type::BOOL => CellValue::Boolean(fixed::<1>(raw)?[0] != 0),
+        Type::INT2 => CellValue::Integer(i16::from_be_bytes(fixed(raw)?).into()),
+        Type::INT4 => CellValue::Integer(i32::from_be_bytes(fixed(raw)?).into()),
+        Type::OID => CellValue::Integer(u32::from_be_bytes(fixed(raw)?).into()),
+        Type::INT8 => CellValue::Integer(i64::from_be_bytes(fixed(raw)?)),
+        Type::FLOAT4 => CellValue::Float(f32::from_be_bytes(fixed(raw)?).into()),
+        Type::FLOAT8 => CellValue::Float(f64::from_be_bytes(fixed(raw)?)),
+        Type::NUMERIC => CellValue::Numeric(decode_numeric(raw)?),
+        Type::MONEY => CellValue::Numeric(format_money(i64::from_be_bytes(fixed(raw)?))),
+        Type::TEXT | Type::VARCHAR | Type::BPCHAR | Type::NAME | Type::UNKNOWN | Type::XML => {
+            CellValue::Text(utf8(raw)?)
+        }
+        Type::JSON => CellValue::Json(utf8(raw)?),
+        Type::JSONB => match raw.split_first() {
+            Some((1, text)) => CellValue::Json(utf8(text)?),
+            _ => return Err("unsupported jsonb version".into()),
+        },
+        Type::BYTEA => CellValue::Bytes(raw.to_vec()),
+        Type::UUID => CellValue::Uuid(uuid::Uuid::from_bytes(fixed(raw)?).to_string()),
+        Type::DATE => decode_date(i32::from_be_bytes(fixed(raw)?)),
+        Type::TIME => CellValue::Time(format_time_of_day(i64::from_be_bytes(fixed(raw)?))?),
+        Type::TIMETZ => CellValue::Time(decode_timetz(raw)?),
+        Type::TIMESTAMP => decode_timestamp(i64::from_be_bytes(fixed(raw)?), ""),
+        Type::TIMESTAMPTZ => decode_timestamp(i64::from_be_bytes(fixed(raw)?), "+00"),
+        Type::INTERVAL => CellValue::Interval(decode_interval(raw)?),
+        Type::INET => CellValue::Text(decode_inet(raw, false)?),
+        Type::CIDR => CellValue::Text(decode_inet(raw, true)?),
+        Type::MACADDR => CellValue::Text(format_mac(&fixed::<6>(raw)?)),
+        Type::MACADDR8 => CellValue::Text(format_mac(&fixed::<8>(raw)?)),
+        _ if pg_type.name() == "citext" => CellValue::Text(utf8(raw)?),
+        _ => CellValue::Unsupported {
+            type_name: pg_type.name().to_string(),
+        },
+    };
+    Ok(value)
+}
 
-        Type::INT4 => row
-            .try_get::<_, Option<i32>>(idx)
-            .ok()
-            .flatten()
-            .map(|v| CellValue::Integer(v as i64))
-            .unwrap_or(CellValue::Null),
+fn utf8(raw: &[u8]) -> Result<String, DecodeError> {
+    Ok(std::str::from_utf8(raw)?.to_string())
+}
 
-        Type::INT8 => row
-            .try_get::<_, Option<i64>>(idx)
-            .ok()
-            .flatten()
-            .map(CellValue::Integer)
-            .unwrap_or(CellValue::Null),
+fn fixed<const N: usize>(raw: &[u8]) -> Result<[u8; N], DecodeError> {
+    raw.try_into()
+        .map_err(|_| format!("expected {N} bytes, got {}", raw.len()).into())
+}
 
-        Type::FLOAT4 => row
-            .try_get::<_, Option<f32>>(idx)
-            .ok()
-            .flatten()
-            .map(|v| CellValue::Float(v as f64))
-            .unwrap_or(CellValue::Null),
+struct Reader<'a> {
+    remaining: &'a [u8],
+}
 
-        Type::FLOAT8 => row
-            .try_get::<_, Option<f64>>(idx)
-            .ok()
-            .flatten()
-            .map(CellValue::Float)
-            .unwrap_or(CellValue::Null),
+impl<'a> Reader<'a> {
+    fn new(raw: &'a [u8]) -> Self {
+        Self { remaining: raw }
+    }
 
-        Type::TEXT | Type::VARCHAR | Type::BPCHAR | Type::NAME => row
-            .try_get::<_, Option<String>>(idx)
-            .ok()
-            .flatten()
-            .map(CellValue::Text)
-            .unwrap_or(CellValue::Null),
+    fn take(&mut self, count: usize) -> Result<&'a [u8], DecodeError> {
+        if self.remaining.len() < count {
+            return Err("unexpected end of value".into());
+        }
+        let (head, tail) = self.remaining.split_at(count);
+        self.remaining = tail;
+        Ok(head)
+    }
 
-        Type::BYTEA => row
-            .try_get::<_, Option<Vec<u8>>>(idx)
-            .ok()
-            .flatten()
-            .map(CellValue::Bytes)
-            .unwrap_or(CellValue::Null),
+    fn i16(&mut self) -> Result<i16, DecodeError> {
+        Ok(i16::from_be_bytes(fixed(self.take(2)?)?))
+    }
 
-        Type::JSON | Type::JSONB => row
-            .try_get::<_, Option<serde_json::Value>>(idx)
-            .ok()
-            .flatten()
-            .map(|v| CellValue::Json(v.to_string()))
-            .unwrap_or(CellValue::Null),
+    fn u16(&mut self) -> Result<u16, DecodeError> {
+        Ok(u16::from_be_bytes(fixed(self.take(2)?)?))
+    }
 
-        Type::UUID => row
-            .try_get::<_, Option<uuid::Uuid>>(idx)
-            .ok()
-            .flatten()
-            .map(|v| CellValue::Uuid(v.to_string()))
-            .unwrap_or(CellValue::Null),
+    fn i32(&mut self) -> Result<i32, DecodeError> {
+        Ok(i32::from_be_bytes(fixed(self.take(4)?)?))
+    }
 
-        // Fallback: try to get as String (Postgres can represent most types as text)
-        _ => row
-            .try_get::<_, Option<String>>(idx)
+    fn i64(&mut self) -> Result<i64, DecodeError> {
+        Ok(i64::from_be_bytes(fixed(self.take(8)?)?))
+    }
+
+    fn u8(&mut self) -> Result<u8, DecodeError> {
+        Ok(self.take(1)?[0])
+    }
+
+    /// Reads a length-prefixed element; `None` for a NULL (length -1).
+    fn optional_element(&mut self) -> Result<Option<&'a [u8]>, DecodeError> {
+        let length = self.i32()?;
+        if length == -1 {
+            return Ok(None);
+        }
+        let length = usize::try_from(length).map_err(|_| "negative element length")?;
+        self.take(length).map(Some)
+    }
+
+    fn is_empty(&self) -> bool {
+        self.remaining.is_empty()
+    }
+}
+
+fn decode_numeric(raw: &[u8]) -> Result<String, DecodeError> {
+    const SIGN_NEGATIVE: u16 = 0x4000;
+    const SIGN_NAN: u16 = 0xC000;
+    const SIGN_POSITIVE_INFINITY: u16 = 0xD000;
+    const SIGN_NEGATIVE_INFINITY: u16 = 0xF000;
+
+    let mut reader = Reader::new(raw);
+    let digit_count = usize::try_from(reader.i16()?).map_err(|_| "negative numeric digit count")?;
+    let weight = i32::from(reader.i16()?);
+    let sign = reader.u16()?;
+    let display_scale = usize::from(reader.u16()?);
+
+    match sign {
+        SIGN_NAN => return Ok("NaN".to_string()),
+        SIGN_POSITIVE_INFINITY => return Ok("Infinity".to_string()),
+        SIGN_NEGATIVE_INFINITY => return Ok("-Infinity".to_string()),
+        0 | SIGN_NEGATIVE => {}
+        other => return Err(format!("invalid numeric sign {other:#06x}").into()),
+    }
+
+    let mut digits = Vec::with_capacity(digit_count);
+    for _ in 0..digit_count {
+        let group = reader.i16()?;
+        if !(0..10_000).contains(&group) {
+            return Err(format!("invalid numeric digit group {group}").into());
+        }
+        digits.push(group);
+    }
+    if !reader.is_empty() {
+        return Err("trailing bytes in numeric value".into());
+    }
+
+    let group_at = |group_weight: i32| -> i16 {
+        usize::try_from(weight - group_weight)
             .ok()
-            .flatten()
-            .map(CellValue::Text)
-            .unwrap_or(CellValue::Null),
+            .and_then(|index| digits.get(index))
+            .copied()
+            .unwrap_or(0)
+    };
+
+    let mut text = String::new();
+    if sign == SIGN_NEGATIVE {
+        text.push('-');
+    }
+
+    if weight < 0 {
+        text.push('0');
+    } else {
+        for (position, group_weight) in (0..=weight).rev().enumerate() {
+            let group = group_at(group_weight);
+            if position == 0 {
+                text.push_str(&group.to_string());
+            } else {
+                text.push_str(&format!("{group:04}"));
+            }
+        }
+    }
+
+    if display_scale > 0 {
+        let mut fraction = String::new();
+        let mut group_weight = -1;
+        while fraction.len() < display_scale {
+            fraction.push_str(&format!("{:04}", group_at(group_weight)));
+            group_weight -= 1;
+        }
+        fraction.truncate(display_scale);
+        text.push('.');
+        text.push_str(&fraction);
+    }
+    Ok(text)
+}
+
+fn format_money(cents: i64) -> String {
+    let sign = if cents < 0 { "-" } else { "" };
+    let magnitude = cents.unsigned_abs();
+    format!("{sign}{}.{:02}", magnitude / 100, magnitude % 100)
+}
+
+/// Converts days since 1970-01-01 to a proleptic Gregorian (year, month, day).
+fn civil_from_unix_days(days: i64) -> (i64, u32, u32) {
+    let shifted = days + 719_468;
+    let era = shifted.div_euclid(146_097);
+    let day_of_era = shifted.rem_euclid(146_097);
+    let year_of_era =
+        (day_of_era - day_of_era / 1_460 + day_of_era / 36_524 - day_of_era / 146_096) / 365;
+    let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
+    let month_index = (5 * day_of_year + 2) / 153;
+    let day = (day_of_year - (153 * month_index + 2) / 5 + 1) as u32;
+    let month = if month_index < 10 {
+        month_index + 3
+    } else {
+        month_index - 9
+    } as u32;
+    let year = year_of_era + era * 400 + i64::from(month <= 2);
+    (year, month, day)
+}
+
+fn format_date(days_since_postgres_epoch: i64) -> String {
+    let (year, month, day) =
+        civil_from_unix_days(days_since_postgres_epoch + POSTGRES_EPOCH_DAYS_FROM_UNIX);
+    if year <= 0 {
+        format!("{:04}-{month:02}-{day:02} BC", 1 - year)
+    } else {
+        format!("{year:04}-{month:02}-{day:02}")
+    }
+}
+
+fn decode_date(days: i32) -> CellValue {
+    match days {
+        i32::MAX => CellValue::Text("infinity".to_string()),
+        i32::MIN => CellValue::Text("-infinity".to_string()),
+        _ => CellValue::Date(format_date(i64::from(days))),
+    }
+}
+
+fn format_time_of_day(micros: i64) -> Result<String, DecodeError> {
+    if !(0..=MICROS_PER_DAY).contains(&micros) {
+        return Err("time of day out of range".into());
+    }
+    Ok(format_clock(micros))
+}
+
+fn format_clock(micros: i64) -> String {
+    let hours = micros / MICROS_PER_HOUR;
+    let minutes = micros % MICROS_PER_HOUR / MICROS_PER_MINUTE;
+    let seconds = micros % MICROS_PER_MINUTE / MICROS_PER_SECOND;
+    let fraction = micros % MICROS_PER_SECOND;
+    format!(
+        "{hours:02}:{minutes:02}:{seconds:02}{}",
+        format_fraction(fraction)
+    )
+}
+
+fn format_fraction(microseconds: i64) -> String {
+    if microseconds == 0 {
+        return String::new();
+    }
+    let digits = format!("{microseconds:06}");
+    format!(".{}", digits.trim_end_matches('0'))
+}
+
+fn decode_timetz(raw: &[u8]) -> Result<String, DecodeError> {
+    let mut reader = Reader::new(raw);
+    let micros = reader.i64()?;
+    let seconds_west = reader.i32()?;
+    let clock = format_time_of_day(micros)?;
+
+    let seconds_east = -i64::from(seconds_west);
+    let sign = if seconds_east < 0 { '-' } else { '+' };
+    let magnitude = seconds_east.abs();
+    let (hours, minutes, seconds) = (magnitude / 3600, magnitude % 3600 / 60, magnitude % 60);
+    let mut offset = format!("{sign}{hours:02}");
+    if minutes != 0 || seconds != 0 {
+        offset.push_str(&format!(":{minutes:02}"));
+    }
+    if seconds != 0 {
+        offset.push_str(&format!(":{seconds:02}"));
+    }
+    Ok(format!("{clock}{offset}"))
+}
+
+fn decode_timestamp(micros: i64, suffix: &str) -> CellValue {
+    match micros {
+        i64::MAX => return CellValue::Text("infinity".to_string()),
+        i64::MIN => return CellValue::Text("-infinity".to_string()),
+        _ => {}
+    }
+    let days = micros.div_euclid(MICROS_PER_DAY);
+    let time_of_day = micros.rem_euclid(MICROS_PER_DAY);
+    CellValue::Timestamp(format!(
+        "{} {}{suffix}",
+        format_date(days),
+        format_clock(time_of_day)
+    ))
+}
+
+fn decode_interval(raw: &[u8]) -> Result<String, DecodeError> {
+    let mut reader = Reader::new(raw);
+    let micros = reader.i64()?;
+    let days = reader.i32()?;
+    let months = reader.i32()?;
+    Ok(format_interval(micros, days, months))
+}
+
+/// Formats like Postgres' default `IntervalStyle = postgres`.
+fn format_interval(micros: i64, days: i32, months: i32) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    let mut previous_negative = false;
+
+    let mut push_unit = |value: i64, singular: &str| {
+        if value == 0 {
+            return;
+        }
+        let sign = if previous_negative && value > 0 {
+            "+"
+        } else {
+            ""
+        };
+        let plural = if value == 1 { "" } else { "s" };
+        parts.push(format!("{sign}{value} {singular}{plural}"));
+        previous_negative = value < 0;
+    };
+    push_unit(i64::from(months / 12), "year");
+    push_unit(i64::from(months % 12), "mon");
+    push_unit(i64::from(days), "day");
+
+    if micros != 0 || parts.is_empty() {
+        let sign = if micros < 0 {
+            "-"
+        } else if previous_negative {
+            "+"
+        } else {
+            ""
+        };
+        parts.push(format!(
+            "{sign}{}",
+            format_clock(micros.unsigned_abs() as i64)
+        ));
+    }
+    parts.join(" ")
+}
+
+fn decode_inet(raw: &[u8], is_cidr: bool) -> Result<String, DecodeError> {
+    const FAMILY_IPV4: u8 = 2;
+    const FAMILY_IPV6: u8 = 3;
+
+    let mut reader = Reader::new(raw);
+    let family = reader.u8()?;
+    let prefix_length = reader.u8()?;
+    let _is_cidr_flag = reader.u8()?;
+    let address_length = usize::from(reader.u8()?);
+    let address_bytes = reader.take(address_length)?;
+
+    let (address, full_length) = match family {
+        FAMILY_IPV4 => (Ipv4Addr::from(fixed::<4>(address_bytes)?).to_string(), 32),
+        FAMILY_IPV6 => (Ipv6Addr::from(fixed::<16>(address_bytes)?).to_string(), 128),
+        other => return Err(format!("unknown inet family {other}").into()),
+    };
+    if prefix_length > full_length {
+        return Err("inet prefix length out of range".into());
+    }
+    if is_cidr || prefix_length != full_length {
+        Ok(format!("{address}/{prefix_length}"))
+    } else {
+        Ok(address)
+    }
+}
+
+fn format_mac(bytes: &[u8]) -> String {
+    bytes
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect::<Vec<_>>()
+        .join(":")
+}
+
+fn decode_array(member: &Type, raw: &[u8]) -> Result<CellValue, DecodeError> {
+    let mut reader = Reader::new(raw);
+    let dimension_count = reader.i32()?;
+    let _flags = reader.i32()?;
+    let _member_oid = reader.i32()?;
+    if dimension_count == 0 {
+        return Ok(CellValue::Array(Vec::new()));
+    }
+    let dimension_count =
+        usize::try_from(dimension_count).map_err(|_| "negative array dimension count")?;
+
+    let mut lengths = Vec::with_capacity(dimension_count);
+    for _ in 0..dimension_count {
+        let length = usize::try_from(reader.i32()?).map_err(|_| "negative array length")?;
+        let _lower_bound = reader.i32()?;
+        lengths.push(length);
+    }
+
+    let value = decode_array_level(member, &mut reader, &lengths)?;
+    if !reader.is_empty() {
+        return Err("trailing bytes in array value".into());
+    }
+    Ok(value)
+}
+
+fn decode_array_level(
+    member: &Type,
+    reader: &mut Reader<'_>,
+    lengths: &[usize],
+) -> Result<CellValue, DecodeError> {
+    let Some((&length, inner_lengths)) = lengths.split_first() else {
+        return Err("array has no dimensions".into());
+    };
+    let mut items = Vec::new();
+    for _ in 0..length {
+        if inner_lengths.is_empty() {
+            items.push(match reader.optional_element()? {
+                Some(element) => decode_value(member, element)?,
+                None => CellValue::Null,
+            });
+        } else {
+            items.push(decode_array_level(member, reader, inner_lengths)?);
+        }
+    }
+    Ok(CellValue::Array(items))
+}
+
+fn decode_range(member: &Type, raw: &[u8]) -> Result<CellValue, DecodeError> {
+    const EMPTY: u8 = 0x01;
+    const LOWER_INCLUSIVE: u8 = 0x02;
+    const UPPER_INCLUSIVE: u8 = 0x04;
+    const LOWER_INFINITE: u8 = 0x08;
+    const UPPER_INFINITE: u8 = 0x10;
+
+    let mut reader = Reader::new(raw);
+    let flags = reader.u8()?;
+    if flags & EMPTY != 0 {
+        return Ok(CellValue::Text("empty".to_string()));
+    }
+
+    let mut read_bound = |infinite: bool| -> Result<String, DecodeError> {
+        if infinite {
+            return Ok(String::new());
+        }
+        let element = reader.optional_element()?.ok_or("range bound is NULL")?;
+        Ok(quote_range_bound(&decode_value(member, element)?.display()))
+    };
+    let lower = read_bound(flags & LOWER_INFINITE != 0)?;
+    let upper = read_bound(flags & UPPER_INFINITE != 0)?;
+
+    let open = if flags & LOWER_INCLUSIVE != 0 {
+        '['
+    } else {
+        '('
+    };
+    let close = if flags & UPPER_INCLUSIVE != 0 {
+        ']'
+    } else {
+        ')'
+    };
+    Ok(CellValue::Text(format!("{open}{lower},{upper}{close}")))
+}
+
+fn quote_range_bound(text: &str) -> String {
+    let needs_quotes = text.is_empty()
+        || text
+            .chars()
+            .any(|c| c.is_whitespace() || matches!(c, ',' | '(' | ')' | '[' | ']' | '"' | '\\'));
+    if !needs_quotes {
+        return text.to_string();
+    }
+    let escaped = text.replace('\\', "\\\\").replace('"', "\\\"");
+    format!("\"{escaped}\"")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn numeric_bytes(weight: i16, sign: u16, display_scale: u16, digits: &[i16]) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(&(digits.len() as i16).to_be_bytes());
+        bytes.extend_from_slice(&weight.to_be_bytes());
+        bytes.extend_from_slice(&sign.to_be_bytes());
+        bytes.extend_from_slice(&display_scale.to_be_bytes());
+        for digit in digits {
+            bytes.extend_from_slice(&digit.to_be_bytes());
+        }
+        bytes
+    }
+
+    fn numeric(weight: i16, sign: u16, display_scale: u16, digits: &[i16]) -> String {
+        decode_numeric(&numeric_bytes(weight, sign, display_scale, digits))
+            .expect("numeric should decode")
+    }
+
+    #[test]
+    fn numeric_zero() {
+        assert_eq!(numeric(0, 0, 0, &[]), "0");
+        assert_eq!(numeric(0, 0, 2, &[]), "0.00");
+    }
+
+    #[test]
+    fn numeric_keeps_display_scale() {
+        assert_eq!(numeric(0, 0, 2, &[12, 5000]), "12.50");
+    }
+
+    #[test]
+    fn numeric_small_negative_fraction() {
+        assert_eq!(numeric(-1, 0x4000, 3, &[10]), "-0.001");
+    }
+
+    #[test]
+    fn numeric_multiple_groups() {
+        assert_eq!(numeric(2, 0, 3, &[1, 2345, 6789, 1230]), "123456789.123");
+    }
+
+    #[test]
+    fn numeric_pads_skipped_integer_groups() {
+        assert_eq!(numeric(2, 0, 0, &[1]), "100000000");
+    }
+
+    #[test]
+    fn numeric_special_values() {
+        assert_eq!(numeric(0, 0xC000, 0, &[]), "NaN");
+        assert_eq!(numeric(0, 0xD000, 0, &[]), "Infinity");
+        assert_eq!(numeric(0, 0xF000, 0, &[]), "-Infinity");
+    }
+
+    #[test]
+    fn numeric_rejects_truncated_input() {
+        assert!(decode_numeric(&[0, 1, 0, 0, 0, 0, 0, 0]).is_err());
+    }
+
+    #[test]
+    fn money_has_two_fraction_digits() {
+        assert_eq!(format_money(1234), "12.34");
+        assert_eq!(format_money(-5), "-0.05");
+        assert_eq!(format_money(0), "0.00");
+    }
+
+    #[test]
+    fn interval_formats_like_postgres() {
+        assert_eq!(
+            format_interval(
+                4 * MICROS_PER_HOUR + 5 * MICROS_PER_MINUTE + 6_500_000,
+                3,
+                14
+            ),
+            "1 year 2 mons 3 days 04:05:06.5"
+        );
+        assert_eq!(format_interval(-MICROS_PER_SECOND, 0, 0), "-00:00:01");
+        assert_eq!(format_interval(0, 0, 0), "00:00:00");
+        assert_eq!(format_interval(0, 3, 0), "3 days");
+        assert_eq!(
+            format_interval(MICROS_PER_SECOND, -1, 0),
+            "-1 days +00:00:01"
+        );
+    }
+
+    fn inet_bytes(family: u8, prefix: u8, address: &[u8]) -> Vec<u8> {
+        let mut bytes = vec![family, prefix, 0, address.len() as u8];
+        bytes.extend_from_slice(address);
+        bytes
+    }
+
+    #[test]
+    fn inet_omits_full_length_prefix() {
+        let host = inet_bytes(2, 32, &[192, 168, 0, 1]);
+        assert_eq!(
+            decode_inet(&host, false).ok().as_deref(),
+            Some("192.168.0.1")
+        );
+        let network = inet_bytes(2, 24, &[192, 168, 0, 1]);
+        assert_eq!(
+            decode_inet(&network, false).ok().as_deref(),
+            Some("192.168.0.1/24")
+        );
+    }
+
+    #[test]
+    fn cidr_always_shows_prefix() {
+        let network = inet_bytes(2, 8, &[10, 0, 0, 0]);
+        assert_eq!(
+            decode_inet(&network, true).ok().as_deref(),
+            Some("10.0.0.0/8")
+        );
+        let host = inet_bytes(2, 32, &[10, 0, 0, 1]);
+        assert_eq!(
+            decode_inet(&host, true).ok().as_deref(),
+            Some("10.0.0.1/32")
+        );
+    }
+
+    #[test]
+    fn inet_supports_ipv6() {
+        let mut address = [0u8; 16];
+        address[15] = 1;
+        let loopback = inet_bytes(3, 128, &address);
+        assert_eq!(decode_inet(&loopback, false).ok().as_deref(), Some("::1"));
+        let network = inet_bytes(3, 64, &address);
+        assert_eq!(decode_inet(&network, false).ok().as_deref(), Some("::1/64"));
+    }
+
+    #[test]
+    fn dates_and_timestamps_format() {
+        assert_eq!(format_date(0), "2000-01-01");
+        assert_eq!(format_date(-1), "1999-12-31");
+        assert_eq!(format_date(9_511), "2026-01-15");
+        let micros = 9_511 * MICROS_PER_DAY
+            + 9 * MICROS_PER_HOUR
+            + 23 * MICROS_PER_MINUTE
+            + 45 * MICROS_PER_SECOND
+            + 123_000;
+        let CellValue::Timestamp(text) = decode_timestamp(micros, "+00") else {
+            panic!("expected timestamp");
+        };
+        assert_eq!(text, "2026-01-15 09:23:45.123+00");
     }
 }

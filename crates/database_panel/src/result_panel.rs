@@ -901,7 +901,10 @@ impl ResultPanel {
                     CellValue::Timestamp(s)
                     | CellValue::Date(s)
                     | CellValue::Time(s)
-                    | CellValue::Uuid(s) => format!("'{}'", s.replace('\'', "''")),
+                    | CellValue::Uuid(s)
+                    | CellValue::Numeric(s)
+                    | CellValue::Interval(s) => format!("'{}'", s.replace('\'', "''")),
+                    CellValue::Unsupported { type_name } => format!("NULL /* {type_name} */"),
                     CellValue::Array(items) => {
                         let inner: Vec<String> = items.iter().map(|v| v.display()).collect();
                         format!("'{{{}}}'", inner.join(","))
