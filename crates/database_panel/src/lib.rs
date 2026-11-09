@@ -24,7 +24,10 @@ use std::sync::Arc;
 
 use editor::Editor;
 use editor::actions::SelectAll;
-use gpui::{App, AppContext as _, ClipboardItem, Context, Entity, PromptLevel, Window, actions};
+use gpui::{
+    App, AppContext as _, ClipboardItem, Context, Entity, Focusable as _, PromptLevel, Window,
+    actions,
+};
 use picker::Picker;
 use tokio::runtime::Runtime;
 use workspace::Workspace;
@@ -1516,16 +1519,17 @@ fn view_history_action(
     }
 }
 
-/// Which connection a system query runs on. An editor's query runs on the editor's binding;
-/// a navigator action runs on the navigator's active connection.
+/// Which connection a system query runs on. A query from a focused SQL editor runs on that
+/// editor's binding. Otherwise it runs on the navigator's active connection, because the
+/// editor can stay the active item while the user works in a panel.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SystemQueryRoute {
     EditorBinding,
     NavigatorActive,
 }
 
-fn system_query_route(active_item_is_editor: bool) -> SystemQueryRoute {
-    if active_item_is_editor {
+fn system_query_route(editor_has_focus: bool) -> SystemQueryRoute {
+    if editor_has_focus {
         SystemQueryRoute::EditorBinding
     } else {
         SystemQueryRoute::NavigatorActive
@@ -1542,11 +1546,9 @@ fn execute_system_query(
     window: &mut Window,
     cx: &mut Context<Workspace>,
 ) {
-    let editor = workspace
-        .active_item(cx)
-        .and_then(|item| item.act_as::<Editor>(cx));
+    let focused = focused_editor(workspace, window, cx);
     if let (SystemQueryRoute::EditorBinding, Some(editor)) =
-        (system_query_route(editor.is_some()), editor)
+        (system_query_route(focused.is_some()), focused)
     {
         run_system_query_on_editor(workspace, &editor, title, sql, window, cx);
         return;
@@ -1564,6 +1566,21 @@ fn execute_system_query(
         .active_connection_id()
         .map(|id| metadata_result_label(title, &panel.connection_name(id)));
     run_metadata_on(workspace, session, runtime, label, sql, window, cx);
+}
+
+/// The SQL editor the user is working in: the active item, when it holds window focus. Palette
+/// commands restore focus to the element they were opened from before they dispatch, so they
+/// still count as used from the editor.
+pub(crate) fn focused_editor(
+    workspace: &Workspace,
+    window: &Window,
+    cx: &App,
+) -> Option<Entity<Editor>> {
+    let editor = workspace.active_item(cx)?.act_as::<Editor>(cx)?;
+    editor
+        .focus_handle(cx)
+        .contains_focused(window, cx)
+        .then_some(editor)
 }
 
 /// Runs a system query on the connection bound to `editor`, connecting it first when needed.
@@ -5445,8 +5462,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn editor_items_route_system_queries_to_their_binding() {
+    fn focused_editor_routes_system_queries_to_its_binding() {
         assert_eq!(system_query_route(true), SystemQueryRoute::EditorBinding);
+    }
+
+    #[test]
+    fn editor_that_is_active_but_not_focused_leaves_queries_on_the_navigator() {
         assert_eq!(system_query_route(false), SystemQueryRoute::NavigatorActive);
     }
 

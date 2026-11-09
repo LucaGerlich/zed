@@ -1,4 +1,3 @@
-use editor::Editor;
 use gpui::{App, Context, Entity, Window};
 use pgblade_core::completion::{Resolution, resolve_object_at};
 use pgblade_core::connection::ConnectionId;
@@ -7,7 +6,8 @@ use workspace::notifications::NotificationId;
 
 use crate::connection_panel::ConnectionPanel;
 use crate::{
-    GoToDatabaseObject, resolve_editor_target, show_result_message, statement_source_from_editor,
+    GoToDatabaseObject, focused_editor, resolve_editor_target, show_result_message,
+    statement_source_from_editor,
 };
 
 /// Opens the DDL or source of the object under the cursor, on the editor's connection.
@@ -16,11 +16,8 @@ pub(crate) fn go_to_object_action(
     window: &mut Window,
     cx: &mut Context<Workspace>,
 ) {
-    let Some(editor) = workspace
-        .active_item(cx)
-        .and_then(|item| item.act_as::<Editor>(cx))
-    else {
-        show_go_to_message(workspace, "Open a SQL editor to go to an object.", cx);
+    let Some(editor) = focused_editor(workspace, window, cx) else {
+        show_go_to_message(workspace, "Focus a SQL editor to go to an object.", cx);
         return;
     };
     let (text, _selection, cursor, _is_sql) = statement_source_from_editor(&editor, cx);
