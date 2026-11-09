@@ -9,13 +9,14 @@ use std::sync::Arc;
 
 use editor::Editor;
 use editor::actions::SelectAll;
-use gpui::{App, AppContext as _, ClipboardItem, Context, Entity, Window, actions};
+use gpui::{App, AppContext as _, ClipboardItem, Context, Entity, PromptLevel, Window, actions};
 use picker::Picker;
 use tokio::runtime::Runtime;
 use workspace::Workspace;
 
 use pgblade_core::connection::{ConnectionId, ConnectionProfile, Environment, SshConfig, SslMode};
 use pgblade_core::driver::DatabaseSession;
+use pgblade_core::safety::run_confirmation;
 use result_panel::ResultPanelEvent;
 
 pub use connection_panel::ConnectionPanel;
@@ -955,10 +956,8 @@ fn execute_query_action(
         return;
     };
     let runtime = conn_panel.read(cx).runtime();
-
-    conn_panel.update(cx, |panel, _cx| {
-        panel.save_to_history(&statements.join(";\n"));
-    });
+    let environment = active_environment(&conn_panel, cx);
+    let from_non_sql_buffer = !is_sql_editor(editor.read(cx), cx);
 
     workspace.open_panel::<ResultPanel>(window, cx);
 
@@ -966,9 +965,83 @@ fn execute_query_action(
         return;
     };
 
-    result_panel.update(cx, |panel, cx| {
-        panel.run_statements(statements, session, runtime, None, cx);
-    });
+    let history_entry = statements.join(";\n");
+    let confirmed_statements = statements.clone();
+    run_with_confirmation(
+        &statements,
+        environment,
+        from_non_sql_buffer,
+        window,
+        cx,
+        move |app| {
+            conn_panel.update(app, |panel, _cx| panel.save_to_history(&history_entry));
+            result_panel.update(app, |panel, cx| {
+                panel.run_statements(confirmed_statements, session, runtime, None, cx);
+            });
+        },
+    );
+}
+
+/// The environment of the active connection. Falls back to Production so that an unknown
+/// connection gets the strictest confirmation rules.
+fn active_environment(conn_panel: &Entity<ConnectionPanel>, cx: &App) -> Environment {
+    conn_panel
+        .read(cx)
+        .connection_environment()
+        .unwrap_or(Environment::Production)
+}
+
+/// Runs `on_confirmed` right away when the statements need no confirmation. Otherwise
+/// shows the prompt and runs `on_confirmed` only if the user picks "Execute".
+pub(crate) fn run_with_confirmation<T: 'static>(
+    statements: &[String],
+    environment: Environment,
+    from_non_sql_buffer: bool,
+    window: &mut Window,
+    cx: &mut Context<T>,
+    on_confirmed: impl FnOnce(&mut App) + 'static,
+) {
+    let Some(request) = run_confirmation(statements, environment, from_non_sql_buffer) else {
+        on_confirmed(cx);
+        return;
+    };
+
+    let detail = confirmation_detail(&request.statements);
+    let answer = window.prompt(
+        PromptLevel::Warning,
+        &request.reason,
+        Some(&detail),
+        &["Execute", "Cancel"],
+        cx,
+    );
+    cx.spawn(async move |_, cx| {
+        // A prompt that is dismissed without an answer (for example its window closed)
+        // resolves to Err, which is treated as Cancel.
+        if matches!(answer.await, Ok(0)) {
+            cx.update(on_confirmed);
+        }
+    })
+    .detach();
+}
+
+const CONFIRMATION_STATEMENT_CHAR_LIMIT: usize = 200;
+
+fn confirmation_detail(statements: &[String]) -> String {
+    statements
+        .iter()
+        .map(|statement| {
+            if statement.chars().count() <= CONFIRMATION_STATEMENT_CHAR_LIMIT {
+                statement.clone()
+            } else {
+                let truncated: String = statement
+                    .chars()
+                    .take(CONFIRMATION_STATEMENT_CHAR_LIMIT)
+                    .collect();
+                format!("{truncated}…")
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 fn view_sessions_action(
@@ -1032,6 +1105,7 @@ fn explain_analyze_action(
         return;
     };
     let runtime = conn_panel.read(cx).runtime();
+    let environment = active_environment(&conn_panel, cx);
 
     // Open and update the result panel with explain view
     workspace.open_panel::<ResultPanel>(window, cx);
@@ -1040,9 +1114,19 @@ fn explain_analyze_action(
         return;
     };
 
-    result_panel.update(cx, |panel, cx| {
-        panel.execute_explain(explain_sql, session, runtime, cx);
-    });
+    // EXPLAIN ANALYZE executes the statement, so it is confirmed like a normal run.
+    run_with_confirmation(
+        std::slice::from_ref(&sql),
+        environment,
+        false,
+        window,
+        cx,
+        move |app| {
+            result_panel.update(app, |panel, cx| {
+                panel.execute_explain(explain_sql, session, runtime, cx);
+            });
+        },
+    );
 }
 
 /// Format the SQL in the active editor using sqlformat.

@@ -1,4 +1,83 @@
+use crate::classifier::{classify_sql, is_unbounded_write};
+use crate::connection::Environment;
 use crate::query::QueryClassification;
+
+const UNBOUNDED_WRITE_REASON: &str = "UPDATE/DELETE without WHERE affects every row";
+const PRODUCTION_WRITE_REASON: &str = "Writing to a production database";
+const NON_SQL_MULTI_STATEMENT_REASON: &str =
+    "Running multiple statements extracted from a non-SQL file";
+
+/// A statement batch that must be confirmed before it runs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConfirmationRequest {
+    pub reason: String,
+    pub statements: Vec<String>,
+}
+
+/// Returns the confirmation a batch needs, listing only the statements that triggered it.
+///
+/// Unbounded UPDATE/DELETE always needs confirmation. On production, anything that is not
+/// a read or transaction control (including unparseable text) needs confirmation too.
+pub fn confirmation_needed(
+    statements: &[String],
+    environment: Environment,
+) -> Option<ConfirmationRequest> {
+    let unbounded: Vec<String> = statements
+        .iter()
+        .filter(|statement| is_unbounded_write(statement))
+        .cloned()
+        .collect();
+    if !unbounded.is_empty() {
+        return Some(ConfirmationRequest {
+            reason: UNBOUNDED_WRITE_REASON.to_string(),
+            statements: unbounded,
+        });
+    }
+
+    if environment.is_production() {
+        let risky: Vec<String> = statements
+            .iter()
+            .filter(|statement| {
+                matches!(
+                    classify_sql(statement),
+                    QueryClassification::Write
+                        | QueryClassification::Destructive
+                        | QueryClassification::Unknown
+                )
+            })
+            .cloned()
+            .collect();
+        if !risky.is_empty() {
+            return Some(ConfirmationRequest {
+                reason: PRODUCTION_WRITE_REASON.to_string(),
+                statements: risky,
+            });
+        }
+    }
+
+    None
+}
+
+/// Like [`confirmation_needed`], but a batch extracted from a non-SQL buffer that holds more
+/// than one statement always needs confirmation. Every statement is listed in that case, so the
+/// user sees exactly what would run; the reason is the risk reason when one also applies.
+pub fn run_confirmation(
+    statements: &[String],
+    environment: Environment,
+    from_non_sql_buffer: bool,
+) -> Option<ConfirmationRequest> {
+    if from_non_sql_buffer && statements.len() > 1 {
+        let reason = confirmation_needed(statements, environment).map_or_else(
+            || NON_SQL_MULTI_STATEMENT_REASON.to_string(),
+            |request| request.reason,
+        );
+        return Some(ConfirmationRequest {
+            reason,
+            statements: statements.to_vec(),
+        });
+    }
+    confirmation_needed(statements, environment)
+}
 
 /// The safety verdict for a query given the current write policy.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -117,6 +196,128 @@ mod tests {
         assert_eq!(
             evaluate_safety(QueryClassification::Read, WritePolicy::AllowAll),
             SafetyLevel::Safe
+        );
+    }
+    fn statements(sql: &[&str]) -> Vec<String> {
+        sql.iter().map(|statement| statement.to_string()).collect()
+    }
+
+    #[test]
+    fn production_read_needs_no_confirmation() {
+        assert_eq!(
+            confirmation_needed(&statements(&["SELECT 1"]), Environment::Production),
+            None
+        );
+    }
+
+    #[test]
+    fn production_insert_needs_confirmation() {
+        let request = confirmation_needed(
+            &statements(&["INSERT INTO t VALUES (1)"]),
+            Environment::Production,
+        )
+        .expect("insert on production needs confirmation");
+        assert_eq!(request.reason, PRODUCTION_WRITE_REASON);
+        assert_eq!(
+            request.statements,
+            statements(&["INSERT INTO t VALUES (1)"])
+        );
+    }
+
+    #[test]
+    fn development_unbounded_delete_needs_confirmation() {
+        let request =
+            confirmation_needed(&statements(&["DELETE FROM t"]), Environment::Development)
+                .expect("unbounded delete needs confirmation");
+        assert_eq!(request.reason, UNBOUNDED_WRITE_REASON);
+    }
+
+    #[test]
+    fn development_bounded_delete_needs_no_confirmation() {
+        assert_eq!(
+            confirmation_needed(
+                &statements(&["DELETE FROM t WHERE id = 1"]),
+                Environment::Development
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn data_modifying_cte_on_development_needs_confirmation() {
+        assert!(
+            confirmation_needed(
+                &statements(&["WITH d AS (DELETE FROM t RETURNING *) SELECT * FROM d"]),
+                Environment::Development,
+            )
+            .is_some()
+        );
+    }
+
+    #[test]
+    fn unparseable_text_on_production_needs_confirmation() {
+        let request = confirmation_needed(
+            &statements(&["THIS IS NOT SQL ((("]),
+            Environment::Production,
+        )
+        .expect("unparseable text on production needs confirmation");
+        assert_eq!(request.reason, PRODUCTION_WRITE_REASON);
+    }
+
+    #[test]
+    fn transaction_control_on_production_needs_no_confirmation() {
+        assert_eq!(
+            confirmation_needed(&statements(&["BEGIN", "COMMIT"]), Environment::Production),
+            None
+        );
+    }
+
+    #[test]
+    fn mixed_batch_lists_only_offending_statements() {
+        let request = confirmation_needed(
+            &statements(&[
+                "SELECT 1",
+                "INSERT INTO t VALUES (1)",
+                "DELETE FROM t WHERE id = 1",
+            ]),
+            Environment::Production,
+        )
+        .expect("batch with a write on production needs confirmation");
+        assert_eq!(
+            request.statements,
+            statements(&["INSERT INTO t VALUES (1)", "DELETE FROM t WHERE id = 1"])
+        );
+    }
+
+    #[test]
+    fn non_sql_multiple_statements_always_need_confirmation() {
+        let request = run_confirmation(
+            &statements(&["SELECT 1", "SELECT 2"]),
+            Environment::Local,
+            true,
+        )
+        .expect("multiple statements from a non-SQL file need confirmation");
+        assert_eq!(request.reason, NON_SQL_MULTI_STATEMENT_REASON);
+        assert_eq!(request.statements, statements(&["SELECT 1", "SELECT 2"]));
+    }
+
+    #[test]
+    fn non_sql_single_statement_follows_normal_policy() {
+        assert_eq!(
+            run_confirmation(&statements(&["SELECT 1"]), Environment::Local, true),
+            None
+        );
+    }
+
+    #[test]
+    fn sql_multiple_statements_follow_normal_policy() {
+        assert_eq!(
+            run_confirmation(
+                &statements(&["SELECT 1", "SELECT 2"]),
+                Environment::Local,
+                false
+            ),
+            None
         );
     }
 }
