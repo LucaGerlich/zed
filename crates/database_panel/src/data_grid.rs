@@ -16,16 +16,19 @@ use pgblade_core::result::{CellValue, ColumnMeta};
 const MAX_CELL_DISPLAY_CHARS: usize = 500;
 
 /// A cell drawn with replacement text and colour, such as a pending edit.
-// Built by the table data editor's pending-change highlighting (M3 Task 5).
-#[allow(dead_code)]
 #[derive(Clone)]
 pub(crate) struct CellOverride {
     pub(crate) text: String,
     pub(crate) color: Color,
+    pub(crate) strikethrough: bool,
 }
 
 /// Returns the override for a cell, given its row index in `DataGrid::rows` and its column index.
 pub(crate) type CellOverrides = Rc<dyn Fn(usize, usize) -> Option<CellOverride>>;
+
+/// Invoked from a cell click with the row index, the column index, and whether the click was a
+/// double click. The row click handler does not run for cell clicks.
+pub(crate) type CellCallback = Rc<dyn Fn(usize, usize, bool, &mut Window, &mut App)>;
 
 /// Invoked from a header click with the column index, or from a row click with the row's index
 /// into `rows`.
@@ -217,6 +220,8 @@ pub(crate) struct TableOptions {
     pub(crate) overrides: Option<CellOverrides>,
     pub(crate) on_sort: GridCallback,
     pub(crate) on_select: GridCallback,
+    /// When set, cells are clickable and a click on a cell does not select its row.
+    pub(crate) on_cell_click: Option<CellCallback>,
 }
 
 /// Draws the header and the visible rows of `grid`. `visible` must be the grid's visible indices
@@ -233,6 +238,7 @@ pub(crate) fn render_table(
         overrides,
         on_sort,
         on_select,
+        on_cell_click,
     } = options;
     let columns = grid.columns();
     let sort = grid.sort_spec();
@@ -281,6 +287,7 @@ pub(crate) fn render_table(
         .uniform_list("result-data", row_count, {
             let columns = columns.to_vec();
             let rows = grid.rows_handle();
+            let on_cell_click = on_cell_click.clone();
             move |range, _window, _cx| {
                 visible
                     .get(range.clone())
@@ -296,19 +303,44 @@ pub(crate) fn render_table(
                                 .into_any_element(),
                         ];
                         for (column_index, cell) in row.iter().enumerate() {
-                            let (text, color) = overrides
+                            let (text, color, strikethrough) = overrides
                                 .as_ref()
                                 .and_then(|overrides| overrides(row_index, column_index))
                                 .map_or_else(
-                                    || cell_view(cell, columns.get(column_index), masking_enabled),
-                                    |view| (view.text, view.color),
+                                    || {
+                                        let (text, color) = cell_view(
+                                            cell,
+                                            columns.get(column_index),
+                                            masking_enabled,
+                                        );
+                                        (text, color, false)
+                                    },
+                                    |view| (view.text, view.color, view.strikethrough),
                                 );
-                            cells.push(
-                                Label::new(text)
-                                    .size(LabelSize::XSmall)
-                                    .color(color)
-                                    .into_any_element(),
-                            );
+                            let label = Label::new(text).size(LabelSize::XSmall).color(color);
+                            let label = if strikethrough {
+                                label.strikethrough()
+                            } else {
+                                label
+                            };
+                            cells.push(match &on_cell_click {
+                                Some(on_click) => {
+                                    let on_click = Rc::clone(on_click);
+                                    div()
+                                        .id(SharedString::from(format!(
+                                            "cell-{row_index}-{column_index}"
+                                        )))
+                                        .cursor_pointer()
+                                        .on_click(move |event, window, cx| {
+                                            let double = event.click_count() >= 2;
+                                            on_click(row_index, column_index, double, window, cx);
+                                            cx.stop_propagation();
+                                        })
+                                        .child(label)
+                                        .into_any_element()
+                                }
+                                None => label.into_any_element(),
+                            });
                         }
                         cells
                     })

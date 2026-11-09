@@ -2569,6 +2569,10 @@ impl ConnectionPanel {
                 table: table.to_string(),
             },
             connection_name: self.connection_name(connection_id),
+            // An unknown environment is treated as production, so saves always confirm.
+            environment: self
+                .environment(connection_id)
+                .unwrap_or(Environment::Production),
             session,
             runtime: self.runtime(),
             meta: TableMeta::for_table(self.schema_tree(connection_id), schema, table),

@@ -1965,6 +1965,7 @@ impl ResultPanel {
                 overrides: None,
                 on_sort,
                 on_select,
+                on_cell_click: None,
             },
             cx,
         );

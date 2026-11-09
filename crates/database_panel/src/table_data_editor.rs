@@ -7,31 +7,37 @@ use std::sync::Arc;
 
 use editor::Editor;
 use gpui::{
-    App, Context, Entity, EventEmitter, FocusHandle, Focusable, KeyDownEvent, Subscription,
+    App, Context, Entity, EventEmitter, FocusHandle, Focusable, KeyDownEvent, Subscription, Task,
     WeakEntity, Window, div,
 };
 use tokio::runtime::Runtime;
 use ui::prelude::*;
-use ui::{Button, ButtonStyle, Icon, IconName, Label, LabelSize, TableInteractionState, Tooltip};
+use ui::{Button, ButtonStyle, Icon, IconName, Label, LabelSize, TableInteractionState};
+use workspace::item::SaveOptions;
 use workspace::{Item, Workspace};
 
-use pgblade_core::connection::ConnectionId;
+use pgblade_core::connection::{ConnectionId, Environment};
+use pgblade_core::data_edit::{CellTarget, PendingChanges};
 use pgblade_core::driver::DatabaseSession;
 use pgblade_core::error::QueryError;
 use pgblade_core::result::{CursorToken, ExecutionOutcome};
 use pgblade_core::schema::{ColumnInfo, ConstraintKind, SchemaTree, TableEntry, TableKind};
 
 use crate::connection_panel::{ConnectionPanel, qualified_table_name};
-use crate::data_grid::{DataGrid, GridCallback, TableOptions, render_table};
+use crate::data_grid::{CellCallback, DataGrid, GridCallback, TableOptions, render_table};
 use crate::result_panel::{
     PAGE_SIZE, close_cursor, cursor_after, format_query_error, run_on_runtime,
 };
+use editing::{InlineEdit, Overlay};
+use pending::new_pending;
+
+mod editing;
+mod pending;
 
 const NO_PRIMARY_KEY: &str = "No primary key \u{2014} read-only";
 const VIEW_READ_ONLY: &str = "Views are read-only";
 const DETAILS_MISSING: &str = "Table details are not loaded \u{2014} refresh the schema";
 const DISCONNECTED: &str = "Disconnected \u{2014} reconnect to refresh";
-const EDITING_PENDING: &str = "Editing is not available yet";
 
 /// Which table an editor shows. Each target has at most one editor tab.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -112,6 +118,8 @@ fn find_table<'a>(tree: &'a SchemaTree, schema: &str, table: &str) -> Option<&'a
 pub(crate) struct EditorSource {
     pub(crate) target: TableTarget,
     pub(crate) connection_name: String,
+    /// Decides whether a save asks for confirmation first.
+    pub(crate) environment: Environment,
     pub(crate) session: Arc<dyn DatabaseSession>,
     pub(crate) runtime: Arc<Runtime>,
     pub(crate) meta: TableMeta,
@@ -159,6 +167,7 @@ pub struct TableDataEditor {
     title: String,
     target: TableTarget,
     connection_panel: Option<WeakEntity<ConnectionPanel>>,
+    environment: Environment,
     session: Arc<dyn DatabaseSession>,
     runtime: Arc<Runtime>,
     meta: TableMeta,
@@ -179,6 +188,21 @@ pub struct TableDataEditor {
     closed: Cell<bool>,
     table_interaction: Entity<TableInteractionState>,
     _panel_observation: Option<Subscription>,
+    pending: PendingChanges,
+    /// Grid rows below this index are table rows. The rows after it are placeholders for inserts.
+    base_row_count: usize,
+    /// The (grid row index, column index) of the cell the user last selected.
+    active_cell: Option<(usize, usize)>,
+    inline_edit: Option<InlineEdit>,
+    overlay: Option<Overlay>,
+    /// A rejected edit or a pending-change problem, shown above the grid.
+    edit_message: Option<String>,
+    /// Why the last save did not run, shown above the grid.
+    save_error: Option<String>,
+    /// The row the last save failed on. It is drawn in the error color.
+    failed_target: Option<CellTarget>,
+    /// Focused after a cell click, so Enter on the grid starts an edit.
+    grid_focus: FocusHandle,
 }
 
 impl TableDataEditor {
@@ -191,6 +215,7 @@ impl TableDataEditor {
         let EditorSource {
             target,
             connection_name,
+            environment,
             session,
             runtime,
             meta,
@@ -202,11 +227,13 @@ impl TableDataEditor {
         let panel_observation = panel
             .as_ref()
             .map(|panel| cx.observe(panel, |editor, _panel, cx| editor.sync_connection(cx)));
+        let pending = new_pending(&meta);
         Self {
             focus_handle: cx.focus_handle(),
             title,
             target,
             connection_panel: panel.as_ref().map(Entity::downgrade),
+            environment,
             session,
             runtime,
             meta,
@@ -224,6 +251,15 @@ impl TableDataEditor {
             closed: Cell::new(false),
             table_interaction: cx.new(|cx| TableInteractionState::new(cx)),
             _panel_observation: panel_observation,
+            pending,
+            base_row_count: 0,
+            active_cell: None,
+            inline_edit: None,
+            overlay: None,
+            edit_message: None,
+            save_error: None,
+            failed_target: None,
+            grid_focus: cx.focus_handle(),
         }
     }
 
@@ -256,7 +292,7 @@ impl TableDataEditor {
         let Some(panel) = self.connection_panel.as_ref().and_then(WeakEntity::upgrade) else {
             return;
         };
-        let (current, runtime, meta) = {
+        let (current, runtime, meta, environment) = {
             let panel = panel.read(cx);
             (
                 panel.session(self.target.connection_id),
@@ -266,6 +302,7 @@ impl TableDataEditor {
                     &self.target.schema,
                     &self.target.table,
                 ),
+                panel.environment(self.target.connection_id),
             )
         };
         let Some(session) = current else {
@@ -279,6 +316,12 @@ impl TableDataEditor {
         }
         self.runtime = runtime;
         self.meta = meta;
+        if let Some(environment) = environment {
+            self.environment = environment;
+        }
+        if self.pending.is_empty() {
+            self.pending = new_pending(&self.meta);
+        }
         self.connected = true;
         self.apply_inputs(cx);
     }
@@ -371,16 +414,11 @@ impl TableDataEditor {
                             .as_ref()
                             .and_then(DataGrid::sort_spec)
                             .filter(|spec| spec.column < columns.len());
+                        self.base_row_count = rows.len();
                         self.grid = Some(DataGrid::new(columns, rows).with_sort(sort));
+                        self.sync_insert_rows();
                     }
-                    PageKind::Append => {
-                        if let Some(grid) = self.grid.as_mut() {
-                            grid.append_rows(rows);
-                        }
-                    }
-                }
-                if let Some(grid) = self.grid.as_mut() {
-                    grid.refresh_visible_indices("");
+                    PageKind::Append => self.append_table_rows(rows),
                 }
             }
             Ok(ExecutionOutcome::Command { .. }) => {
@@ -482,17 +520,26 @@ impl TableDataEditor {
     }
 
     fn render_actions(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let pending = |id: &'static str, label: &'static str| {
-            Button::new(id, label)
-                .style(ButtonStyle::Subtle)
-                .label_size(LabelSize::XSmall)
-                .disabled(true)
-                .tooltip(Tooltip::text(EDITING_PENDING))
-        };
+        let editable = self.editable();
+        let has_pending = !self.pending.is_empty();
+        let has_selection = self.grid.as_ref().and_then(DataGrid::selected).is_some();
+        let idle = !self.busy && self.can_load();
         let mut status = self.row_count_label();
         if self.has_more {
             status.push_str(", more available");
         }
+        if has_pending {
+            status = format!(
+                "{} pending changes \u{b7} {status}",
+                self.pending.change_count()
+            );
+        }
+        let action = |id: &'static str, label: &'static str, enabled: bool| {
+            Button::new(id, label)
+                .style(ButtonStyle::Subtle)
+                .label_size(LabelSize::XSmall)
+                .disabled(!enabled)
+        };
         h_flex()
             .px_2()
             .py_1()
@@ -500,11 +547,30 @@ impl TableDataEditor {
             .items_center()
             .border_t_1()
             .border_color(cx.theme().colors().border)
-            .child(pending("data-editor-add", "Add row"))
-            .child(pending("data-editor-delete", "Delete"))
-            .child(pending("data-editor-revert", "Revert"))
-            .child(pending("data-editor-save", "Save"))
-            .child(pending("data-editor-preview", "Preview SQL"))
+            .child(
+                action("data-editor-add", "Add row", editable)
+                    .on_click(cx.listener(|this, _, _window, cx| this.add_row(cx))),
+            )
+            .child(
+                action("data-editor-delete", "Delete", editable && has_selection)
+                    .on_click(cx.listener(|this, _, _window, cx| this.delete_selected_row(cx))),
+            )
+            .child(
+                action("data-editor-revert", "Revert", has_pending && has_selection)
+                    .on_click(cx.listener(|this, _, _window, cx| this.revert_selected_row(cx))),
+            )
+            .child(
+                action("data-editor-revert-all", "Revert all", has_pending)
+                    .on_click(cx.listener(|this, _, _window, cx| this.revert_all(cx))),
+            )
+            .child(
+                action("data-editor-preview", "Preview SQL", has_pending)
+                    .on_click(cx.listener(|this, _, window, cx| this.preview_sql(window, cx))),
+            )
+            .child(
+                action("data-editor-save", "Save", has_pending && idle)
+                    .on_click(cx.listener(|this, _, window, cx| this.save(window, cx))),
+            )
             .child(div().flex_1())
             .child(
                 Label::new(status)
@@ -572,6 +638,20 @@ impl TableDataEditor {
                     .ok();
             },
         );
+        let weak_cells = cx.entity().downgrade();
+        let on_cell_click: CellCallback = Rc::new(
+            move |row_index: usize,
+                  column: usize,
+                  double_click: bool,
+                  window: &mut Window,
+                  cx: &mut App| {
+                weak_cells
+                    .update(cx, |editor, cx| {
+                        editor.cell_clicked(row_index, column, double_click, window, cx);
+                    })
+                    .ok();
+            },
+        );
         render_table(
             grid,
             visible,
@@ -579,9 +659,10 @@ impl TableDataEditor {
                 interaction: self.table_interaction.clone(),
                 // Editing needs the real values, so masking stays off in the editor.
                 masking_enabled: false,
-                overrides: None,
+                overrides: self.grid_overrides(),
                 on_sort,
                 on_select,
+                on_cell_click: Some(on_cell_click),
             },
             cx,
         )
@@ -629,6 +710,14 @@ impl EventEmitter<()> for TableDataEditor {}
 impl Render for TableDataEditor {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let banner = self.banner();
+        let message = self
+            .save_error
+            .clone()
+            .or_else(|| self.edit_message.clone());
+        let body = match self.render_overlay(cx) {
+            Some(overlay) => overlay,
+            None => self.render_body(cx).into_any_element(),
+        };
         v_flex()
             .size_full()
             .track_focus(&self.focus_handle)
@@ -641,7 +730,33 @@ impl Render for TableDataEditor {
                         .child(Label::new(text).size(LabelSize::XSmall).color(color)),
                 )
             })
-            .child(div().flex_1().overflow_hidden().child(self.render_body(cx)))
+            .when_some(self.render_edit_strip(cx), |column, strip| {
+                column.child(strip)
+            })
+            .when_some(message, |column, text| {
+                column.child(
+                    div()
+                        .px_2()
+                        .py_1()
+                        .child(Label::new(text).size(LabelSize::XSmall).color(Color::Error)),
+                )
+            })
+            .child(
+                div()
+                    .id("data-editor-body")
+                    .track_focus(&self.grid_focus)
+                    .flex_1()
+                    .overflow_hidden()
+                    .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                        if event.keystroke.key == "enter"
+                            && this.inline_edit.is_none()
+                            && this.overlay.is_none()
+                        {
+                            this.begin_inline_edit(window, cx);
+                        }
+                    }))
+                    .child(body),
+            )
             .child(self.render_actions(cx))
     }
 }
@@ -651,6 +766,39 @@ impl Item for TableDataEditor {
 
     fn tab_icon(&self, _window: &Window, _cx: &App) -> Option<Icon> {
         Some(Icon::new(IconName::Table))
+    }
+
+    /// Pending changes make closing the tab ask Save, Discard or Cancel.
+    fn is_dirty(&self, _cx: &App) -> bool {
+        !self.pending.is_empty()
+    }
+
+    fn can_save(&self, _cx: &App) -> bool {
+        true
+    }
+
+    /// Runs the same confirmed save as the Save button. The returned task fails when the save
+    /// does not apply, so the tab stays open with its changes.
+    fn save(
+        &mut self,
+        _options: SaveOptions,
+        _project: Entity<project::Project>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Task<anyhow::Result<()>> {
+        let (sender, receiver) = futures::channel::oneshot::channel::<()>();
+        self.start_save(
+            window,
+            cx,
+            Box::new(move |_: &mut App| {
+                sender.send(()).ok();
+            }),
+        );
+        cx.spawn(async move |_, _| {
+            receiver
+                .await
+                .map_err(|_| anyhow::anyhow!("the table edits were not saved"))
+        })
     }
 
     fn tab_content_text(&self, _detail: usize, _cx: &App) -> SharedString {
