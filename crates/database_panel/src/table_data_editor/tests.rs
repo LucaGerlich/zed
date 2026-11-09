@@ -1161,3 +1161,81 @@ async fn discarding_after_an_uncertain_save_reloads_and_clears_the_block(cx: &mu
         assert!(!editor.save_uncertain, "a reload clears the uncertainty");
     });
 }
+
+#[gpui::test]
+async fn set_null_on_an_untouched_null_cell_changes_nothing(cx: &mut TestAppContext) {
+    let session = FakeSession::new(false);
+    session.queue_rows(status_rows(CellValue::Null));
+    let (editor, cx) = loaded_editor(cx, session.clone(), &keyed_tree(), Environment::Local).await;
+    editor.update_in(cx, |editor, _window, cx| {
+        editor.select_cell(0, 1, cx);
+        editor.edit_active_cell(CellEdit::Null, cx);
+        assert!(editor.pending.is_empty());
+    });
+}
+
+#[gpui::test]
+async fn set_null_on_a_value_cell_records_null(cx: &mut TestAppContext) {
+    let session = FakeSession::new(false);
+    let (editor, cx) = loaded_editor(cx, session.clone(), &keyed_tree(), Environment::Local).await;
+    editor.update_in(cx, |editor, _window, cx| {
+        editor.select_cell(0, 1, cx);
+        editor.edit_active_cell(CellEdit::Null, cx);
+        assert_eq!(editor.pending.change_count(), 1);
+    });
+}
+
+#[gpui::test]
+async fn set_null_on_an_original_null_clears_a_typed_edit(cx: &mut TestAppContext) {
+    let session = FakeSession::new(false);
+    session.queue_rows(status_rows(CellValue::Null));
+    let (editor, cx) = loaded_editor(cx, session.clone(), &keyed_tree(), Environment::Local).await;
+    editor.update_in(cx, |editor, window, cx| {
+        editor.select_cell(0, 1, cx);
+        editor.begin_inline_edit(window, cx);
+        type_into_inline_edit(editor, "x", window, cx);
+        editor.commit_inline_edit(window, cx);
+        assert_eq!(editor.pending.change_count(), 1);
+        editor.edit_active_cell(CellEdit::Null, cx);
+        assert!(editor.pending.is_empty());
+    });
+}
+
+#[gpui::test]
+async fn set_null_on_an_unsupported_cell_is_refused(cx: &mut TestAppContext) {
+    let session = FakeSession::new(false);
+    session.queue_rows(status_rows(CellValue::Unsupported {
+        type_name: "money".to_string(),
+    }));
+    let (editor, cx) = loaded_editor(cx, session.clone(), &keyed_tree(), Environment::Local).await;
+    editor.update_in(cx, |editor, _window, cx| {
+        editor.select_cell(0, 1, cx);
+        editor.edit_active_cell(CellEdit::Null, cx);
+        assert!(editor.pending.is_empty());
+        let message = editor.edit_message.as_deref().expect("a message");
+        assert!(message.contains("cannot be edited"), "{message}");
+    });
+}
+
+#[gpui::test]
+async fn set_default_on_an_untouched_added_cell_records_nothing(cx: &mut TestAppContext) {
+    let session = FakeSession::new(false);
+    let (editor, cx) = loaded_editor(cx, session.clone(), &keyed_tree(), Environment::Local).await;
+    editor.update_in(cx, |editor, _window, cx| {
+        editor.add_row(cx);
+        editor.select_cell(2, 1, cx);
+        editor.edit_active_cell(CellEdit::Default, cx);
+        let id = editor
+            .pending
+            .inserts()
+            .next()
+            .map(|(id, _)| id)
+            .expect("an insert row");
+        assert!(
+            editor
+                .pending
+                .edit_for(&CellTarget::Inserted(id), "status")
+                .is_none()
+        );
+    });
+}

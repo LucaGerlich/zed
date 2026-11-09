@@ -12,6 +12,10 @@ use pgblade_core::result::CellValue;
 use super::TableDataEditor;
 use super::pending::{key_for_row, key_text, needs_viewer, new_pending, primary_key_positions};
 
+fn unsupported_message(type_name: &str) -> String {
+    format!("A value of type {type_name} cannot be edited here")
+}
+
 const ROW_NOT_LOADED: &str = "The selected row is no longer loaded \u{2014} select it again";
 
 /// A single-line input open over the active cell. `prefill` is the text it opened with. Committing
@@ -247,15 +251,9 @@ impl TableDataEditor {
         let column_name = self
             .column_name(focus.column)
             .ok_or_else(|| "the column no longer exists".to_string())?;
-        let cell = self
-            .grid
-            .as_ref()
-            .and_then(|grid| grid.rows().get(row_index))
-            .and_then(|row| row.get(focus.column))
-            .cloned()
-            .unwrap_or(CellValue::Null);
+        let cell = self.cell_value(row_index, focus.column);
         if let CellValue::Unsupported { type_name } = &cell {
-            return Err(format!("A value of type {type_name} cannot be edited here"));
+            return Err(unsupported_message(type_name));
         }
         let is_insert = matches!(focus.target, CellTarget::Inserted(_));
         let original = if is_insert {
@@ -370,10 +368,44 @@ impl TableDataEditor {
             return;
         }
         self.edit_message = match self.focused_cell() {
-            Ok((focus, _)) => self.apply_edit(focus.target, focus.column, edit).err(),
+            Ok((focus, row_index)) => self.apply_cell_action(focus, row_index, edit).err(),
             Err(message) => Some(message),
         };
         cx.notify();
+    }
+
+    /// Set NULL follows the rules of typed text: a table row that is already NULL changes nothing,
+    /// and NULL over a typed edit puts the original back. Unsupported values are refused.
+    fn apply_cell_action(
+        &mut self,
+        focus: CellFocus,
+        row_index: usize,
+        edit: CellEdit,
+    ) -> Result<(), String> {
+        let cell = self.cell_value(row_index, focus.column);
+        if let CellValue::Unsupported { type_name } = &cell {
+            return Err(unsupported_message(type_name));
+        }
+        let is_table_row = matches!(focus.target, CellTarget::Existing(_));
+        // An added cell with no edit already reads DEFAULT, so DEFAULT over it changes nothing.
+        let unchanged = match edit {
+            CellEdit::Null => is_table_row && cell.is_null(),
+            CellEdit::Default => !is_table_row,
+            CellEdit::Value(_) => false,
+        };
+        if unchanged {
+            return self.restore_cell(focus.target, focus.column);
+        }
+        self.apply_edit(focus.target, focus.column, edit)
+    }
+
+    fn cell_value(&self, row_index: usize, column: usize) -> CellValue {
+        self.grid
+            .as_ref()
+            .and_then(|grid| grid.rows().get(row_index))
+            .and_then(|row| row.get(column))
+            .cloned()
+            .unwrap_or(CellValue::Null)
     }
 
     pub(super) fn revert_active_cell(&mut self, cx: &mut Context<Self>) {
