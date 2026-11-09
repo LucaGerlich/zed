@@ -1381,10 +1381,63 @@ fn ssl_verify_full_with_root_cert_connects() {
     }
 
     let driver = PostgresDriver::new(runtime.clone());
-    let profile = ssl_profile(SslMode::VerifyFull, Some(ssl_root_cert_path()));
+    let mut profile = ssl_profile(SslMode::VerifyFull, Some(ssl_root_cert_path()));
+    profile.host = "localhost".to_string();
     runtime
         .block_on(async { driver.connect(&profile, test_password()).await })
-        .expect("verify-full with the generated CA should connect (SAN covers 127.0.0.1)");
+        .expect("verify-full with the generated CA should connect (SAN covers localhost)");
+}
+
+/// The server certificate covers only `localhost`, so reaching it as `127.0.0.1` must fail the
+/// hostname check even though the chain is trusted.
+#[test]
+fn ssl_verify_full_rejects_a_host_missing_from_the_certificate() {
+    let runtime = test_runtime();
+    if !require_ssl_test_db() {
+        return;
+    }
+
+    let driver = PostgresDriver::new(runtime.clone());
+    let profile = ssl_profile(SslMode::VerifyFull, Some(ssl_root_cert_path()));
+    let result = runtime.block_on(async { driver.connect(&profile, test_password()).await });
+
+    match result
+        .err()
+        .expect("verify-full must reject 127.0.0.1 when the certificate only names localhost")
+    {
+        // The wording comes from the platform TLS library ("host name mismatch" on macOS).
+        ConnectionError::Ssl { reason } => assert!(
+            reason.to_lowercase().contains("mismatch"),
+            "expected a host name mismatch, got: {reason}"
+        ),
+        other => panic!("expected Ssl error, got: {other:?}"),
+    }
+}
+
+#[test]
+fn ssl_prefer_with_unreadable_root_cert_fails_instead_of_falling_back() {
+    let runtime = test_runtime();
+    if !require_ssl_test_db() {
+        return;
+    }
+
+    let driver = PostgresDriver::new(runtime.clone());
+    let profile = ssl_profile(
+        SslMode::Prefer,
+        Some("/nonexistent/pgblade-ca.pem".to_string()),
+    );
+    let result = runtime.block_on(async { driver.connect(&profile, test_password()).await });
+
+    match result
+        .err()
+        .expect("prefer must not connect when its root certificate cannot be read")
+    {
+        ConnectionError::Ssl { reason } => assert!(
+            reason.contains("failed to read root certificate"),
+            "expected a root certificate read error, got: {reason}"
+        ),
+        other => panic!("expected Ssl error, got: {other:?}"),
+    }
 }
 
 #[test]

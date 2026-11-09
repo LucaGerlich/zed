@@ -119,9 +119,9 @@ generate_ssl_certificates() {
     openssl req -newkey rsa:2048 -nodes -keyout "$server_key" -out "$server_csr" \
         -subj "/CN=localhost" >/dev/null 2>&1
 
-    # Host-name checks need SAN entries for both the name and the IP the tests connect to.
+    # Only localhost is covered, so verify-full reaching the server as 127.0.0.1 fails its host-name check.
     printf '%s\n' \
-        "subjectAltName=DNS:localhost,IP:127.0.0.1" \
+        "subjectAltName=DNS:localhost" \
         "basicConstraints=CA:FALSE" \
         "keyUsage=digitalSignature,keyEncipherment" \
         "extendedKeyUsage=serverAuth" >"$server_ext"

@@ -42,12 +42,14 @@ impl TlsPolicy {
     /// `Err` means the profile is invalid for the mode and must fail before connecting.
     fn for_mode(mode: SslMode, has_root_cert: bool) -> Result<Self, &'static str> {
         match mode {
-            SslMode::Disable | SslMode::Prefer => Ok(Self {
+            SslMode::Disable => Ok(Self {
                 verify_chain: false,
                 verify_hostname: false,
                 pin_root_cert: false,
             }),
-            SslMode::Require => Ok(Self {
+            // A configured root certificate is trusted here too, so an unreadable one fails
+            // the connect instead of silently connecting without verification.
+            SslMode::Prefer | SslMode::Require => Ok(Self {
                 verify_chain: has_root_cert,
                 verify_hostname: false,
                 pin_root_cert: has_root_cert,
@@ -335,7 +337,7 @@ mod tests {
         };
 
         assert_eq!(policy(SslMode::Prefer, false), Ok(open));
-        assert_eq!(policy(SslMode::Prefer, true), Ok(open));
+        assert_eq!(policy(SslMode::Prefer, true), Ok(chain_only_pinned));
         assert_eq!(policy(SslMode::Require, false), Ok(open));
         assert_eq!(policy(SslMode::Require, true), Ok(chain_only_pinned));
         assert_eq!(policy(SslMode::VerifyCa, true), Ok(chain_only_pinned));
@@ -366,12 +368,22 @@ mod tests {
     }
 
     #[test]
-    fn prefer_ignores_unreadable_root_cert_path() {
+    fn prefer_refuses_an_unreadable_root_cert_path() {
         let mut profile = test_profile(SslMode::Prefer);
         profile.ssl_root_cert = Some("/nonexistent/pgblade-ca.pem".to_string());
 
-        let connector = PostgresDriver::build_tls_connector(&profile).unwrap();
-        assert!(connector.is_some());
+        let error = PostgresDriver::build_tls_connector(&profile)
+            .err()
+            .expect("a configured root certificate must be readable in prefer mode");
+        match error {
+            ConnectionError::Ssl { reason } => {
+                assert!(
+                    reason.contains("failed to read root certificate"),
+                    "{reason}"
+                );
+            }
+            other => panic!("expected Ssl error, got: {other:?}"),
+        }
     }
 
     #[test]
