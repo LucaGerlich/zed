@@ -85,6 +85,17 @@ pub struct ResultSet {
     pub truncated: bool,
 }
 
+/// Names one open result cursor on a user connection. Opaque to callers; each cursor a
+/// connection opens gets a new token, so a token outlives its cursor only as a stale value.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct CursorToken(u64);
+
+impl CursorToken {
+    pub fn new(generation: u64) -> Self {
+        Self(generation)
+    }
+}
+
 /// Outcome of executing a statement on the user connection.
 #[derive(Debug, Clone)]
 pub enum ExecutionOutcome {
@@ -93,6 +104,9 @@ pub enum ExecutionOutcome {
         rows: Vec<Vec<CellValue>>,
         /// More rows can be fetched with `fetch_more`.
         has_more: bool,
+        /// Set exactly when `has_more` is true: the cursor that `fetch_more` and
+        /// `close_cursor` must name. A later query on the same connection replaces it.
+        cursor: Option<CursorToken>,
         /// Rows were dropped because a non-cursor statement exceeded the cap.
         truncated: bool,
     },

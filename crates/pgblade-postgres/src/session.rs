@@ -13,7 +13,7 @@ use pgblade_core::classifier::{TransactionEffect, is_cursor_eligible, transactio
 use pgblade_core::data_edit::PlannedStatement;
 use pgblade_core::driver::{ApplyError, ApplyErrorKind, DatabaseSession};
 use pgblade_core::error::QueryError;
-use pgblade_core::result::{CellValue, ExecutionOutcome, METADATA_ROW_CAP, ResultSet};
+use pgblade_core::result::{CellValue, CursorToken, ExecutionOutcome, METADATA_ROW_CAP, ResultSet};
 use pgblade_core::sql_split::{leading_keyword, split_statements};
 
 use crate::error_map::map_query_error;
@@ -53,9 +53,12 @@ struct UserConnection {
 #[derive(Default)]
 struct UserState {
     cursor: Option<OpenCursor>,
+    /// Generation given to the next cursor, so every cursor on this connection has its own token.
+    next_cursor_generation: u64,
 }
 
 struct OpenCursor {
+    token: CursorToken,
     /// Whether the `DECLARE` succeeded; a cursor can be recorded before that
     /// so an interrupted `execute_user` still gets cleaned up by the next call.
     declared: bool,
@@ -131,8 +134,17 @@ impl UserConnection {
         result
     }
 
-    async fn fetch_more(&self, page_size: usize) -> Result<ExecutionOutcome, QueryError> {
+    async fn fetch_more(
+        &self,
+        token: CursorToken,
+        page_size: usize,
+    ) -> Result<ExecutionOutcome, QueryError> {
         let mut state = self.user_state.lock().await;
+        match state.cursor.as_ref().map(|cursor| cursor.token) {
+            Some(current) if current == token => {}
+            Some(_) => return Err(replaced_cursor_error()),
+            None => return Err(no_open_cursor_error()),
+        }
         let result = self.read_page(&mut state, page_size).await;
         if result.is_err() {
             self.abort_cursor(&mut state).await;
@@ -140,8 +152,13 @@ impl UserConnection {
         result
     }
 
-    async fn close_cursor(&self) -> Result<(), QueryError> {
+    /// Closes the cursor only when `token` still names it, so a stale holder cannot close
+    /// the cursor of a query that replaced its own.
+    async fn close_cursor(&self, token: CursorToken) -> Result<(), QueryError> {
         let mut state = self.user_state.lock().await;
+        if state.cursor.as_ref().map(|cursor| cursor.token) != Some(token) {
+            return Ok(());
+        }
         self.close_cursor_locked(&mut state, true).await
     }
 
@@ -241,7 +258,10 @@ impl UserConnection {
         if owns_transaction {
             self.batch("BEGIN").await?;
         }
+        let token = CursorToken::new(state.next_cursor_generation);
+        state.next_cursor_generation = state.next_cursor_generation.wrapping_add(1);
         state.cursor = Some(OpenCursor {
+            token,
             declared: false,
             owns_transaction,
             lookahead: Vec::new(),
@@ -284,10 +304,9 @@ impl UserConnection {
     ) -> Result<ExecutionOutcome, QueryError> {
         let page_size = page_size.max(1);
         let Some(cursor) = state.cursor.as_mut() else {
-            return Err(QueryError::Other {
-                message: "no open result cursor".to_string(),
-            });
+            return Err(no_open_cursor_error());
         };
+        let token = cursor.token;
 
         let wanted = page_size + 1 - cursor.lookahead.len().min(page_size);
         let statement = self
@@ -311,6 +330,7 @@ impl UserConnection {
             columns,
             rows,
             has_more,
+            cursor: has_more.then_some(token),
             truncated: false,
         })
     }
@@ -339,6 +359,7 @@ impl UserConnection {
             columns: extract_columns(statement.columns()),
             rows: collected.rows,
             has_more: false,
+            cursor: None,
             truncated: collected.truncated,
         })
     }
@@ -537,15 +558,19 @@ impl DatabaseSession for PostgresSession {
             .await
     }
 
-    async fn fetch_more(&self, page_size: usize) -> Result<ExecutionOutcome, QueryError> {
+    async fn fetch_more(
+        &self,
+        token: CursorToken,
+        page_size: usize,
+    ) -> Result<ExecutionOutcome, QueryError> {
         let user = self.user.clone();
-        self.run_on_runtime(async move { user.fetch_more(page_size).await })
+        self.run_on_runtime(async move { user.fetch_more(token, page_size).await })
             .await
     }
 
-    async fn close_cursor(&self) -> Result<(), QueryError> {
+    async fn close_cursor(&self, token: CursorToken) -> Result<(), QueryError> {
         let user = self.user.clone();
-        self.run_on_runtime(async move { user.close_cursor().await })
+        self.run_on_runtime(async move { user.close_cursor(token).await })
             .await
     }
 
@@ -612,6 +637,19 @@ impl DatabaseSession for PostgresSession {
 
     async fn load_schema_tree(&self) -> Result<pgblade_core::schema::SchemaTree, QueryError> {
         crate::introspection::fetch_schema_tree(&self.metadata).await
+    }
+}
+
+fn no_open_cursor_error() -> QueryError {
+    QueryError::Other {
+        message: "no open result cursor".to_string(),
+    }
+}
+
+fn replaced_cursor_error() -> QueryError {
+    QueryError::Other {
+        message: "This result's cursor was replaced by another query \u{2014} re-run to load more"
+            .to_string(),
     }
 }
 

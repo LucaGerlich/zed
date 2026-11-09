@@ -19,7 +19,9 @@ use pgblade_core::classifier::classify_sql;
 use pgblade_core::driver::DatabaseSession;
 use pgblade_core::error::QueryError;
 use pgblade_core::query::QueryClassification;
-use pgblade_core::result::{CellValue, ColumnMeta, ExecutionOutcome, METADATA_ROW_CAP, ResultSet};
+use pgblade_core::result::{
+    CellValue, ColumnMeta, CursorToken, ExecutionOutcome, METADATA_ROW_CAP, ResultSet,
+};
 use pgblade_core::sql_split::leading_keyword;
 
 /// Rows requested per round trip for the first page and each "Load more".
@@ -101,6 +103,8 @@ pub(crate) struct ResultTab {
     origin: QueryOrigin,
     /// The server holds rows beyond those in the grid.
     has_more: bool,
+    /// The cursor that pages the rows beyond the grid, while `has_more` is set.
+    cursor: Option<CursorToken>,
     /// The grid stopped at MAX_GRID_ROWS, so later rows were dropped.
     grid_truncated: bool,
     /// When true, this tab is pinned and won't be auto-closed or cleared.
@@ -119,6 +123,7 @@ impl ResultTab {
             runtime: None,
             origin: QueryOrigin::User,
             has_more: false,
+            cursor: None,
             grid_truncated: false,
             pinned: false,
         }
@@ -171,8 +176,8 @@ pub struct ResultPanel {
     tab_id_counter: u64,
     /// The tab whose rows the open user-connection cursor feeds.
     cursor_owner: Option<u64>,
-    /// The session may hold a cursor this panel opened and has not yet closed.
-    cursor_open: bool,
+    /// The cursor this panel opened on the user connection and has not closed, if any.
+    cursor: Option<CursorToken>,
     operation: Option<ActiveOperation>,
 }
 
@@ -211,7 +216,7 @@ impl ResultPanel {
             data_masking_enabled: false,
             tab_id_counter: 0,
             cursor_owner: None,
-            cursor_open: false,
+            cursor: None,
             operation: None,
         }
     }
@@ -352,7 +357,7 @@ impl ResultPanel {
     }
 
     pub(crate) fn is_busy_or_owns_cursor(&self) -> bool {
-        self.operation.is_some() || self.cursor_open
+        self.operation.is_some() || self.cursor.is_some()
     }
 
     /// Display DDL text in the result panel.
@@ -486,7 +491,7 @@ impl ResultPanel {
         ));
         // Executing a statement on the user connection replaces any open cursor.
         self.cursor_owner = None;
-        self.cursor_open = false;
+        self.cursor = None;
         self.begin_operation(&context, true, "Running EXPLAIN ANALYZE...".to_string());
         cx.notify();
 
@@ -645,15 +650,18 @@ impl ResultPanel {
             return;
         }
         self.cursor_owner = None;
-        let cursor_open = std::mem::take(&mut self.cursor_open);
-        if !operation.cancellable || !cursor_open {
-            return;
-        }
+        let cursor = self.cursor.take();
         let ActiveOperation {
-            session, runtime, ..
+            session,
+            runtime,
+            cancellable,
+            ..
         } = operation;
+        let Some(token) = cursor.filter(|_| cancellable) else {
+            return;
+        };
         cx.spawn(async move |_this, _cx| {
-            close_cursor(session, &runtime).await;
+            close_cursor(session, token, &runtime).await;
         })
         .detach();
     }
@@ -693,7 +701,7 @@ impl ResultPanel {
             return false;
         }
         // The statement about to run replaces any cursor from the previous one.
-        self.cursor_open = false;
+        self.cursor = None;
         self.set_operation_status(format!("Running statement {number} of {total}"));
         cx.notify();
         true
@@ -725,7 +733,7 @@ impl ResultPanel {
     fn open_rows_tab(&mut self, tab: ResultTab) {
         if tab.has_more {
             self.cursor_owner = Some(tab.id);
-            self.cursor_open = true;
+            self.cursor = tab.cursor;
         }
         self.push_tab(tab);
     }
@@ -776,7 +784,9 @@ impl ResultPanel {
         if self.operation.is_some() {
             return;
         }
-        self.cursor_open = false;
+        let Some(token) = self.cursor.take() else {
+            return;
+        };
         let Some(context) = self
             .tabs
             .iter()
@@ -789,7 +799,7 @@ impl ResultPanel {
             session, runtime, ..
         } = context;
         cx.spawn(async move |_this, _cx| {
-            close_cursor(session, &runtime).await;
+            close_cursor(session, token, &runtime).await;
         })
         .detach();
     }
@@ -889,7 +899,7 @@ impl ResultPanel {
         }
         // Executing a statement on the user connection replaces any open cursor.
         self.cursor_owner = None;
-        self.cursor_open = false;
+        self.cursor = None;
         self.set_tab_state(tab_id, ResultState::Loading);
         self.begin_operation(context, true, "Refreshing...".to_string());
         cx.notify();
@@ -921,16 +931,14 @@ impl ResultPanel {
         self.cursor_owner = None;
         // A page with more rows leaves the cursor open. A cancel leaves its state unknown, so it is
         // treated as open and closed when the operation ends. Any other outcome has closed it.
-        self.cursor_open = matches!(
-            &outcome,
-            Ok(ExecutionOutcome::Rows { has_more: true, .. }) | Err(QueryError::Cancelled)
-        );
+        self.cursor = cursor_after(&outcome);
         let state = match outcome {
             Ok(ExecutionOutcome::Rows {
                 columns,
                 rows,
                 has_more,
                 truncated,
+                ..
             }) => {
                 if has_more && self.tab_exists(tab_id) {
                     self.cursor_owner = Some(tab_id);
@@ -966,6 +974,9 @@ impl ResultPanel {
         let Some(context) = tab.query_context() else {
             return;
         };
+        let Some(token) = self.cursor else {
+            return;
+        };
         let tab_id = tab.id;
         let previous = tab.state.clone();
         if !matches!(previous, ResultState::Success { .. }) {
@@ -978,8 +989,10 @@ impl ResultPanel {
         let session = context.session.clone();
         let runtime = context.runtime.clone();
         cx.spawn(async move |this, cx| {
-            let outcome =
-                run_on_runtime(&runtime, async move { session.fetch_more(PAGE_SIZE).await }).await;
+            let outcome = run_on_runtime(&runtime, async move {
+                session.fetch_more(token, PAGE_SIZE).await
+            })
+            .await;
             this.update(cx, |panel, cx| {
                 panel.finish_load_more(tab_id, previous, outcome, context, cx);
             })
@@ -996,10 +1009,8 @@ impl ResultPanel {
         context: QueryContext,
         cx: &mut Context<Self>,
     ) {
-        self.cursor_open = matches!(
-            &outcome,
-            Ok(ExecutionOutcome::Rows { has_more: true, .. }) | Err(QueryError::Cancelled)
-        );
+        let cursor = cursor_after(&outcome);
+        self.cursor = cursor;
         match outcome {
             Ok(ExecutionOutcome::Rows { rows, has_more, .. }) => {
                 let (state, cut_short) =
@@ -1010,14 +1021,14 @@ impl ResultPanel {
                     tab.has_more = server_has_more;
                     tab.grid_truncated = cut_short;
                 }
-                self.cursor_open = server_has_more;
+                self.cursor = if server_has_more { cursor } else { None };
                 self.cursor_owner = (server_has_more && self.tab_exists(tab_id)).then_some(tab_id);
-                if cut_short && has_more {
+                if let Some(token) = cursor.filter(|_| cut_short && has_more) {
                     let QueryContext {
                         session, runtime, ..
                     } = context;
                     cx.spawn(async move |_this, _cx| {
-                        close_cursor(session, &runtime).await;
+                        close_cursor(session, token, &runtime).await;
                     })
                     .detach();
                 }
@@ -1071,11 +1082,14 @@ impl ResultPanel {
         self.begin_operation(&context, true, "Loading all rows...".to_string());
         cx.notify();
 
+        let Some(token) = self.cursor else {
+            return;
+        };
         let session = context.session.clone();
         let runtime = context.runtime.clone();
         let row_cap = self.grid_row_cap;
         cx.spawn(async move |this, cx| {
-            let drained = drain_cursor(session, runtime, rows, row_cap).await;
+            let drained = drain_cursor(session, token, runtime, rows, row_cap).await;
             this.update(cx, |panel, cx| {
                 panel.finish_load_all(tab_id, grid, duration_ms, drained, cx);
             })
@@ -1094,7 +1108,7 @@ impl ResultPanel {
     ) {
         // Draining ends with the cursor closed or aborted, except when cancelled mid-drain.
         self.cursor_owner = None;
-        self.cursor_open = matches!(&drained.error, Some(QueryError::Cancelled));
+        self.cursor = None;
         let DrainedRows {
             rows,
             has_more,
@@ -2233,6 +2247,7 @@ async fn run_script(this: WeakEntity<ResultPanel>, cx: &mut AsyncApp, script: Sc
                 columns,
                 rows,
                 has_more,
+                cursor,
                 truncated,
             }) => {
                 log.lines.push(output_line(
@@ -2253,6 +2268,7 @@ async fn run_script(this: WeakEntity<ResultPanel>, cx: &mut AsyncApp, script: Sc
                     let tab_id = panel.allocate_tab_id();
                     let mut tab = ResultTab::new(tab_id, label, state).with_query(sql, &context);
                     tab.has_more = has_more;
+                    tab.cursor = cursor;
                     tab.grid_truncated = truncated;
                     panel.open_rows_tab(tab);
                 })
@@ -2325,7 +2341,13 @@ async fn time_read_query(
     let elapsed_micros = start.elapsed().as_micros();
 
     // Plain queries keep a server-side cursor open until it is closed.
-    session.close_cursor().await?;
+    if let ExecutionOutcome::Rows {
+        cursor: Some(token),
+        ..
+    } = &outcome
+    {
+        session.close_cursor(*token).await?;
+    }
 
     Ok(match outcome {
         ExecutionOutcome::Rows { rows, has_more, .. } => PerformanceSample {
@@ -2341,8 +2363,23 @@ async fn time_read_query(
     })
 }
 
-pub(crate) async fn close_cursor(session: Arc<dyn DatabaseSession>, runtime: &Runtime) {
-    if let Err(error) = run_on_runtime(runtime, async move { session.close_cursor().await }).await {
+/// The cursor a finished fetch leaves open. A failed statement leaves none: the session aborts
+/// its cursor on failure.
+fn cursor_after(outcome: &Result<ExecutionOutcome, QueryError>) -> Option<CursorToken> {
+    match outcome {
+        Ok(ExecutionOutcome::Rows { cursor, .. }) => *cursor,
+        _ => None,
+    }
+}
+
+pub(crate) async fn close_cursor(
+    session: Arc<dyn DatabaseSession>,
+    token: CursorToken,
+    runtime: &Runtime,
+) {
+    if let Err(error) =
+        run_on_runtime(runtime, async move { session.close_cursor(token).await }).await
+    {
         tracing::warn!(%error, "failed to close result cursor");
     }
 }
@@ -2351,6 +2388,7 @@ pub(crate) async fn close_cursor(session: Arc<dyn DatabaseSession>, runtime: &Ru
 /// rows, closing the cursor when the server still holds rows.
 async fn drain_cursor(
     session: Arc<dyn DatabaseSession>,
+    token: CursorToken,
     runtime: Arc<Runtime>,
     mut rows: Vec<Vec<CellValue>>,
     row_cap: usize,
@@ -2358,7 +2396,7 @@ async fn drain_cursor(
     loop {
         let next_session = session.clone();
         let outcome = run_on_runtime(&runtime, async move {
-            next_session.fetch_more(LOAD_ALL_CHUNK_SIZE).await
+            next_session.fetch_more(token, LOAD_ALL_CHUNK_SIZE).await
         })
         .await;
         match outcome {
@@ -2370,7 +2408,7 @@ async fn drain_cursor(
                 rows.extend(chunk);
                 if apply_row_cap(&mut rows, row_cap, has_more) {
                     if has_more {
-                        close_cursor(session, &runtime).await;
+                        close_cursor(session, token, &runtime).await;
                     }
                     return DrainedRows {
                         rows,

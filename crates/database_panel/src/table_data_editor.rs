@@ -7,8 +7,8 @@ use std::sync::Arc;
 
 use editor::Editor;
 use gpui::{
-    App, Context, Entity, EventEmitter, FocusHandle, Focusable, Subscription, WeakEntity, Window,
-    div,
+    App, Context, Entity, EventEmitter, FocusHandle, Focusable, KeyDownEvent, Subscription,
+    WeakEntity, Window, div,
 };
 use tokio::runtime::Runtime;
 use ui::prelude::*;
@@ -18,7 +18,7 @@ use workspace::{Item, Workspace};
 use pgblade_core::connection::ConnectionId;
 use pgblade_core::driver::DatabaseSession;
 use pgblade_core::error::QueryError;
-use pgblade_core::result::ExecutionOutcome;
+use pgblade_core::result::{CursorToken, ExecutionOutcome};
 use pgblade_core::schema::{ColumnInfo, SchemaTree, TableEntry, TableKind};
 
 use crate::connection_panel::{ConnectionPanel, qualified_table_name};
@@ -136,7 +136,7 @@ enum PageKind {
 
 enum PageRequest {
     Query(String),
-    NextPage,
+    NextPage(CursorToken),
 }
 
 pub struct TableDataEditor {
@@ -155,8 +155,8 @@ pub struct TableDataEditor {
     error: Option<String>,
     has_more: bool,
     truncated: bool,
-    /// This editor opened a cursor on the user connection and has not closed it yet.
-    cursor_open: Cell<bool>,
+    /// The cursor this editor opened on the user connection and has not closed yet.
+    cursor: Cell<Option<CursorToken>>,
     busy: bool,
     /// The connection panel still holds the session this editor was opened on.
     connected: bool,
@@ -203,7 +203,7 @@ impl TableDataEditor {
             error: None,
             has_more: false,
             truncated: false,
-            cursor_open: Cell::new(false),
+            cursor: Cell::new(None),
             busy: false,
             connected: true,
             closed: Cell::new(false),
@@ -286,7 +286,7 @@ impl TableDataEditor {
         let request = match kind {
             PageKind::Replace => {
                 // Executing on the user connection replaces any cursor this editor left open.
-                self.cursor_open.set(false);
+                self.cursor.set(None);
                 PageRequest::Query(select_sql(
                     &qualified_table_name(&self.target.schema, &self.target.table),
                     &self.applied_filter,
@@ -294,10 +294,10 @@ impl TableDataEditor {
                 ))
             }
             PageKind::Append => {
-                if !self.cursor_open.get() {
+                let Some(token) = self.cursor.get() else {
                     return;
-                }
-                PageRequest::NextPage
+                };
+                PageRequest::NextPage(token)
             }
         };
         self.busy = true;
@@ -310,7 +310,7 @@ impl TableDataEditor {
             let outcome = run_on_runtime(&runtime, async move {
                 match request {
                     PageRequest::Query(sql) => session.execute_user(&sql, PAGE_SIZE).await,
-                    PageRequest::NextPage => session.fetch_more(PAGE_SIZE).await,
+                    PageRequest::NextPage(token) => session.fetch_more(token, PAGE_SIZE).await,
                 }
             })
             .await;
@@ -332,9 +332,10 @@ impl TableDataEditor {
                 columns,
                 rows,
                 has_more,
+                cursor,
                 truncated,
             }) => {
-                self.cursor_open.set(has_more);
+                self.cursor.set(cursor);
                 self.has_more = has_more;
                 self.truncated = truncated;
                 match kind {
@@ -357,13 +358,13 @@ impl TableDataEditor {
                 }
             }
             Ok(ExecutionOutcome::Command { .. }) => {
-                self.cursor_open.set(false);
+                self.cursor.set(None);
                 self.has_more = false;
                 self.grid = None;
                 self.error = Some("The query returned no rows.".to_string());
             }
             Err(error) => {
-                self.cursor_open.set(false);
+                self.cursor.set(None);
                 self.has_more = false;
                 if kind == PageKind::Replace {
                     self.grid = None;
@@ -395,12 +396,12 @@ impl TableDataEditor {
     /// Closes the cursor this editor opened, if it is still open. Closing happens on the
     /// runtime, so a tab closing or a connection dropping never waits on the UI.
     fn release_cursor(&self, cx: &mut Context<Self>) {
-        if !self.cursor_open.replace(false) {
+        let Some(token) = self.cursor.take() else {
             return;
-        }
+        };
         let session = Arc::clone(&self.session);
         let runtime = Arc::clone(&self.runtime);
-        cx.spawn(async move |_, _| close_cursor(session, &runtime).await)
+        cx.spawn(async move |_, _| close_cursor(session, token, &runtime).await)
             .detach();
     }
 
@@ -420,8 +421,24 @@ impl TableDataEditor {
             .py_1()
             .gap_1()
             .items_center()
-            .child(input_field(&self.where_editor, cx))
-            .child(input_field(&self.order_editor, cx))
+            .child(input_field(
+                &self.where_editor,
+                cx.listener(|this, event: &KeyDownEvent, _window, cx| {
+                    if event.keystroke.key == "enter" {
+                        this.apply_inputs(cx);
+                    }
+                }),
+                cx,
+            ))
+            .child(input_field(
+                &self.order_editor,
+                cx.listener(|this, event: &KeyDownEvent, _window, cx| {
+                    if event.keystroke.key == "enter" {
+                        this.apply_inputs(cx);
+                    }
+                }),
+                cx,
+            ))
             .child(
                 Button::new("data-editor-apply", "Apply")
                     .style(ButtonStyle::Subtle)
@@ -534,6 +551,7 @@ impl TableDataEditor {
             visible,
             TableOptions {
                 interaction: self.table_interaction.clone(),
+                // Editing needs the real values, so masking stays off in the editor.
                 masking_enabled: false,
                 overrides: None,
                 on_sort,
@@ -557,9 +575,14 @@ fn sql_input(
     })
 }
 
-fn input_field(editor: &Entity<Editor>, cx: &Context<TableDataEditor>) -> impl IntoElement {
+fn input_field(
+    editor: &Entity<Editor>,
+    on_key_down: impl Fn(&KeyDownEvent, &mut Window, &mut App) + 'static,
+    cx: &Context<TableDataEditor>,
+) -> impl IntoElement {
     div()
         .flex_1()
+        .on_key_down(on_key_down)
         .h(px(28.))
         .px_1()
         .bg(cx.theme().colors().editor_background)
@@ -616,12 +639,12 @@ impl Item for TableDataEditor {
 
 impl Drop for TableDataEditor {
     fn drop(&mut self) {
-        if !self.cursor_open.get() {
+        let Some(token) = self.cursor.get() else {
             return;
-        }
+        };
         let session = Arc::clone(&self.session);
         self.runtime.spawn(async move {
-            if let Err(error) = session.close_cursor().await {
+            if let Err(error) = session.close_cursor(token).await {
                 tracing::warn!(%error, "failed to close table editor cursor");
             }
         });

@@ -1,5 +1,5 @@
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use async_trait::async_trait;
 use futures::channel::oneshot;
@@ -7,7 +7,7 @@ use gpui::{AppContext as _, Entity, TestAppContext};
 use pgblade_core::data_edit::PlannedStatement;
 use pgblade_core::driver::{ApplyError, ApplyErrorKind, DatabaseSession};
 use pgblade_core::error::{PostgresErrorDetails, QueryError};
-use pgblade_core::result::{CellValue, ColumnMeta, ExecutionOutcome, ResultSet};
+use pgblade_core::result::{CellValue, ColumnMeta, CursorToken, ExecutionOutcome, ResultSet};
 use pgblade_core::schema::DatabaseInfo;
 
 use std::sync::Arc;
@@ -30,6 +30,9 @@ struct FakeSession {
     executed: Mutex<Vec<String>>,
     /// Rows already delivered by the open cursor, or None when no cursor is open.
     cursor: Mutex<Option<usize>>,
+    /// Token of the open cursor. Any other statement replaces it, as on the real connection.
+    cursor_token: Mutex<Option<CursorToken>>,
+    next_token: AtomicU64,
     /// Holds the next `execute_user` for this statement until the sender fires.
     execute_gate: Mutex<Option<(String, oneshot::Receiver<()>)>>,
     /// Holds the next `fetch_more` until the sender fires.
@@ -52,6 +55,10 @@ impl FakeSession {
 
     fn closes(&self) -> usize {
         self.closes.load(Ordering::SeqCst)
+    }
+
+    fn issue_token(&self) -> CursorToken {
+        CursorToken::new(self.next_token.fetch_add(1, Ordering::SeqCst))
     }
 }
 
@@ -115,6 +122,9 @@ impl DatabaseSession for FakeSession {
             .lock()
             .expect("executed lock")
             .push(sql.to_string());
+        // Any statement on the user connection replaces the open cursor.
+        *self.cursor.lock().expect("cursor lock") = None;
+        *self.cursor_token.lock().expect("token lock") = None;
         let gate = {
             let mut gate = self.execute_gate.lock().expect("execute gate lock");
             match gate.take() {
@@ -137,15 +147,19 @@ impl DatabaseSession for FakeSession {
                 }],
                 rows: vec![vec![CellValue::Text("[]".to_string())]],
                 has_more: false,
+                cursor: None,
                 truncated: false,
             }),
             "SELECT" if sql.contains("big") => {
                 let (rows, has_more) = big_table_page(0, page_size);
                 *self.cursor.lock().expect("cursor lock") = has_more.then_some(rows.len());
+                let cursor = has_more.then(|| self.issue_token());
+                *self.cursor_token.lock().expect("token lock") = cursor;
                 Ok(ExecutionOutcome::Rows {
                     columns: column(),
                     rows,
                     has_more,
+                    cursor,
                     truncated: false,
                 })
             }
@@ -153,6 +167,7 @@ impl DatabaseSession for FakeSession {
                 columns: column(),
                 rows: vec![row(1)],
                 has_more: false,
+                cursor: None,
                 truncated: false,
             }),
             "INSERT" => Ok(ExecutionOutcome::Command {
@@ -162,6 +177,7 @@ impl DatabaseSession for FakeSession {
                 columns: column(),
                 rows: vec![row(2)],
                 has_more: false,
+                cursor: None,
                 truncated: false,
             }),
             "CREATE" => Ok(ExecutionOutcome::Command {
@@ -178,10 +194,19 @@ impl DatabaseSession for FakeSession {
         }
     }
 
-    async fn fetch_more(&self, page_size: usize) -> Result<ExecutionOutcome, QueryError> {
+    async fn fetch_more(
+        &self,
+        token: CursorToken,
+        page_size: usize,
+    ) -> Result<ExecutionOutcome, QueryError> {
         let gate = self.fetch_gate.lock().expect("fetch gate lock").take();
         if let Some(receiver) = gate {
             receiver.await.ok();
+        }
+        if *self.cursor_token.lock().expect("token lock") != Some(token) {
+            return Err(QueryError::Other {
+                message: "This result's cursor was replaced by another query".to_string(),
+            });
         }
         let delivered = self.cursor.lock().expect("cursor lock").take();
         let Some(delivered) = delivered else {
@@ -191,15 +216,24 @@ impl DatabaseSession for FakeSession {
         };
         let (rows, has_more) = big_table_page(delivered, page_size);
         *self.cursor.lock().expect("cursor lock") = has_more.then_some(delivered + rows.len());
+        if !has_more {
+            *self.cursor_token.lock().expect("token lock") = None;
+        }
         Ok(ExecutionOutcome::Rows {
             columns: column(),
             rows,
             has_more,
+            cursor: has_more.then_some(token),
             truncated: false,
         })
     }
 
-    async fn close_cursor(&self) -> Result<(), QueryError> {
+    async fn close_cursor(&self, token: CursorToken) -> Result<(), QueryError> {
+        let mut current = self.cursor_token.lock().expect("token lock");
+        if *current != Some(token) {
+            return Ok(());
+        }
+        *current = None;
         *self.cursor.lock().expect("cursor lock") = None;
         self.closes.fetch_add(1, Ordering::SeqCst);
         Ok(())
@@ -636,7 +670,7 @@ async fn performance_analysis_is_refused_while_a_cursor_is_open(cx: &mut TestApp
     assert_eq!(session.closes(), 0);
     panel.read_with(cx, |panel, _| {
         assert!(panel.operation.is_none());
-        assert!(panel.cursor_open);
+        assert!(panel.cursor.is_some());
         assert!(panel.cursor_owner.is_some());
         assert_eq!(panel.tabs.last().expect("a busy tab").label, "Busy");
         assert!(!panel.tabs.iter().any(|tab| tab.label == "Perf Analysis"));

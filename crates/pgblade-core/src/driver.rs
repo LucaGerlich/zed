@@ -3,7 +3,7 @@ use async_trait::async_trait;
 use crate::connection::ConnectionProfile;
 use crate::data_edit::PlannedStatement;
 use crate::error::{ConnectionError, QueryError};
-use crate::result::{ExecutionOutcome, ResultSet};
+use crate::result::{CursorToken, ExecutionOutcome, ResultSet};
 use crate::schema::{DatabaseInfo, SchemaTree};
 
 /// Trait boundary for database drivers.
@@ -113,11 +113,16 @@ pub trait DatabaseSession: Send + Sync {
         statements: Vec<PlannedStatement>,
     ) -> Result<Vec<u64>, ApplyError>;
 
-    /// Fetch the next page of the open result cursor.
-    async fn fetch_more(&self, page_size: usize) -> Result<ExecutionOutcome, QueryError>;
+    /// Fetch the next page of the result cursor named by `cursor`. Fails when another
+    /// query has replaced that cursor, so a stale holder never reads another query's rows.
+    async fn fetch_more(
+        &self,
+        cursor: CursorToken,
+        page_size: usize,
+    ) -> Result<ExecutionOutcome, QueryError>;
 
-    /// Close the open result cursor, if any.
-    async fn close_cursor(&self) -> Result<(), QueryError>;
+    /// Close the result cursor named by `cursor`. A no-op when it was already replaced or closed.
+    async fn close_cursor(&self, cursor: CursorToken) -> Result<(), QueryError>;
 
     /// Whether the user connection is inside an explicit transaction.
     fn in_transaction(&self) -> bool;

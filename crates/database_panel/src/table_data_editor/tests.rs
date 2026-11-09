@@ -10,7 +10,7 @@ use pgblade_core::connection::ConnectionId;
 use pgblade_core::data_edit::PlannedStatement;
 use pgblade_core::driver::{ApplyError, ApplyErrorKind, DatabaseSession};
 use pgblade_core::error::QueryError;
-use pgblade_core::result::{CellValue, ColumnMeta, ExecutionOutcome, ResultSet};
+use pgblade_core::result::{CellValue, ColumnMeta, CursorToken, ExecutionOutcome, ResultSet};
 use pgblade_core::schema::{
     ColumnInfo, DatabaseInfo, SchemaEntry, SchemaInfo, SchemaTree, TableEntry, TableInfo, TableKind,
 };
@@ -88,6 +88,7 @@ impl DatabaseSession for FakeSession {
             columns: columns(),
             rows: rows(&[1, 2]),
             has_more: self.has_more,
+            cursor: self.has_more.then_some(CursorToken::new(7)),
             truncated: false,
         })
     }
@@ -105,16 +106,21 @@ impl DatabaseSession for FakeSession {
         })
     }
 
-    async fn fetch_more(&self, _page_size: usize) -> Result<ExecutionOutcome, QueryError> {
+    async fn fetch_more(
+        &self,
+        _cursor: CursorToken,
+        _page_size: usize,
+    ) -> Result<ExecutionOutcome, QueryError> {
         Ok(ExecutionOutcome::Rows {
             columns: columns(),
             rows: rows(&[3]),
             has_more: false,
+            cursor: None,
             truncated: false,
         })
     }
 
-    async fn close_cursor(&self) -> Result<(), QueryError> {
+    async fn close_cursor(&self, _cursor: CursorToken) -> Result<(), QueryError> {
         self.closes.fetch_add(1, Ordering::SeqCst);
         Ok(())
     }
@@ -402,4 +408,30 @@ async fn reopening_a_table_focuses_its_existing_tab(cx: &mut TestAppContext) {
         })
         .expect("workspace window");
     assert_eq!(editors, 1);
+}
+
+#[gpui::test]
+async fn enter_in_the_filter_applies_it(cx: &mut TestAppContext) {
+    init_test(cx);
+    let session = FakeSession::new(false);
+    let tree = keyed_tree();
+    let shared: Arc<dyn DatabaseSession> = session.clone();
+    let (editor, cx) = cx.add_window_view(|window, cx| {
+        TableDataEditor::new(source(shared, Some(&tree)), None, window, cx)
+    });
+    editor.update_in(cx, |editor, window, cx| {
+        let input = editor.where_editor.clone();
+        input.update(cx, |input, cx| {
+            input.set_text("status = 'open'", window, cx)
+        });
+        let focus = input.read(cx).focus_handle(cx);
+        window.focus(&focus, cx);
+    });
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+
+    assert_eq!(
+        session.executed().last().cloned(),
+        Some(select_sql(&qualified(), "status = 'open'", ""))
+    );
 }

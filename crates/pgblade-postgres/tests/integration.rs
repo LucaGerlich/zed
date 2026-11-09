@@ -16,7 +16,7 @@ use pgblade_core::connection::{ConnectionId, ConnectionProfile, Environment, Ssh
 use pgblade_core::data_edit::PlannedStatement;
 use pgblade_core::driver::{ApplyErrorKind, DatabaseDriver, DatabaseSession};
 use pgblade_core::error::{ConnectionError, PostgresErrorDetails, QueryError};
-use pgblade_core::result::{CellValue, ExecutionOutcome, ResultSet};
+use pgblade_core::result::{CellValue, CursorToken, ExecutionOutcome, ResultSet};
 use pgblade_postgres::PostgresDriver;
 use tokio::runtime::Runtime;
 
@@ -531,12 +531,13 @@ fn cursor_pages_through_large_table() {
             .execute_user("SELECT id FROM public.big_table ORDER BY id", 500)
             .await
             .unwrap();
+        let token = cursor_token_of(&first).expect("cursor is open");
         let (rows, has_more, truncated) = rows_of(first);
         assert_eq!(integers(&rows), (1..=500).collect::<Vec<i64>>());
         assert!(has_more);
         assert!(!truncated);
 
-        let second = session.fetch_more(500).await.unwrap();
+        let second = session.fetch_more(token, 500).await.unwrap();
         let (rows, has_more, _) = rows_of(second);
         assert_eq!(integers(&rows), (501..=1000).collect::<Vec<i64>>());
         assert!(has_more);
@@ -545,6 +546,53 @@ fn cursor_pages_through_large_table() {
         let (rows, has_more, _) = rows_of(next);
         assert_eq!(integers(&rows), vec![1]);
         assert!(!has_more);
+        assert!(!session.in_transaction());
+    });
+}
+
+fn cursor_token_of(outcome: &ExecutionOutcome) -> Option<CursorToken> {
+    match outcome {
+        ExecutionOutcome::Rows { cursor, .. } => *cursor,
+        other => panic!("expected rows, got: {other:?}"),
+    }
+}
+
+#[test]
+fn stale_cursor_token_cannot_read_another_querys_rows() {
+    let runtime = test_runtime();
+    if !require_test_db(&runtime) {
+        return;
+    }
+    let session = connect_with(&runtime, &test_profile());
+
+    runtime.block_on(async {
+        let first_a = session
+            .execute_user("SELECT id FROM public.big_table ORDER BY id", 500)
+            .await
+            .unwrap();
+        let token_a = cursor_token_of(&first_a).expect("cursor A is open");
+
+        let first_b = session
+            .execute_user("SELECT id FROM public.big_table ORDER BY id DESC", 500)
+            .await
+            .unwrap();
+        let token_b = cursor_token_of(&first_b).expect("cursor B is open");
+        assert_ne!(token_a, token_b);
+        let (rows_b_first, _, _) = rows_of(first_b);
+        let last_of_first_b = *integers(&rows_b_first).last().expect("page B has rows");
+
+        let stale = session.fetch_more(token_a, 500).await;
+        match stale {
+            Err(QueryError::Other { message }) => assert!(message.contains("replaced")),
+            other => panic!("stale fetch must fail, got: {other:?}"),
+        }
+
+        session.close_cursor(token_a).await.unwrap();
+        let (rows_b_second, _, _) = rows_of(session.fetch_more(token_b, 500).await.unwrap());
+        assert_eq!(integers(&rows_b_second)[0], last_of_first_b - 1);
+
+        session.close_cursor(token_b).await.unwrap();
+        assert!(session.fetch_more(token_b, 500).await.is_err());
         assert!(!session.in_transaction());
     });
 }
@@ -562,16 +610,20 @@ fn cursor_reports_exact_has_more_at_page_boundary() {
             .execute_user("SELECT generate_series(1, 6)", 3)
             .await
             .unwrap();
+        let token = cursor_token_of(&first).expect("cursor is open");
         let (rows, has_more, _) = rows_of(first);
         assert_eq!(integers(&rows), vec![1, 2, 3]);
         assert!(has_more);
 
-        let second = session.fetch_more(3).await.unwrap();
+        let second = session.fetch_more(token, 3).await.unwrap();
         let (rows, has_more, _) = rows_of(second);
         assert_eq!(integers(&rows), vec![4, 5, 6]);
         assert!(!has_more);
 
-        let err = session.fetch_more(3).await.expect_err("cursor is closed");
+        let err = session
+            .fetch_more(token, 3)
+            .await
+            .expect_err("cursor is closed");
         assert!(
             matches!(&err, QueryError::Other { message } if message == "no open result cursor"),
             "unexpected error: {err:?}"
@@ -801,6 +853,7 @@ fn metadata_connection_works_while_cursor_is_open() {
             .execute_user("SELECT id FROM public.big_table ORDER BY id", 100)
             .await
             .unwrap();
+        let token = cursor_token_of(&first).expect("cursor is open");
         assert!(rows_of(first).1);
 
         let tree = session.load_schema_tree().await.unwrap();
@@ -813,12 +866,12 @@ fn metadata_connection_works_while_cursor_is_open() {
         }));
         session.ping().await.unwrap();
 
-        let second = session.fetch_more(100).await.unwrap();
+        let second = session.fetch_more(token, 100).await.unwrap();
         assert_eq!(
             integers(&rows_of(second).0),
             (101..=200).collect::<Vec<i64>>()
         );
-        session.close_cursor().await.unwrap();
+        session.close_cursor(token).await.unwrap();
         assert!(!session.in_transaction());
     });
 }
