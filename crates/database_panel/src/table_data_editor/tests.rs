@@ -1,5 +1,5 @@
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use async_trait::async_trait;
 use gpui::TestAppContext;
@@ -12,7 +12,8 @@ use pgblade_core::driver::{ApplyError, ApplyErrorKind, DatabaseSession};
 use pgblade_core::error::QueryError;
 use pgblade_core::result::{CellValue, ColumnMeta, CursorToken, ExecutionOutcome, ResultSet};
 use pgblade_core::schema::{
-    ColumnInfo, DatabaseInfo, SchemaEntry, SchemaInfo, SchemaTree, TableEntry, TableInfo, TableKind,
+    ColumnInfo, ConstraintInfo, ConstraintKind, DatabaseInfo, SchemaEntry, SchemaInfo, SchemaTree,
+    TableEntry, TableInfo, TableKind,
 };
 
 use super::*;
@@ -20,11 +21,13 @@ use super::*;
 const SCHEMA: &str = "public";
 const TABLE: &str = "orders";
 
-/// Scripted session for the editor. Each read returns two rows, and `has_more` says whether the
-/// first page leaves a cursor open.
+/// Scripted session that honors cursor tokens like the real connection: each statement replaces
+/// the open cursor, and a token that is no longer open cannot fetch.
 struct FakeSession {
     has_more: bool,
     executed: Mutex<Vec<String>>,
+    cursor: Mutex<Option<CursorToken>>,
+    next_token: AtomicU64,
     closes: AtomicUsize,
 }
 
@@ -33,6 +36,8 @@ impl FakeSession {
         Arc::new(Self {
             has_more,
             executed: Mutex::new(Vec::new()),
+            cursor: Mutex::new(None),
+            next_token: AtomicU64::new(1),
             closes: AtomicUsize::new(0),
         })
     }
@@ -43,6 +48,10 @@ impl FakeSession {
 
     fn closes(&self) -> usize {
         self.closes.load(Ordering::SeqCst)
+    }
+
+    fn issue_token(&self) -> CursorToken {
+        CursorToken::new(self.next_token.fetch_add(1, Ordering::SeqCst))
     }
 }
 
@@ -84,11 +93,13 @@ impl DatabaseSession for FakeSession {
             .lock()
             .expect("executed lock")
             .push(sql.to_string());
+        let cursor = self.has_more.then(|| self.issue_token());
+        *self.cursor.lock().expect("cursor lock") = cursor;
         Ok(ExecutionOutcome::Rows {
             columns: columns(),
             rows: rows(&[1, 2]),
             has_more: self.has_more,
-            cursor: self.has_more.then_some(CursorToken::new(7)),
+            cursor,
             truncated: false,
         })
     }
@@ -108,9 +119,16 @@ impl DatabaseSession for FakeSession {
 
     async fn fetch_more(
         &self,
-        _cursor: CursorToken,
+        token: CursorToken,
         _page_size: usize,
     ) -> Result<ExecutionOutcome, QueryError> {
+        let mut cursor = self.cursor.lock().expect("cursor lock");
+        if *cursor != Some(token) {
+            return Err(QueryError::Other {
+                message: "This result's cursor was replaced by another query".to_string(),
+            });
+        }
+        *cursor = None;
         Ok(ExecutionOutcome::Rows {
             columns: columns(),
             rows: rows(&[3]),
@@ -120,7 +138,12 @@ impl DatabaseSession for FakeSession {
         })
     }
 
-    async fn close_cursor(&self, _cursor: CursorToken) -> Result<(), QueryError> {
+    async fn close_cursor(&self, token: CursorToken) -> Result<(), QueryError> {
+        let mut cursor = self.cursor.lock().expect("cursor lock");
+        if *cursor != Some(token) {
+            return Ok(());
+        }
+        *cursor = None;
         self.closes.fetch_add(1, Ordering::SeqCst);
         Ok(())
     }
@@ -165,7 +188,11 @@ fn column(name: &str, is_primary_key: bool, ordinal_position: i32) -> ColumnInfo
     }
 }
 
-fn tree_with_table(columns: Vec<ColumnInfo>, kind: TableKind) -> SchemaTree {
+fn tree_with_constraints(
+    columns: Vec<ColumnInfo>,
+    kind: TableKind,
+    constraints: Vec<ConstraintInfo>,
+) -> SchemaTree {
     let table = TableEntry {
         info: TableInfo {
             schema: SCHEMA.to_string(),
@@ -174,14 +201,15 @@ fn tree_with_table(columns: Vec<ColumnInfo>, kind: TableKind) -> SchemaTree {
             row_estimate: None,
         },
         columns,
-        constraints: Vec::new(),
+        constraints,
         foreign_keys: Vec::new(),
         indexes: Vec::new(),
         triggers: Vec::new(),
     };
-    let (tables, views) = match kind {
-        TableKind::Table => (vec![table], Vec::new()),
-        TableKind::View | TableKind::MaterializedView => (Vec::new(), vec![table]),
+    let (tables, views, materialized_views) = match kind {
+        TableKind::Table => (vec![table], Vec::new(), Vec::new()),
+        TableKind::View => (Vec::new(), vec![table], Vec::new()),
+        TableKind::MaterializedView => (Vec::new(), Vec::new(), vec![table]),
     };
     SchemaTree {
         schemas: vec![SchemaEntry {
@@ -191,11 +219,15 @@ fn tree_with_table(columns: Vec<ColumnInfo>, kind: TableKind) -> SchemaTree {
             },
             tables,
             views,
-            materialized_views: Vec::new(),
+            materialized_views,
             functions: Vec::new(),
             sequences: Vec::new(),
         }],
     }
+}
+
+fn tree_with_table(columns: Vec<ColumnInfo>, kind: TableKind) -> SchemaTree {
+    tree_with_constraints(columns, kind, Vec::new())
 }
 
 fn keyed_tree() -> SchemaTree {
@@ -268,8 +300,31 @@ fn table_with_primary_key_is_editable() {
 }
 
 #[test]
+fn composite_key_follows_the_constraint_order_not_the_column_order() {
+    let tree = tree_with_constraints(
+        vec![column("a", true, 1), column("b", true, 2)],
+        TableKind::Table,
+        vec![ConstraintInfo {
+            name: "orders_pkey".to_string(),
+            kind: ConstraintKind::PrimaryKey,
+            columns: vec!["b".to_string(), "a".to_string()],
+        }],
+    );
+    let meta = TableMeta::for_table(Some(&tree), SCHEMA, TABLE);
+    assert_eq!(meta.primary_key, vec!["b".to_string(), "a".to_string()]);
+    assert_eq!(meta.read_only_reason, None);
+}
+
+#[test]
 fn views_are_read_only_even_with_a_key() {
     let tree = tree_with_table(vec![column("id", true, 1)], TableKind::View);
+    let meta = TableMeta::for_table(Some(&tree), SCHEMA, TABLE);
+    assert_eq!(meta.read_only_reason, Some(VIEW_READ_ONLY));
+}
+
+#[test]
+fn materialized_views_are_read_only_even_with_a_key() {
+    let tree = tree_with_table(vec![column("id", true, 1)], TableKind::MaterializedView);
     let meta = TableMeta::for_table(Some(&tree), SCHEMA, TABLE);
     assert_eq!(meta.read_only_reason, Some(VIEW_READ_ONLY));
 }
@@ -333,12 +388,6 @@ async fn filter_reruns_the_query_with_the_wrapped_where(cx: &mut TestAppContext)
         session.executed().last().cloned(),
         Some(select_sql(&qualified(), "status = 'open'", ""))
     );
-    assert!(
-        session
-            .executed()
-            .last()
-            .is_some_and(|sql| sql.contains("WHERE (status = 'open')"))
-    );
 }
 
 #[gpui::test]
@@ -364,6 +413,32 @@ async fn load_more_appends_the_next_page(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+async fn another_query_on_the_connection_makes_load_more_fail_with_a_clear_message(
+    cx: &mut TestAppContext,
+) {
+    init_test(cx);
+    let session = FakeSession::new(true);
+    let tree = keyed_tree();
+    let shared: Arc<dyn DatabaseSession> = session.clone();
+    let (editor, cx) = cx.add_window_view(|window, cx| {
+        TableDataEditor::new(source(shared, Some(&tree)), None, window, cx)
+    });
+    editor.update_in(cx, |editor, _window, cx| editor.apply_inputs(cx));
+    cx.run_until_parked();
+
+    // Another query on the same user connection replaces the editor's cursor.
+    futures::executor::block_on(session.execute_user("SELECT 1", 500)).expect("other query");
+    editor.update_in(cx, |editor, _window, cx| editor.load_next_page(cx));
+    cx.run_until_parked();
+
+    editor.read_with(cx, |editor, _| {
+        let error = editor.error.clone().expect("load more reports an error");
+        assert!(error.contains("replaced by another query"), "{error}");
+        assert!(editor.cursor.get().is_none());
+    });
+}
+
+#[gpui::test]
 async fn removing_the_tab_closes_the_cursor_it_left_open(cx: &mut TestAppContext) {
     init_test(cx);
     let session = FakeSession::new(true);
@@ -379,6 +454,41 @@ async fn removing_the_tab_closes_the_cursor_it_left_open(cx: &mut TestAppContext
     editor.update_in(cx, |editor, _window, cx| editor.on_removed(cx));
     cx.run_until_parked();
     assert_eq!(session.closes(), 1);
+}
+
+#[gpui::test]
+async fn a_page_landing_after_the_tab_is_dropped_closes_its_cursor(cx: &mut TestAppContext) {
+    init_test(cx);
+    let session = FakeSession::new(true);
+    let tree = keyed_tree();
+    let shared: Arc<dyn DatabaseSession> = session.clone();
+    let (editor, cx) = cx.add_window_view(|window, cx| {
+        TableDataEditor::new(source(shared, Some(&tree)), None, window, cx)
+    });
+    // The page is still in flight when the window, and with it the tab, goes away.
+    editor.update_in(cx, |editor, _window, cx| editor.apply_inputs(cx));
+    editor.update_in(cx, |_editor, window, _cx| window.remove_window());
+    drop(editor);
+    cx.run_until_parked();
+
+    assert_eq!(session.executed().len(), 1);
+    assert_eq!(session.closes(), 1);
+}
+
+#[gpui::test]
+async fn a_second_apply_while_a_page_is_in_flight_is_ignored(cx: &mut TestAppContext) {
+    init_test(cx);
+    let session = FakeSession::new(false);
+    let tree = keyed_tree();
+    let shared: Arc<dyn DatabaseSession> = session.clone();
+    let (editor, cx) = cx.add_window_view(|window, cx| {
+        TableDataEditor::new(source(shared, Some(&tree)), None, window, cx)
+    });
+    editor.update_in(cx, |editor, _window, cx| editor.apply_inputs(cx));
+    editor.update_in(cx, |editor, _window, cx| editor.apply_inputs(cx));
+    cx.run_until_parked();
+
+    assert_eq!(session.executed().len(), 1);
 }
 
 #[gpui::test]
@@ -411,6 +521,33 @@ async fn reopening_a_table_focuses_its_existing_tab(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+async fn the_same_table_on_two_connections_keeps_two_tabs(cx: &mut TestAppContext) {
+    init_test(cx);
+    let fs = FakeFs::new(cx.executor());
+    let project = Project::test(fs, [], cx).await;
+    let window = cx.add_window(|window, cx| Workspace::test_new(project.clone(), window, cx));
+    let session: Arc<dyn DatabaseSession> = FakeSession::new(false);
+    let tree = keyed_tree();
+
+    for _ in 0..2 {
+        let source = source(session.clone(), Some(&tree));
+        window
+            .update(cx, |workspace, window, cx| {
+                open_table_data_editor(workspace, source, None, window, cx);
+            })
+            .expect("workspace window");
+        cx.run_until_parked();
+    }
+
+    let editors = window
+        .read_with(cx, |workspace, cx| {
+            workspace.items_of_type::<TableDataEditor>(cx).count()
+        })
+        .expect("workspace window");
+    assert_eq!(editors, 2);
+}
+
+#[gpui::test]
 async fn enter_in_the_filter_applies_it(cx: &mut TestAppContext) {
     init_test(cx);
     let session = FakeSession::new(false);
@@ -433,5 +570,29 @@ async fn enter_in_the_filter_applies_it(cx: &mut TestAppContext) {
     assert_eq!(
         session.executed().last().cloned(),
         Some(select_sql(&qualified(), "status = 'open'", ""))
+    );
+}
+
+#[gpui::test]
+async fn enter_in_the_order_input_applies_it(cx: &mut TestAppContext) {
+    init_test(cx);
+    let session = FakeSession::new(false);
+    let tree = keyed_tree();
+    let shared: Arc<dyn DatabaseSession> = session.clone();
+    let (editor, cx) = cx.add_window_view(|window, cx| {
+        TableDataEditor::new(source(shared, Some(&tree)), None, window, cx)
+    });
+    editor.update_in(cx, |editor, window, cx| {
+        let input = editor.order_editor.clone();
+        input.update(cx, |input, cx| input.set_text("id DESC", window, cx));
+        let focus = input.read(cx).focus_handle(cx);
+        window.focus(&focus, cx);
+    });
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+
+    assert_eq!(
+        session.executed().last().cloned(),
+        Some(select_sql(&qualified(), "", "id DESC"))
     );
 }

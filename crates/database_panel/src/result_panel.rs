@@ -929,8 +929,8 @@ impl ResultPanel {
         cx: &mut Context<Self>,
     ) {
         self.cursor_owner = None;
-        // A page with more rows leaves the cursor open. A cancel leaves its state unknown, so it is
-        // treated as open and closed when the operation ends. Any other outcome has closed it.
+        // Only a successful page can leave a cursor open: every error, cancel included, makes the
+        // session abort its cursor.
         self.cursor = cursor_after(&outcome);
         let state = match outcome {
             Ok(ExecutionOutcome::Rows {
@@ -1010,7 +1010,6 @@ impl ResultPanel {
         cx: &mut Context<Self>,
     ) {
         let cursor = cursor_after(&outcome);
-        self.cursor = cursor;
         match outcome {
             Ok(ExecutionOutcome::Rows { rows, has_more, .. }) => {
                 let (state, cut_short) =
@@ -1037,9 +1036,11 @@ impl ResultPanel {
                 // The cursor's position is unknown after a cancel, so the tab offers a re-run instead.
                 self.set_tab_state(tab_id, previous);
                 self.cursor_owner = None;
+                self.cursor = None;
             }
             Ok(ExecutionOutcome::Command { .. }) => {
                 self.cursor_owner = None;
+                self.cursor = None;
                 self.set_tab_state(
                     tab_id,
                     ResultState::Error(
@@ -1049,6 +1050,7 @@ impl ResultPanel {
             }
             Err(error) => {
                 self.cursor_owner = None;
+                self.cursor = None;
                 self.set_tab_state(tab_id, ResultState::Error(format_query_error(&error)));
             }
         }
@@ -1106,7 +1108,8 @@ impl ResultPanel {
         drained: DrainedRows,
         cx: &mut Context<Self>,
     ) {
-        // Draining ends with the cursor closed or aborted, except when cancelled mid-drain.
+        // Draining ends with the cursor closed: the server closes it after its last page, and the
+        // session aborts it on any error, cancel included.
         self.cursor_owner = None;
         self.cursor = None;
         let DrainedRows {
@@ -2365,7 +2368,7 @@ async fn time_read_query(
 
 /// The cursor a finished fetch leaves open. A failed statement leaves none: the session aborts
 /// its cursor on failure.
-fn cursor_after(outcome: &Result<ExecutionOutcome, QueryError>) -> Option<CursorToken> {
+pub(crate) fn cursor_after(outcome: &Result<ExecutionOutcome, QueryError>) -> Option<CursorToken> {
     match outcome {
         Ok(ExecutionOutcome::Rows { cursor, .. }) => *cursor,
         _ => None,

@@ -1,6 +1,6 @@
 use std::pin::pin;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use async_trait::async_trait;
 use futures::StreamExt;
@@ -50,11 +50,13 @@ struct UserConnection {
     in_transaction: AtomicBool,
 }
 
+/// Shared by every connection, so a token names one cursor in the whole process: a token from one
+/// session can never match another session's cursor.
+static NEXT_CURSOR_GENERATION: AtomicU64 = AtomicU64::new(0);
+
 #[derive(Default)]
 struct UserState {
     cursor: Option<OpenCursor>,
-    /// Generation given to the next cursor, so every cursor on this connection has its own token.
-    next_cursor_generation: u64,
 }
 
 struct OpenCursor {
@@ -258,8 +260,7 @@ impl UserConnection {
         if owns_transaction {
             self.batch("BEGIN").await?;
         }
-        let token = CursorToken::new(state.next_cursor_generation);
-        state.next_cursor_generation = state.next_cursor_generation.wrapping_add(1);
+        let token = CursorToken::new(NEXT_CURSOR_GENERATION.fetch_add(1, Ordering::Relaxed));
         state.cursor = Some(OpenCursor {
             token,
             declared: false,

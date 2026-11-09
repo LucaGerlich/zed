@@ -19,11 +19,13 @@ use pgblade_core::connection::ConnectionId;
 use pgblade_core::driver::DatabaseSession;
 use pgblade_core::error::QueryError;
 use pgblade_core::result::{CursorToken, ExecutionOutcome};
-use pgblade_core::schema::{ColumnInfo, SchemaTree, TableEntry, TableKind};
+use pgblade_core::schema::{ColumnInfo, ConstraintKind, SchemaTree, TableEntry, TableKind};
 
 use crate::connection_panel::{ConnectionPanel, qualified_table_name};
 use crate::data_grid::{DataGrid, GridCallback, TableOptions, render_table};
-use crate::result_panel::{PAGE_SIZE, close_cursor, format_query_error, run_on_runtime};
+use crate::result_panel::{
+    PAGE_SIZE, close_cursor, cursor_after, format_query_error, run_on_runtime,
+};
 
 const NO_PRIMARY_KEY: &str = "No primary key \u{2014} read-only";
 const VIEW_READ_ONLY: &str = "Views are read-only";
@@ -59,11 +61,7 @@ impl TableMeta {
         };
         let mut columns = entry.columns.clone();
         columns.sort_by_key(|column| column.ordinal_position);
-        let primary_key: Vec<String> = columns
-            .iter()
-            .filter(|column| column.is_primary_key)
-            .map(|column| column.name.clone())
-            .collect();
+        let primary_key = primary_key_columns(entry, &columns);
         let read_only_reason = if !matches!(entry.info.kind, TableKind::Table) {
             Some(VIEW_READ_ONLY)
         } else if primary_key.is_empty() {
@@ -77,6 +75,23 @@ impl TableMeta {
             read_only_reason,
         }
     }
+}
+
+/// Key columns in the key's own order, which can differ from the column order. Falls back to
+/// the key flags when the schema tree has no primary-key constraint.
+fn primary_key_columns(entry: &TableEntry, columns: &[ColumnInfo]) -> Vec<String> {
+    if let Some(constraint) = entry
+        .constraints
+        .iter()
+        .find(|constraint| constraint.kind == ConstraintKind::PrimaryKey)
+    {
+        return constraint.columns.clone();
+    }
+    columns
+        .iter()
+        .filter(|column| column.is_primary_key)
+        .map(|column| column.name.clone())
+        .collect()
 }
 
 fn find_table<'a>(tree: &'a SchemaTree, schema: &str, table: &str) -> Option<&'a TableEntry> {
@@ -235,6 +250,9 @@ impl TableDataEditor {
     /// Re-binds to the connection's current session after a reconnect, refreshes the table
     /// details and reloads the first page. Does nothing while the connection is still gone.
     fn refresh(&mut self, cx: &mut Context<Self>) {
+        if self.busy {
+            return;
+        }
         let Some(panel) = self.connection_panel.as_ref().and_then(WeakEntity::upgrade) else {
             return;
         };
@@ -307,15 +325,23 @@ impl TableDataEditor {
         let session = Arc::clone(&self.session);
         let runtime = Arc::clone(&self.runtime);
         cx.spawn(async move |this, cx| {
-            let outcome = run_on_runtime(&runtime, async move {
-                match request {
-                    PageRequest::Query(sql) => session.execute_user(&sql, PAGE_SIZE).await,
-                    PageRequest::NextPage(token) => session.fetch_more(token, PAGE_SIZE).await,
+            let outcome = run_on_runtime(&runtime, {
+                let session = Arc::clone(&session);
+                async move {
+                    match request {
+                        PageRequest::Query(sql) => session.execute_user(&sql, PAGE_SIZE).await,
+                        PageRequest::NextPage(token) => session.fetch_more(token, PAGE_SIZE).await,
+                    }
                 }
             })
             .await;
-            this.update(cx, |editor, cx| editor.finish_page(kind, outcome, cx))
-                .ok();
+            let opened = cursor_after(&outcome);
+            let delivered = this.update(cx, |editor, cx| editor.finish_page(kind, outcome, cx));
+            // The tab was dropped before the page landed, so nothing else will close the cursor
+            // this page opened.
+            if let (Err(_), Some(token)) = (&delivered, opened) {
+                close_cursor(session, token, &runtime).await;
+            }
         })
         .detach();
     }

@@ -598,6 +598,36 @@ fn stale_cursor_token_cannot_read_another_querys_rows() {
 }
 
 #[test]
+fn cursor_tokens_are_unique_across_sessions() {
+    let runtime = test_runtime();
+    if !require_test_db(&runtime) {
+        return;
+    }
+    let first = connect_with(&runtime, &test_profile());
+    let second = connect_with(&runtime, &test_profile());
+
+    runtime.block_on(async {
+        let outcome_a = first
+            .execute_user("SELECT id FROM public.big_table ORDER BY id", 500)
+            .await
+            .unwrap();
+        let token_a = cursor_token_of(&outcome_a).expect("cursor A is open");
+        let outcome_b = second
+            .execute_user("SELECT id FROM public.big_table ORDER BY id", 500)
+            .await
+            .unwrap();
+        let token_b = cursor_token_of(&outcome_b).expect("cursor B is open");
+        assert_ne!(token_a, token_b);
+
+        assert!(second.fetch_more(token_a, 500).await.is_err());
+        let (rows, _, _) = rows_of(first.fetch_more(token_a, 500).await.unwrap());
+        assert_eq!(integers(&rows)[0], 501);
+        first.close_cursor(token_a).await.unwrap();
+        second.close_cursor(token_b).await.unwrap();
+    });
+}
+
+#[test]
 fn cursor_reports_exact_has_more_at_page_boundary() {
     let runtime = test_runtime();
     if !require_test_db(&runtime) {
