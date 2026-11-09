@@ -73,10 +73,7 @@ impl CompletionProvider for SqlCompletionProvider {
         let snapshot = buf.text();
         let before_cursor = &snapshot[..offset.min(snapshot.len())];
 
-        let word_start = before_cursor
-            .rfind(|c: char| c.is_whitespace() || "(),;.\"'".contains(c))
-            .map(|i| i + 1)
-            .unwrap_or(0);
+        let word_start = word_start_offset(before_cursor);
         let prefix = &before_cursor[word_start..];
 
         if prefix.len() < 2 {
@@ -205,5 +202,33 @@ impl CompletionProvider for SqlCompletionProvider {
         } else {
             true
         }
+    }
+}
+
+/// Byte offset where the word before the cursor starts. Advances by the matched character's
+/// UTF-8 length, since a multibyte separator such as a non-breaking space is more than one byte.
+fn word_start_offset(before_cursor: &str) -> usize {
+    before_cursor
+        .char_indices()
+        .rev()
+        .find(|(_, character)| character.is_whitespace() || "(),;.\"'".contains(*character))
+        .map_or(0, |(index, character)| index + character.len_utf8())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::word_start_offset;
+
+    #[test]
+    fn word_start_skips_a_multibyte_whitespace_separator() {
+        let before_cursor = "select\u{00A0}us";
+        assert_eq!(&before_cursor[word_start_offset(before_cursor)..], "us");
+    }
+
+    #[test]
+    fn word_start_follows_ascii_separators() {
+        assert_eq!(word_start_offset("select u"), 7);
+        assert_eq!(word_start_offset("from(us"), 5);
+        assert_eq!(word_start_offset("users"), 0);
     }
 }
