@@ -160,6 +160,37 @@ pub fn password_for_test(
     }
 }
 
+/// libpq's own default: encrypt when the server offers TLS, without failing against servers that do not.
+pub const DEFAULT_SSL_MODE: SslMode = SslMode::Prefer;
+
+/// Plaintext to a remote host sends credentials and data unencrypted, so the form warns about it.
+/// Empty hosts and Unix socket paths are local by definition.
+pub fn plaintext_remote_host_warning(ssl_mode: SslMode, host: &str) -> Option<&'static str> {
+    if ssl_mode != SslMode::Disable || is_local_host(host) {
+        return None;
+    }
+    Some(
+        "Traffic to this host is not encrypted. Use Prefer or Require unless the server is on a trusted local network.",
+    )
+}
+
+fn is_local_host(host: &str) -> bool {
+    let trimmed = host.trim();
+    if trimmed.is_empty() || trimmed.starts_with('/') {
+        return true;
+    }
+    if trimmed.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    let address = trimmed
+        .strip_prefix('[')
+        .and_then(|inner| inner.strip_suffix(']'))
+        .unwrap_or(trimmed);
+    address
+        .parse::<std::net::IpAddr>()
+        .is_ok_and(|ip| ip.is_loopback())
+}
+
 /// Whether a root certificate path is read for this mode. The form shows its field only for these modes.
 pub fn ssl_mode_uses_root_cert(ssl_mode: SslMode) -> bool {
     matches!(
@@ -744,5 +775,44 @@ mod tests {
         assert!(!missing.contains("into the connection form"));
         assert!(missing.contains("Nothing was loaded"));
         assert!(!missing.contains("postgres://"));
+    }
+
+    #[test]
+    fn new_connections_default_to_tls_when_available() {
+        assert_eq!(DEFAULT_SSL_MODE, SslMode::Prefer);
+    }
+
+    #[test]
+    fn plaintext_warning_is_shown_only_for_disabled_tls_on_remote_hosts() {
+        for remote in ["db.example.com", "10.0.0.5", "2001:db8::1", "[2001:db8::1]"] {
+            assert!(
+                plaintext_remote_host_warning(SslMode::Disable, remote).is_some(),
+                "{remote} should warn"
+            );
+        }
+        for local in [
+            "localhost",
+            "LOCALHOST",
+            "127.0.0.1",
+            "127.0.0.2",
+            "::1",
+            "[::1]",
+            "",
+            "  localhost  ",
+            "/var/run/postgresql",
+        ] {
+            assert!(
+                plaintext_remote_host_warning(SslMode::Disable, local).is_none(),
+                "{local} should not warn"
+            );
+        }
+        for mode in [
+            SslMode::Prefer,
+            SslMode::Require,
+            SslMode::VerifyCa,
+            SslMode::VerifyFull,
+        ] {
+            assert!(plaintext_remote_host_warning(mode, "db.example.com").is_none());
+        }
     }
 }

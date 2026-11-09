@@ -1,5 +1,5 @@
 use super::ConnectionPanel;
-use crate::connection_form::ssl_mode_uses_root_cert;
+use crate::connection_form::{plaintext_remote_host_warning, ssl_mode_uses_root_cert};
 use editor::Editor;
 use gpui::*;
 use pgblade_core::connection::{Environment, SshAuth, SslMode};
@@ -315,6 +315,19 @@ impl ConnectionPanel {
             .child(self.render_environment_selector(cx))
             .child(self.render_read_only_toggle(cx))
             .child(self.render_ssl_mode_selector(cx))
+            .when_some(
+                plaintext_remote_host_warning(
+                    self.form_ssl_mode,
+                    &self.host_editor.read(cx).text(cx),
+                ),
+                |form, warning| {
+                    form.child(
+                        Label::new(warning)
+                            .size(LabelSize::XSmall)
+                            .color(Color::Warning),
+                    )
+                },
+            )
             .when(ssl_mode_uses_root_cert(self.form_ssl_mode), |form| {
                 form.child(self.render_editor_field(
                     "Root certificate",

@@ -1,3 +1,4 @@
+use crate::connection_form::DEFAULT_SSL_MODE;
 use crate::connection_registry::ConnectionRegistry;
 use crate::editor_binding::EditorKey;
 use crate::navigator_key::NodeKey;
@@ -276,7 +277,7 @@ impl ConnectionPanel {
             ssl_root_cert_editor,
             url_editor,
             form_environment: Environment::Local,
-            form_ssl_mode: SslMode::Disable,
+            form_ssl_mode: DEFAULT_SSL_MODE,
             form_read_only: false,
             form_is_copy: false,
             ssh_enabled: false,

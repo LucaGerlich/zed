@@ -1,12 +1,10 @@
 use super::ConnectionPanel;
 use crate::connection_form::{
-    FormPrefill, SaveIdentity, TargetFields, parse_connection_url, parse_port, password_for_test,
-    resolve_save_identity, stored_root_cert, validate_target,
+    DEFAULT_SSL_MODE, FormPrefill, SaveIdentity, TargetFields, parse_connection_url, parse_port,
+    password_for_test, resolve_save_identity, stored_root_cert, validate_target,
 };
 use gpui::*;
-use pgblade_core::connection::{
-    ConnectionId, ConnectionProfile, Environment, SshAuth, SshConfig, SslMode,
-};
+use pgblade_core::connection::{ConnectionId, ConnectionProfile, Environment, SshAuth, SshConfig};
 use pgblade_core::driver::DatabaseDriver;
 
 pub(super) const DEFAULT_SSH_PORT: u16 = 22;
@@ -43,7 +41,7 @@ impl ConnectionPanel {
                 editor.set_text("", window, cx);
             });
             self.form_environment = Environment::Local;
-            self.form_ssl_mode = SslMode::Disable;
+            self.form_ssl_mode = DEFAULT_SSL_MODE;
             self.form_read_only = false;
             self.form_is_copy = false;
 
