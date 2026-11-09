@@ -13,7 +13,9 @@ use ui::{
 use workspace::Workspace;
 use workspace::dock::{DockPosition, Panel, PanelEvent};
 
-use pgblade_core::connection::{ConnectionProfile, Environment, SshAuth, SshConfig, SslMode};
+use pgblade_core::connection::{
+    ConnectionId, ConnectionProfile, Environment, SshAuth, SshConfig, SslMode,
+};
 use pgblade_core::driver::{DatabaseDriver, DatabaseSession};
 use pgblade_core::error::QueryError;
 use pgblade_core::schema::{SchemaTree, TableEntry, TableKind};
@@ -23,6 +25,7 @@ use pgblade_postgres::PostgresDriver;
 
 use crate::ResultPanel;
 use crate::SqlCompletionProvider;
+use crate::connection_registry::ConnectionRegistry;
 
 /// A complete string literal for `value`, valid under either setting of
 /// standard_conforming_strings. Plain text is single-quoted. Text with a backslash becomes an
@@ -323,6 +326,19 @@ pub fn register(workspace: &mut Workspace) {
     });
 }
 
+/// One open connection, keyed by its profile id in `ConnectionPanel::connections`.
+struct ActiveConnection {
+    profile: ConnectionProfile,
+    session: Arc<dyn DatabaseSession>,
+    // Never read: held so the ssh process lives until this connection is dropped
+    _ssh_tunnel: Option<SshTunnel>,
+    schema_tree: Option<SchemaTree>,
+    connected_at: std::time::Instant,
+    // Background loops; dropping a task cancels its loop
+    health_check_task: Option<Task<()>>,
+    schema_task: Option<Task<()>>,
+}
+
 pub struct ConnectionPanel {
     focus_handle: FocusHandle,
     active: bool,
@@ -348,12 +364,7 @@ pub struct ConnectionPanel {
     // Database connection
     runtime: Arc<Runtime>,
     driver: PostgresDriver,
-    session: Option<Arc<dyn DatabaseSession>>,
-    connected_profile: Option<ConnectionProfile>,
-    // Active SSH tunnel (kept alive while connected)
-    ssh_tunnel: Option<SshTunnel>,
-    // Schema tree state
-    schema_tree: Option<SchemaTree>,
+    connections: ConnectionRegistry<ActiveConnection>,
     expanded_nodes: HashSet<String>,
     // Workspace reference for cross-panel communication
     workspace: WeakEntity<Workspace>,
@@ -361,10 +372,6 @@ pub struct ConnectionPanel {
     error_message: Option<String>,
     // When editing an existing connection, holds the original ID
     editing_connection_id: Option<pgblade_core::connection::ConnectionId>,
-    // Timestamp when the current connection was established
-    connected_at: Option<std::time::Instant>,
-    // Background health check loop; dropping it cancels the loop
-    health_check_task: Option<Task<()>>,
     // SQL completion provider shared with editors for inline completions
     sql_completion_provider: Rc<SqlCompletionProvider>,
     // Connections whose keychain password was written by the user this session;
@@ -482,16 +489,11 @@ impl ConnectionPanel {
             storage,
             runtime,
             driver,
-            session: None,
-            connected_profile: None,
-            ssh_tunnel: None,
-            schema_tree: None,
+            connections: ConnectionRegistry::default(),
             expanded_nodes: HashSet::new(),
             workspace,
             error_message: None,
             editing_connection_id: None,
-            connected_at: None,
-            health_check_task: None,
             sql_completion_provider,
             user_written_connection_ids: HashSet::new(),
         }
@@ -857,67 +859,85 @@ impl ConnectionPanel {
 
     pub fn connect(
         &mut self,
-        mut profile: ConnectionProfile,
+        profile: ConnectionProfile,
         password: String,
         cx: &mut Context<Self>,
     ) {
-        // Clear any previous error
         self.error_message = None;
 
-        // Establish SSH tunnel if configured
-        if profile.ssh.enabled {
+        let tunnel_task = profile.ssh.enabled.then(|| {
+            let ssh_config = profile.ssh.clone();
             let original_host = profile.host.clone();
             let original_port = profile.port;
-
-            match SshTunnel::start(&profile.ssh, &original_host, original_port) {
-                Ok(tunnel) => {
-                    tracing::info!(
-                        "SSH tunnel established: localhost:{} -> {}:{}",
-                        tunnel.local_port(),
-                        original_host,
-                        original_port
-                    );
-                    profile.host = "127.0.0.1".to_string();
-                    profile.port = tunnel.local_port();
-                    self.ssh_tunnel = Some(tunnel);
-                }
-                Err(e) => {
-                    tracing::error!("SSH tunnel failed: {e}");
-                    self.error_message = Some(format!("SSH tunnel failed: {e}"));
-                    cx.notify();
-                    return;
-                }
-            }
-        }
-
+            cx.background_spawn(async move {
+                SshTunnel::start(&ssh_config, &original_host, original_port)
+            })
+        });
         let driver = self.driver.clone();
         let runtime = self.runtime.clone();
-        let connect_profile = profile.clone();
+        let connection_id = profile.id;
 
         cx.spawn(async move |this, cx| {
+            let mut connect_profile = profile;
+            let tunnel = match tunnel_task {
+                Some(task) => match task.await {
+                    Ok(tunnel) => {
+                        tracing::info!(
+                            "SSH tunnel established: localhost:{} -> {}:{}",
+                            tunnel.local_port(),
+                            connect_profile.host,
+                            connect_profile.port
+                        );
+                        connect_profile.host = "127.0.0.1".to_string();
+                        connect_profile.port = tunnel.local_port();
+                        Some(tunnel)
+                    }
+                    Err(error) => {
+                        tracing::error!("SSH tunnel failed: {error}");
+                        this.update(cx, |panel, cx| {
+                            panel.error_message = Some(format!("SSH tunnel failed: {error}"));
+                            cx.notify();
+                        })
+                        .ok();
+                        return;
+                    }
+                },
+                None => None,
+            };
+
+            let driver_profile = connect_profile.clone();
             let result = runtime
-                .spawn(async move { driver.connect(&connect_profile, &password).await })
+                .spawn(async move { driver.connect(&driver_profile, &password).await })
                 .await;
 
             match result {
                 Ok(Ok(session)) => {
                     let session: Arc<dyn DatabaseSession> = Arc::from(session);
                     this.update(cx, |panel, cx| {
-                        panel.session = Some(session);
-                        panel.connected_profile = Some(profile.clone());
-                        panel.connected_at = Some(std::time::Instant::now());
+                        // Replacing an entry drops its old session, tunnel and tasks.
+                        panel.connections.insert(
+                            connection_id,
+                            ActiveConnection {
+                                profile: connect_profile,
+                                session,
+                                _ssh_tunnel: tunnel,
+                                schema_tree: None,
+                                connected_at: std::time::Instant::now(),
+                                health_check_task: None,
+                                schema_task: None,
+                            },
+                        );
                         tracing::info!("database connection established");
                         cx.emit(PanelEvent::Activate);
                         cx.notify();
-                        panel.fetch_schema(cx);
-                        panel.start_health_check(cx);
+                        panel.fetch_schema(connection_id, cx);
+                        panel.start_health_check(connection_id, cx);
                     })
                     .ok();
                 }
                 Ok(Err(e)) => {
                     tracing::error!("connection failed: {e}");
                     this.update(cx, |panel, cx| {
-                        panel.ssh_tunnel = None;
                         panel.error_message = Some(format!("Connection failed: {e}"));
                         cx.notify();
                     })
@@ -926,7 +946,6 @@ impl ConnectionPanel {
                 Err(e) => {
                     tracing::error!("runtime error: {e}");
                     this.update(cx, |panel, cx| {
-                        panel.ssh_tunnel = None;
                         panel.error_message = Some(format!("Runtime error: {e}"));
                         cx.notify();
                     })
@@ -937,13 +956,17 @@ impl ConnectionPanel {
         .detach();
     }
 
-    pub fn fetch_schema(&mut self, cx: &mut Context<Self>) {
-        let Some(session) = self.session.clone() else {
+    /// Introspects the schema of one open connection. A result arriving after
+    /// that connection was closed or replaced is dropped.
+    pub fn fetch_schema(&mut self, connection_id: ConnectionId, cx: &mut Context<Self>) {
+        let Some(entry) = self.connections.get(connection_id) else {
             return;
         };
+        let session = entry.session.clone();
+        let expected_session = session.clone();
         let runtime = self.runtime.clone();
 
-        cx.spawn(async move |this, cx| {
+        let task = cx.spawn(async move |this, cx| {
             let result = runtime
                 .spawn(async move {
                     let schemas = session.list_schemas().await?;
@@ -1000,29 +1023,7 @@ impl ConnectionPanel {
             match result {
                 Ok(Ok(tree)) => {
                     this.update(cx, |panel, cx| {
-                        // Auto-expand default nodes
-                        if let Some(profile) = &panel.connected_profile {
-                            panel
-                                .expanded_nodes
-                                .insert(format!("conn:{}", profile.name));
-                            panel
-                                .expanded_nodes
-                                .insert(format!("db:{}", profile.database));
-                            for schema in &tree.schemas {
-                                if schema.info.is_default {
-                                    panel
-                                        .expanded_nodes
-                                        .insert(format!("schema:{}", schema.info.name));
-                                    panel
-                                        .expanded_nodes
-                                        .insert(format!("tables:{}", schema.info.name));
-                                }
-                            }
-                        }
-                        let items = crate::sql_completion::build_completion_items(&tree);
-                        panel.sql_completion_provider.set_items(items);
-                        panel.schema_tree = Some(tree);
-                        cx.notify();
+                        panel.apply_schema_tree(connection_id, &expected_session, tree, cx);
                     })
                     .ok();
                 }
@@ -1033,31 +1034,79 @@ impl ConnectionPanel {
                     tracing::error!("runtime error during schema fetch: {e}");
                 }
             }
-        })
-        .detach();
+        });
+
+        if let Some(entry) = self.connections.get_mut(connection_id) {
+            entry.schema_task = Some(task);
+        }
     }
 
-    /// Start a background health check that pings the database every 30 seconds.
-    /// If the connection is lost, the panel resets to disconnected state.
-    fn start_health_check(&mut self, cx: &mut Context<Self>) {
+    fn apply_schema_tree(
+        &mut self,
+        connection_id: ConnectionId,
+        expected_session: &Arc<dyn DatabaseSession>,
+        tree: SchemaTree,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(entry) = self.connections.get_mut(connection_id) else {
+            return;
+        };
+        if !Arc::ptr_eq(&entry.session, expected_session) {
+            return;
+        }
+        // Auto-expand default nodes
+        self.expanded_nodes
+            .insert(format!("conn:{}", entry.profile.name));
+        self.expanded_nodes
+            .insert(format!("db:{}", entry.profile.database));
+        for schema in &tree.schemas {
+            if schema.info.is_default {
+                self.expanded_nodes
+                    .insert(format!("schema:{}", schema.info.name));
+                self.expanded_nodes
+                    .insert(format!("tables:{}", schema.info.name));
+            }
+        }
+        entry.schema_tree = Some(tree);
+        self.sync_completion_items();
+        cx.notify();
+    }
+
+    /// Points the shared SQL completion provider at the active connection's schema.
+    fn sync_completion_items(&self) {
+        let items = self
+            .active_connection()
+            .and_then(|connection| connection.schema_tree.as_ref())
+            .map(crate::sql_completion::build_completion_items)
+            .unwrap_or_default();
+        self.sql_completion_provider.set_items(items);
+    }
+
+    /// Start a background health check that pings one connection every 30 seconds.
+    /// If that connection is lost, it is closed.
+    fn start_health_check(&mut self, connection_id: ConnectionId, cx: &mut Context<Self>) {
         let runtime = self.runtime.clone();
 
-        // Assigning replaces and cancels any loop left over from an earlier connection.
-        self.health_check_task = Some(cx.spawn(async move |this, cx| {
+        let task = cx.spawn(async move |this, cx| {
             let mut consecutive_timeouts: u32 = 0;
             loop {
                 cx.background_executor()
                     .timer(std::time::Duration::from_secs(30))
                     .await;
 
-                // Get the current session from the panel each iteration
+                // Read the session each iteration so a replaced connection is followed
                 let session = this
-                    .update(cx, |panel, _cx| panel.session.clone())
+                    .update(cx, |panel, _cx| {
+                        panel
+                            .connections
+                            .get(connection_id)
+                            .map(|connection| connection.session.clone())
+                    })
                     .ok()
                     .flatten();
 
                 let Some(session) = session else {
-                    // Panel was disconnected or dropped, stop health checking
+                    // Connection was closed or the panel was dropped
                     break;
                 };
 
@@ -1101,14 +1150,18 @@ impl ConnectionPanel {
                                 "Connection lost. Click a saved connection to reconnect."
                                     .to_string(),
                             );
-                            panel.disconnect(cx);
+                            panel.disconnect(connection_id, cx);
                         })
                         .ok();
                         break;
                     }
                 }
             }
-        }));
+        });
+
+        if let Some(entry) = self.connections.get_mut(connection_id) {
+            entry.health_check_task = Some(task);
+        }
     }
 
     /// Returns true if there are saved connections in storage.
@@ -1116,14 +1169,74 @@ impl ConnectionPanel {
         !self.saved_connections.is_empty()
     }
 
-    /// Returns the active database session, if connected.
-    pub fn session(&self) -> Option<Arc<dyn DatabaseSession>> {
-        self.session.clone()
+    /// Returns the id of the connection that editors and the navigator act on.
+    pub fn active_connection_id(&self) -> Option<ConnectionId> {
+        self.connections.active_id()
     }
 
-    /// Returns the introspected schema tree, if available.
-    pub fn schema_tree(&self) -> Option<&SchemaTree> {
-        self.schema_tree.as_ref()
+    /// Returns the connection the navigator selected, even if it is not active.
+    pub fn selected_connection(&self) -> Option<ConnectionId> {
+        self.connections.selected()
+    }
+
+    /// Returns every open connection.
+    pub fn connected_ids(&self) -> Vec<ConnectionId> {
+        self.connections.connected_ids()
+    }
+
+    /// Returns the database session of one open connection.
+    pub fn session(&self, connection_id: ConnectionId) -> Option<Arc<dyn DatabaseSession>> {
+        self.connections
+            .get(connection_id)
+            .map(|connection| connection.session.clone())
+    }
+
+    /// Returns the profile of one open connection.
+    pub fn profile(&self, connection_id: ConnectionId) -> Option<&ConnectionProfile> {
+        self.connections
+            .get(connection_id)
+            .map(|connection| &connection.profile)
+    }
+
+    /// Returns the introspected schema tree of one open connection, if loaded.
+    pub fn schema_tree(&self, connection_id: ConnectionId) -> Option<&SchemaTree> {
+        self.connections
+            .get(connection_id)
+            .and_then(|connection| connection.schema_tree.as_ref())
+    }
+
+    /// Returns the environment of one open connection.
+    pub fn environment(&self, connection_id: ConnectionId) -> Option<Environment> {
+        self.profile(connection_id)
+            .map(|profile| profile.environment)
+    }
+
+    /// Returns the session of the active connection, if any.
+    pub fn active_session(&self) -> Option<Arc<dyn DatabaseSession>> {
+        self.active_connection_id()
+            .and_then(|connection_id| self.session(connection_id))
+    }
+
+    /// Returns the profile of the active connection, if any.
+    pub fn active_profile(&self) -> Option<&ConnectionProfile> {
+        self.active_connection()
+            .map(|connection| &connection.profile)
+    }
+
+    /// Returns the schema tree of the active connection, if loaded.
+    pub fn active_schema_tree(&self) -> Option<&SchemaTree> {
+        self.active_connection()
+            .and_then(|connection| connection.schema_tree.as_ref())
+    }
+
+    /// Returns the environment of the active connection, if any.
+    pub fn active_environment(&self) -> Option<Environment> {
+        self.active_profile().map(|profile| profile.environment)
+    }
+
+    fn active_connection(&self) -> Option<&ActiveConnection> {
+        self.active_connection_id()
+            .and_then(|connection_id| self.connections.get(connection_id))
     }
 
     /// Returns the tokio runtime used for database operations.
@@ -1134,8 +1247,7 @@ impl ConnectionPanel {
     /// Save a query to the history store.
     pub fn save_to_history(&self, sql: &str) {
         let database = self
-            .connected_profile
-            .as_ref()
+            .active_profile()
             .map(|p| p.database.as_str())
             .unwrap_or("");
         let record = pgblade_core::query::QueryRecord {
@@ -1173,54 +1285,36 @@ impl ConnectionPanel {
         self.storage.load_bookmarks().unwrap_or_default()
     }
 
-    /// Disconnect from the current database session and reset state.
-    pub fn disconnect(&mut self, cx: &mut Context<Self>) {
-        self.session = None;
-        self.health_check_task = None;
-        self.connected_profile = None;
-        self.connected_at = None;
-        self.ssh_tunnel = None;
-        self.schema_tree = None;
-        self.expanded_nodes.clear();
-        self.error_message = None;
+    /// Closes one connection. Its session, SSH tunnel and background tasks are dropped.
+    pub fn disconnect(&mut self, connection_id: ConnectionId, cx: &mut Context<Self>) {
+        self.connections.remove(connection_id);
+        if self.connections.connected_ids().is_empty() {
+            self.expanded_nodes.clear();
+        }
         self.show_form = false;
         self.ssh_enabled = false;
-        self.sql_completion_provider.set_items(Vec::new());
+        self.sync_completion_items();
         // Reload saved connections so the list is fresh
         self.saved_connections = self.storage.load_connections().unwrap_or_default();
         tracing::info!(
-            "disconnected, {} saved connections available",
-            self.saved_connections.len()
+            "connection closed, {} still open",
+            self.connections.connected_ids().len()
         );
         cx.notify();
     }
 
-    /// Returns the currently connected profile, if any.
-    pub fn connected_profile(&self) -> Option<&ConnectionProfile> {
-        self.connected_profile.as_ref()
-    }
-
-    /// Returns the environment of the currently connected profile, if any.
-    pub fn connection_environment(&self) -> Option<Environment> {
-        self.connected_profile.as_ref().map(|p| p.environment)
-    }
-
-    /// Returns a formatted status bar string showing connection info and uptime.
+    /// Returns a formatted status bar string for the active connection, showing its uptime.
     pub fn status_bar_text(&self) -> Option<String> {
-        let profile = self.connected_profile.as_ref()?;
-        let uptime = self
-            .connected_at
-            .map(|t| {
-                let secs = t.elapsed().as_secs();
-                if secs < 60 {
-                    format!("{secs}s")
-                } else if secs < 3600 {
-                    format!("{}m", secs / 60)
-                } else {
-                    format!("{}h", secs / 3600)
-                }
-            })
-            .unwrap_or_default();
+        let connection = self.active_connection()?;
+        let profile = &connection.profile;
+        let secs = connection.connected_at.elapsed().as_secs();
+        let uptime = if secs < 60 {
+            format!("{secs}s")
+        } else if secs < 3600 {
+            format!("{}m", secs / 60)
+        } else {
+            format!("{}h", secs / 3600)
+        };
         Some(format!("{}@{} ({uptime})", profile.database, profile.host))
     }
 
@@ -1269,7 +1363,7 @@ impl ConnectionPanel {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(session) = self.session.clone() else {
+        let Some(session) = self.active_session() else {
             return;
         };
         let runtime = self.runtime.clone();
@@ -1383,7 +1477,7 @@ impl ConnectionPanel {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(session) = self.session.clone() else {
+        let Some(session) = self.active_session() else {
             return;
         };
         let runtime = self.runtime.clone();
@@ -1403,16 +1497,14 @@ impl ConnectionPanel {
     /// Run a write action on the user connection. The statement goes through the same
     /// confirmation prompt as the run commands, using this connection's environment.
     fn run_write_action(&self, sql: String, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(session) = self.session.clone() else {
+        let Some(session) = self.active_session() else {
             return;
         };
         let Some(workspace) = self.workspace.upgrade() else {
             return;
         };
         let runtime = self.runtime.clone();
-        let environment = self
-            .connection_environment()
-            .unwrap_or(Environment::Production);
+        let environment = self.active_environment().unwrap_or(Environment::Production);
 
         let result_panel = workspace.update(cx, |workspace, cx| {
             workspace.open_panel::<ResultPanel>(window, cx);
@@ -1475,7 +1567,7 @@ impl ConnectionPanel {
 
     /// Show DDL for a table by finding it in the schema tree and generating the statement.
     fn show_ddl(&self, schema: &str, table: &str, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(tree) = &self.schema_tree else {
+        let Some(tree) = self.active_schema_tree() else {
             return;
         };
 
@@ -1536,7 +1628,7 @@ impl ConnectionPanel {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(session) = self.session.clone() else {
+        let Some(session) = self.active_session() else {
             return;
         };
         let runtime = self.runtime.clone();
@@ -1605,7 +1697,7 @@ impl ConnectionPanel {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(session) = self.session.clone() else {
+        let Some(session) = self.active_session() else {
             return;
         };
         let runtime = self.runtime.clone();
@@ -2286,7 +2378,7 @@ impl ConnectionPanel {
     }
 
     fn render_schema_tree(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let Some(tree) = &self.schema_tree else {
+        let Some(tree) = self.active_schema_tree() else {
             return div().child(
                 div()
                     .px_2()
@@ -2296,7 +2388,7 @@ impl ConnectionPanel {
                     .child("Loading schema..."),
             );
         };
-        let Some(profile) = &self.connected_profile else {
+        let Some(profile) = self.active_profile() else {
             return div();
         };
 
@@ -2783,12 +2875,12 @@ impl ConnectionPanel {
             .border_b_1()
             .border_color(cx.theme().colors().border);
 
-        if let Some(profile) = &self.connected_profile {
+        if let Some(profile) = self.active_profile() {
             // Connected: show database name + schema summary + disconnect/refresh buttons
             let profile_name = profile.name.clone();
 
             // Build schema summary string
-            let schema_summary = self.schema_tree.as_ref().map(|tree| {
+            let schema_summary = self.active_schema_tree().map(|tree| {
                 let mut table_count = 0;
                 let mut view_count = 0;
                 let mut func_count = 0;
@@ -2830,7 +2922,9 @@ impl ConnectionPanel {
                                 .style(ButtonStyle::Subtle)
                                 .tooltip(Tooltip::text("Refresh Schema"))
                                 .on_click(cx.listener(|this, _, _window, cx| {
-                                    this.fetch_schema(cx);
+                                    if let Some(connection_id) = this.active_connection_id() {
+                                        this.fetch_schema(connection_id, cx);
+                                    }
                                 })),
                         )
                         .child(
@@ -2840,7 +2934,9 @@ impl ConnectionPanel {
                                 .style(ButtonStyle::Subtle)
                                 .tooltip(Tooltip::text("Disconnect"))
                                 .on_click(cx.listener(|this, _, _window, cx| {
-                                    this.disconnect(cx);
+                                    if let Some(connection_id) = this.active_connection_id() {
+                                        this.disconnect(connection_id, cx);
+                                    }
                                 })),
                         )
                         .child(
@@ -3347,9 +3443,10 @@ impl Render for ConnectionPanel {
         }
 
         // Connection info bar (shown when connected, before schema tree)
-        if let Some(profile) = &self.connected_profile {
+        if let Some(profile) = self.active_profile() {
             let uptime = self
-                .connected_at
+                .active_connection()
+                .map(|connection| connection.connected_at)
                 .map(|t| {
                     let secs = t.elapsed().as_secs();
                     if secs < 60 {
@@ -3390,7 +3487,7 @@ impl Render for ConnectionPanel {
 
         if self.show_form {
             panel = panel.child(self.render_form(cx));
-        } else if self.schema_tree.is_some() {
+        } else if self.active_schema_tree().is_some() {
             // Connected with schema loaded — show toolbar + tree
             panel = panel.child(self.render_toolbar(cx));
             panel = panel.child(
@@ -3401,7 +3498,7 @@ impl Render for ConnectionPanel {
                     .py_1()
                     .child(self.render_schema_tree(cx)),
             );
-        } else if self.session.is_some() {
+        } else if self.active_connection().is_some() {
             // Connected but schema still loading — show toolbar
             panel = panel.child(self.render_toolbar(cx));
             panel = panel.child(

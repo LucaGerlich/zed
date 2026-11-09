@@ -1,4 +1,5 @@
 mod connection_panel;
+mod connection_registry;
 mod database_status;
 mod result_panel;
 mod sql_completion;
@@ -199,7 +200,11 @@ pub fn init(cx: &mut App) {
             // Register the Disconnect action on the workspace
             workspace.register_action(|workspace, _: &Disconnect, _window, cx| {
                 if let Some(conn_panel) = workspace.panel::<ConnectionPanel>(cx) {
-                    conn_panel.update(cx, |panel, cx| panel.disconnect(cx));
+                    conn_panel.update(cx, |panel, cx| {
+                        if let Some(connection_id) = panel.active_connection_id() {
+                            panel.disconnect(connection_id, cx);
+                        }
+                    });
                 }
             });
 
@@ -511,7 +516,9 @@ pub fn init(cx: &mut App) {
             workspace.register_action(|workspace, _: &RefreshSchema, _window, cx| {
                 if let Some(conn_panel) = workspace.panel::<ConnectionPanel>(cx) {
                     conn_panel.update(cx, |panel, cx| {
-                        panel.fetch_schema(cx);
+                        if let Some(connection_id) = panel.active_connection_id() {
+                            panel.fetch_schema(connection_id, cx);
+                        }
                     });
                 }
             });
@@ -672,7 +679,9 @@ pub fn init(cx: &mut App) {
                         ResultPanelEvent::SchemaChanged => {
                             if let Some(conn_panel) = workspace.panel::<ConnectionPanel>(cx) {
                                 conn_panel.update(cx, |panel, cx| {
-                                    panel.fetch_schema(cx);
+                                    if let Some(connection_id) = panel.active_connection_id() {
+                                        panel.fetch_schema(connection_id, cx);
+                                    }
                                 });
                             }
                         }
@@ -941,7 +950,7 @@ fn execute_query_action(
     let Some(conn_panel) = workspace.panel::<ConnectionPanel>(cx) else {
         return;
     };
-    let Some(session) = conn_panel.read(cx).session() else {
+    let Some(session) = conn_panel.read(cx).active_session() else {
         tracing::warn!("ExecuteQuery: no active database connection");
         show_result_message(
             workspace,
@@ -985,7 +994,7 @@ fn execute_query_action(
 fn active_environment(conn_panel: &Entity<ConnectionPanel>, cx: &App) -> Environment {
     conn_panel
         .read(cx)
-        .connection_environment()
+        .active_environment()
         .unwrap_or(Environment::Production)
 }
 
@@ -1085,7 +1094,7 @@ fn explain_analyze_action(
     let Some(conn_panel) = workspace.panel::<ConnectionPanel>(cx) else {
         return;
     };
-    let Some(session) = conn_panel.read(cx).session() else {
+    let Some(session) = conn_panel.read(cx).active_session() else {
         tracing::warn!("ExplainAnalyze: no active database connection");
         // Show "not connected" message in result panel
         workspace.open_panel::<ResultPanel>(window, cx);
@@ -1228,7 +1237,7 @@ fn execute_system_query(
     let Some(conn_panel) = workspace.panel::<ConnectionPanel>(cx) else {
         return;
     };
-    let Some(session) = conn_panel.read(cx).session() else {
+    let Some(session) = conn_panel.read(cx).active_session() else {
         tracing::warn!("system query: no active database connection");
         return;
     };
@@ -1421,7 +1430,7 @@ fn er_diagram_action(workspace: &mut Workspace, window: &mut Window, cx: &mut Co
     let Some(conn_panel) = workspace.panel::<ConnectionPanel>(cx) else {
         return;
     };
-    let Some(schema_tree) = conn_panel.read(cx).schema_tree() else {
+    let Some(schema_tree) = conn_panel.read(cx).active_schema_tree() else {
         tracing::warn!("ERDiagram: no schema tree available (not connected or schema not loaded)");
         return;
     };
@@ -1576,7 +1585,7 @@ fn sql_complete_action(
     let Some(conn_panel) = workspace.panel::<ConnectionPanel>(cx) else {
         return;
     };
-    let Some(schema_tree) = conn_panel.read(cx).schema_tree() else {
+    let Some(schema_tree) = conn_panel.read(cx).active_schema_tree() else {
         tracing::warn!(
             "SqlComplete: no schema tree available (not connected or schema not loaded)"
         );
@@ -1707,7 +1716,7 @@ fn dump_schema_action(workspace: &mut Workspace, window: &mut Window, cx: &mut C
     let Some(conn_panel) = workspace.panel::<ConnectionPanel>(cx) else {
         return;
     };
-    let Some(schema_tree) = conn_panel.read(cx).schema_tree() else {
+    let Some(schema_tree) = conn_panel.read(cx).active_schema_tree() else {
         tracing::warn!("DumpSchema: no schema tree available (not connected or schema not loaded)");
         return;
     };
@@ -2923,7 +2932,7 @@ fn import_csv_execute_action(
     let Some(conn_panel) = workspace.panel::<ConnectionPanel>(cx) else {
         return;
     };
-    let Some(session) = conn_panel.read(cx).session() else {
+    let Some(session) = conn_panel.read(cx).active_session() else {
         tracing::warn!("ImportCsvExecute: no active database connection");
         return;
     };
@@ -2951,7 +2960,7 @@ fn snippet_select_join_action(
     let Some(conn_panel) = workspace.panel::<ConnectionPanel>(cx) else {
         return;
     };
-    let Some(schema_tree) = conn_panel.read(cx).schema_tree() else {
+    let Some(schema_tree) = conn_panel.read(cx).active_schema_tree() else {
         insert_into_editor(
             workspace,
             "-- Connect to a database first to generate JOINs",
@@ -3636,7 +3645,7 @@ fn compare_explain_action(
     let Some(conn_panel) = workspace.panel::<ConnectionPanel>(cx) else {
         return;
     };
-    let Some(session) = conn_panel.read(cx).session() else {
+    let Some(session) = conn_panel.read(cx).active_session() else {
         tracing::warn!("CompareExplain: no active database connection");
         return;
     };
@@ -3762,7 +3771,7 @@ fn explain_query_ai_action(
 
     // Add schema context if available
     if let Some(conn_panel) = workspace.panel::<ConnectionPanel>(cx)
-        && let Some(schema_tree) = conn_panel.read(cx).schema_tree()
+        && let Some(schema_tree) = conn_panel.read(cx).active_schema_tree()
     {
         context.push_str("## Available Schema:\n\n");
         for schema in &schema_tree.schemas {
@@ -3989,7 +3998,7 @@ fn analyze_query_performance_action(
     let Some(conn_panel) = workspace.panel::<ConnectionPanel>(cx) else {
         return;
     };
-    let Some(session) = conn_panel.read(cx).session() else {
+    let Some(session) = conn_panel.read(cx).active_session() else {
         show_result_message(workspace, "Not connected to a database.", window, cx);
         return;
     };
@@ -4130,7 +4139,7 @@ fn generate_data_profile_action(
     // Try to get columns from schema
     let columns = workspace.panel::<ConnectionPanel>(cx).and_then(|cp| {
         let panel = cp.read(cx);
-        let tree = panel.schema_tree()?;
+        let tree = panel.active_schema_tree()?;
         for schema in &tree.schemas {
             for t in schema.tables.iter().chain(schema.views.iter()) {
                 if t.info.name == table || t.info.qualified_name() == table {
@@ -4539,7 +4548,7 @@ fn generate_pgdump_action(
     let Some(conn_panel) = workspace.panel::<ConnectionPanel>(cx) else {
         return;
     };
-    let Some(profile) = conn_panel.read(cx).connected_profile() else {
+    let Some(profile) = conn_panel.read(cx).active_profile() else {
         insert_into_editor(workspace, "-- Connect to a database first", window, cx);
         return;
     };
@@ -4772,7 +4781,7 @@ fn generate_crud_action(
 
     let matched = workspace.panel::<ConnectionPanel>(cx).and_then(|cp| {
         let panel = cp.read(cx);
-        let tree = panel.schema_tree()?;
+        let tree = panel.active_schema_tree()?;
         for schema in &tree.schemas {
             for t in schema.tables.iter().chain(schema.views.iter()) {
                 if t.info.name == table || t.info.qualified_name() == table {
@@ -4966,7 +4975,7 @@ fn generate_connection_strings_action(
     let Some(conn_panel) = workspace.panel::<ConnectionPanel>(cx) else {
         return;
     };
-    let Some(profile) = conn_panel.read(cx).connected_profile() else {
+    let Some(profile) = conn_panel.read(cx).active_profile() else {
         insert_into_editor(workspace, "-- Connect to a database first", window, cx);
         return;
     };

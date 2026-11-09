@@ -61,7 +61,7 @@ impl Render for DatabaseStatusItem {
         };
 
         // Determine icon color based on connection environment
-        let env = panel.connection_environment();
+        let env = panel.active_environment();
         let icon_color = match env {
             Some(Environment::Production) => Color::Error,
             Some(Environment::Staging) => Color::Warning,
