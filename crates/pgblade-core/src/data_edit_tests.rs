@@ -646,7 +646,15 @@ fn nan_primary_keys_are_rejected_at_every_entry_point() {
 fn nan_primary_key_message_is_user_facing() {
     assert_eq!(
         DataEditError::NanPrimaryKey.to_string(),
-        "Rows whose primary key contains NaN cannot be edited"
+        "rows whose primary key contains NaN cannot be edited"
+    );
+}
+
+#[test]
+fn primary_key_column_message_starts_lowercase_like_the_other_messages() {
+    assert_eq!(
+        DataEditError::PrimaryKeyColumn.to_string(),
+        "primary key columns cannot be edited"
     );
 }
 

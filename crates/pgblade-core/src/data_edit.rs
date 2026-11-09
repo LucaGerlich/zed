@@ -156,6 +156,7 @@ impl PendingChanges {
         Ok(())
     }
 
+    /// Reverting a cell that is not pending is an error, the same as targeting a missing row.
     pub fn clear_cell(
         &mut self,
         target: CellTarget,
@@ -232,6 +233,7 @@ impl PendingChanges {
         self.change_count() == 0
     }
 
+    /// Counts rows, not cells: one per updated row, inserted row and deleted row.
     pub fn change_count(&self) -> usize {
         self.updates.len() + self.inserts.len() + self.deletes.len()
     }
@@ -278,9 +280,9 @@ pub enum DataEditError {
     UnknownColumn { column: String },
     #[error("column '{column}' is generated and cannot be edited")]
     GeneratedColumn { column: String },
-    #[error("Primary key columns cannot be edited")]
+    #[error("primary key columns cannot be edited")]
     PrimaryKeyColumn,
-    #[error("Rows whose primary key contains NaN cannot be edited")]
+    #[error("rows whose primary key contains NaN cannot be edited")]
     NanPrimaryKey,
     #[error("primary key column '{column}' is NULL, so the row cannot be matched")]
     NullPrimaryKey { column: String },
