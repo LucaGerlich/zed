@@ -46,6 +46,27 @@ impl StorageManager {
         Ok(())
     }
 
+    /// Writes `save` (if any) and removes `deletes` in one transaction, so a repair never
+    /// leaves the canonical row written while its alias is still stored.
+    pub fn repair_editor_bindings(
+        &self,
+        save: Option<(&str, &ConnectionId)>,
+        deletes: &[String],
+    ) -> Result<(), StorageError> {
+        let transaction = self.conn.unchecked_transaction()?;
+        if let Some((path, id)) = save {
+            transaction.execute(
+                "INSERT OR REPLACE INTO editor_bindings (path, connection_id) VALUES (?1, ?2)",
+                params![path, id.0.to_string()],
+            )?;
+        }
+        for path in deletes {
+            transaction.execute("DELETE FROM editor_bindings WHERE path = ?1", params![path])?;
+        }
+        transaction.commit()?;
+        Ok(())
+    }
+
     /// Removes every file binding that points at a deleted connection.
     pub fn delete_editor_bindings_for_connection(
         &self,

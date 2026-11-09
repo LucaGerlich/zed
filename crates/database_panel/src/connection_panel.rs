@@ -1,5 +1,5 @@
 use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -40,7 +40,7 @@ use crate::derived_connection::{
 };
 use crate::editor_binding::{
     ActionConnection, ActionTarget, EditorKey, action_target, canonical_path, completion_target,
-    resolve_editor_connection, stale_binding_paths,
+    repair_stored_bindings, resolve_editor_connection,
 };
 use crate::navigator_key::{Category, NodeKey, Section};
 use crate::table_data_editor::{EditorSource, TableMeta, TableTarget, open_table_data_editor};
@@ -1317,20 +1317,22 @@ impl ConnectionPanel {
                                 .saved_connections
                                 .iter()
                                 .any(|profile| profile.id == connection_id);
-                            match late_connect(parent, profile_saved, parent_open, existing) {
+                            let late = late_connect(parent, profile_saved, parent_open, existing);
+                            // Dropping the session and tunnel on these early returns closes them
+                            match late {
                                 LateConnect::ProfileRemoved => {
-                                    // Dropping the session and tunnel here closes them
-                                    panel.end_connect_attempt(connection_id);
+                                    panel.error_message = Some(format!(
+                                        "{} is no longer saved, so it was not opened. Save it again to connect.",
+                                        connect_profile.name
+                                    ));
                                     cx.notify();
-                                    return None;
+                                    return panel.finish_late_connect(connection_id, late);
                                 }
                                 LateConnect::ParentClosed => {
-                                    // Dropping the session and tunnel here closes them
-                                    panel.end_connect_attempt(connection_id);
                                     panel.error_message =
                                         Some("Parent connection was closed".to_string());
                                     cx.notify();
-                                    return None;
+                                    return panel.finish_late_connect(connection_id, late);
                                 }
                                 LateConnect::Existing(existing) => {
                                     panel
@@ -1338,7 +1340,7 @@ impl ConnectionPanel {
                                         .select_for_request(existing, selected_when_requested);
                                     panel.sync_completion_items();
                                     cx.notify();
-                                    return None;
+                                    return panel.finish_late_connect(connection_id, late);
                                 }
                                 LateConnect::Insert => {}
                             }
@@ -1408,6 +1410,21 @@ impl ConnectionPanel {
     fn end_connect_attempt(&mut self, connection_id: ConnectionId) -> Option<PendingAction> {
         self.connecting.remove(&connection_id);
         self.pending_actions.remove(&connection_id)
+    }
+
+    /// Ends a connect whose result was matched to an existing or refused state. The queued
+    /// action still runs when the connection it waited for is open.
+    fn finish_late_connect(
+        &mut self,
+        connection_id: ConnectionId,
+        late: LateConnect,
+    ) -> Option<PendingAction> {
+        let pending = self.end_connect_attempt(connection_id);
+        if late.runs_queued_action() {
+            pending
+        } else {
+            None
+        }
     }
 
     /// Snapshot of the open connections for the derived-connection rules.
@@ -1828,42 +1845,56 @@ impl ConnectionPanel {
 
     fn load_editor_bindings(&mut self, cx: &mut Context<Self>) {
         match self.storage.load_editor_bindings() {
-            Ok(bindings) => {
-                let stored: Vec<String> = bindings.iter().map(|(path, _)| path.clone()).collect();
-                let renames: HashMap<String, String> =
-                    stale_binding_paths(&stored, |path| canonical_path(path.to_path_buf()))
-                        .into_iter()
-                        .collect();
+            Ok(stored) => {
+                let groups =
+                    repair_stored_bindings(&stored, |path| canonical_path(path.to_path_buf()));
+                let mut bindings = Vec::new();
+                let mut dropped = Vec::new();
                 let mut failures = Vec::new();
-                let canonical_bindings: Vec<(String, ConnectionId)> = bindings
-                    .into_iter()
-                    .map(|(path, id)| match renames.get(&path) {
-                        Some(canonical) => match self
-                            .storage
-                            .save_editor_binding(canonical, &id)
-                            .and_then(|()| self.storage.delete_editor_binding(&path))
-                        {
-                            Ok(()) => (canonical.clone(), id),
-                            Err(error) => {
-                                failures.push(format!("{path}: {error}"));
-                                (path, id)
-                            }
-                        },
-                        None => (path, id),
-                    })
-                    .collect();
-                self.editor_bindings = canonical_bindings
+                for group in groups {
+                    let save = group
+                        .save
+                        .then_some((group.canonical.as_str(), &group.binding));
+                    match self.storage.repair_editor_bindings(save, &group.deletes) {
+                        Ok(()) => {
+                            dropped.extend(group.dropped.iter().cloned());
+                            bindings.push((group.canonical.clone(), group.binding));
+                        }
+                        Err(error) => {
+                            failures.push(format!("{}: {error}", group.canonical));
+                            bindings.extend(group.stored.iter().cloned());
+                        }
+                    }
+                }
+                self.editor_bindings = bindings
                     .into_iter()
                     .map(|(path, id)| (EditorKey::File(PathBuf::from(path)), id))
                     .collect();
+                let mut notes = Vec::new();
+                if !dropped.is_empty() {
+                    let names: Vec<String> = dropped
+                        .iter()
+                        .map(|path| {
+                            Path::new(path)
+                                .file_name()
+                                .and_then(|name| name.to_str())
+                                .unwrap_or(path)
+                                .to_string()
+                        })
+                        .collect();
+                    notes.push(format!(
+                        "Dropped duplicate binding for {}",
+                        names.join(", ")
+                    ));
+                }
                 if !failures.is_empty() {
-                    self.report_error(
-                        format!(
-                            "Could not update stored editor binding paths: {}",
-                            failures.join("; ")
-                        ),
-                        cx,
-                    );
+                    notes.push(format!(
+                        "Could not update stored editor binding paths: {}",
+                        failures.join("; ")
+                    ));
+                }
+                if !notes.is_empty() {
+                    self.report_error(notes.join(". "), cx);
                 }
             }
             Err(error) => {
@@ -2630,7 +2661,6 @@ impl ConnectionPanel {
         }
     }
 
-    /// Run a catalog or admin query on the metadata connection and show it in the result panel.
     /// The result tab label for an admin action on the active connection.
     fn admin_result_label(&self, title: &str) -> Option<String> {
         let connection_id = self.active_connection_id()?;
@@ -2640,6 +2670,7 @@ impl ConnectionPanel {
         ))
     }
 
+    /// Run a catalog or admin query on the metadata connection and show it in the result panel.
     fn execute_metadata_in_result_panel(
         &self,
         sql: &str,
@@ -4261,7 +4292,13 @@ impl ConnectionPanel {
                     h_flex()
                         .items_center()
                         .gap_1()
-                        .child(div().w(px(6.)).h(px(6.)).rounded_full().bg(gpui::green()))
+                        .child(
+                            div()
+                                .w(px(6.))
+                                .h(px(6.))
+                                .rounded_full()
+                                .bg(cx.theme().status().success),
+                        )
                         .child(
                             Label::new(profile_name)
                                 .size(LabelSize::Small)

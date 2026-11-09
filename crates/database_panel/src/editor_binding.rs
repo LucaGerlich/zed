@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use editor::Editor;
@@ -105,17 +106,63 @@ pub fn canonical_path(path: PathBuf) -> PathBuf {
     std::fs::canonicalize(&path).unwrap_or(path)
 }
 
-/// Stored binding paths that canonicalize to another path, as (stored, canonical) pairs.
-/// Paths that stay the same, or that have no UTF-8 canonical form, are left out.
-pub fn stale_binding_paths(
-    stored: &[String],
+/// The stored bindings of one canonical path, after duplicate aliases are resolved.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BindingGroup {
+    pub canonical: String,
+    pub binding: ConnectionId,
+    /// The rows as they were stored, so a failed repair can keep them in memory.
+    pub stored: Vec<(String, ConnectionId)>,
+    /// No stored row had the canonical path, so the survivor is written under it.
+    pub save: bool,
+    /// Stored rows to remove once the survivor is saved. Never the canonical path itself.
+    pub deletes: Vec<String>,
+    /// Paths whose bindings are discarded in favour of the survivor.
+    pub dropped: Vec<String>,
+}
+
+/// Groups stored binding rows by canonical path. A stored row at the canonical path wins;
+/// otherwise the alias that sorts first is renamed to it. The rows are sorted first, so the
+/// result does not depend on the order they were stored in.
+pub fn repair_stored_bindings(
+    stored: &[(String, ConnectionId)],
     canonicalize: impl Fn(&Path) -> PathBuf,
-) -> Vec<(String, String)> {
-    stored
-        .iter()
-        .filter_map(|path| {
-            let canonical = canonicalize(Path::new(path)).to_str()?.to_string();
-            (canonical != *path).then(|| (path.clone(), canonical))
+) -> Vec<BindingGroup> {
+    let mut groups: BTreeMap<String, Vec<(String, ConnectionId)>> = BTreeMap::new();
+    for (path, id) in stored {
+        let canonical = canonicalize(Path::new(path))
+            .to_str()
+            .map_or_else(|| path.clone(), str::to_string);
+        groups
+            .entry(canonical)
+            .or_default()
+            .push((path.clone(), *id));
+    }
+    groups
+        .into_iter()
+        .filter_map(|(canonical, mut rows)| {
+            rows.sort_by(|left, right| left.0.cmp(&right.0));
+            let survivor = rows
+                .iter()
+                .find(|(path, _)| *path == canonical)
+                .or_else(|| rows.first())?
+                .clone();
+            Some(BindingGroup {
+                save: survivor.0 != canonical,
+                deletes: rows
+                    .iter()
+                    .filter(|(path, _)| *path != canonical)
+                    .map(|(path, _)| path.clone())
+                    .collect(),
+                dropped: rows
+                    .iter()
+                    .filter(|(path, _)| *path != survivor.0)
+                    .map(|(path, _)| path.clone())
+                    .collect(),
+                canonical,
+                binding: survivor.1,
+                stored: rows,
+            })
         })
         .collect()
 }
@@ -241,20 +288,49 @@ mod tests {
         assert_eq!(canonical_path(missing.clone()), missing);
     }
 
-    #[test]
-    fn stale_binding_paths_lists_only_paths_that_canonicalize_elsewhere() {
-        let stored = vec![
-            "/link/a.sql".to_string(),
-            "/real/b.sql".to_string(),
-            "/gone/c.sql".to_string(),
-        ];
-        let canonicalize = |path: &Path| match path.to_str() {
+    fn link_to_real(path: &Path) -> PathBuf {
+        match path.to_str() {
             Some("/link/a.sql") => PathBuf::from("/real/a.sql"),
             _ => path.to_path_buf(),
-        };
+        }
+    }
+
+    #[test]
+    fn repair_keeps_the_canonical_row_and_drops_the_alias_in_either_order() {
+        let alias_id = ConnectionId::new();
+        let canonical_id = ConnectionId::new();
+        let alias = ("/link/a.sql".to_string(), alias_id);
+        let canonical = ("/real/a.sql".to_string(), canonical_id);
+        let expected = vec![BindingGroup {
+            canonical: "/real/a.sql".to_string(),
+            binding: canonical_id,
+            stored: vec![alias.clone(), canonical.clone()],
+            save: false,
+            deletes: vec!["/link/a.sql".to_string()],
+            dropped: vec!["/link/a.sql".to_string()],
+        }];
+        for stored in [
+            vec![alias.clone(), canonical.clone()],
+            vec![canonical.clone(), alias.clone()],
+        ] {
+            assert_eq!(repair_stored_bindings(&stored, link_to_real), expected);
+        }
+    }
+
+    #[test]
+    fn repair_renames_an_alias_when_no_canonical_row_is_stored() {
+        let alias_id = ConnectionId::new();
+        let stored = vec![("/link/a.sql".to_string(), alias_id)];
         assert_eq!(
-            stale_binding_paths(&stored, canonicalize),
-            vec![("/link/a.sql".to_string(), "/real/a.sql".to_string())]
+            repair_stored_bindings(&stored, link_to_real),
+            vec![BindingGroup {
+                canonical: "/real/a.sql".to_string(),
+                binding: alias_id,
+                stored: stored.clone(),
+                save: true,
+                deletes: vec!["/link/a.sql".to_string()],
+                dropped: Vec::new(),
+            }]
         );
     }
 }

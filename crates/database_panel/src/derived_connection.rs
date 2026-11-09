@@ -86,6 +86,14 @@ pub enum LateConnect {
 
 /// `profile_saved` is whether the connection is still in the saved list. A saved connection
 /// deleted while its connect was in flight must not reappear, so its result is dropped.
+impl LateConnect {
+    /// Whether an action queued for this connect still runs. A connect that found the
+    /// connection already open runs it against that connection.
+    pub fn runs_queued_action(self) -> bool {
+        matches!(self, Self::Insert | Self::Existing(_))
+    }
+}
+
 pub fn late_connect(
     parent: Option<ConnectionId>,
     profile_saved: bool,
@@ -314,6 +322,14 @@ mod tests {
             late_connect(Some(parent), false, true, Some(existing)),
             LateConnect::Existing(existing)
         );
+    }
+
+    #[test]
+    fn only_a_connect_with_an_open_connection_runs_its_queued_action() {
+        assert!(LateConnect::Insert.runs_queued_action());
+        assert!(LateConnect::Existing(ConnectionId::new()).runs_queued_action());
+        assert!(!LateConnect::ParentClosed.runs_queued_action());
+        assert!(!LateConnect::ProfileRemoved.runs_queued_action());
     }
 
     #[test]
