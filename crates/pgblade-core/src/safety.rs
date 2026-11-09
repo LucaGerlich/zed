@@ -15,74 +15,57 @@ pub struct ConfirmationRequest {
     pub statements: Vec<String>,
 }
 
-/// Returns the confirmation a batch needs, listing only the statements that triggered it.
+/// Returns the confirmation a batch needs, listing each statement that triggered any rule once,
+/// in the original order.
 ///
-/// TRUNCATE always needs confirmation, on every environment. Unbounded UPDATE/DELETE always
-/// needs confirmation. On production, anything that is not a read or transaction control
-/// (including unparseable text) needs confirmation too.
+/// Every rule is evaluated and every applicable reason is joined with `"; "`. TRUNCATE always
+/// needs confirmation, on every environment. Unbounded UPDATE/DELETE always needs confirmation.
+/// On production, anything that is not a read or transaction control (including unparseable
+/// text) needs confirmation too.
 pub fn confirmation_needed(
     statements: &[String],
     environment: Environment,
 ) -> Option<ConfirmationRequest> {
-    let truncates: Vec<String> = statements
-        .iter()
-        .filter(|statement| is_truncate(statement))
-        .cloned()
-        .collect();
-    let unbounded: Vec<String> = statements
-        .iter()
-        .filter(|statement| is_unbounded_write(statement))
-        .cloned()
-        .collect();
-    match (truncates.is_empty(), unbounded.is_empty()) {
-        (false, true) => {
-            return Some(ConfirmationRequest {
-                reason: TRUNCATE_REASON.to_string(),
-                statements: truncates,
-            });
-        }
-        (true, false) => {
-            return Some(ConfirmationRequest {
-                reason: UNBOUNDED_WRITE_REASON.to_string(),
-                statements: unbounded,
-            });
-        }
-        (false, false) => {
-            let offending = statements
-                .iter()
-                .filter(|statement| truncates.contains(statement) || unbounded.contains(statement))
-                .cloned()
-                .collect();
-            return Some(ConfirmationRequest {
-                reason: format!("{TRUNCATE_REASON}; {UNBOUNDED_WRITE_REASON}"),
-                statements: offending,
-            });
-        }
-        (true, true) => {}
-    }
+    let mut flagged: Vec<String> = Vec::new();
+    let mut has_truncate = false;
+    let mut has_unbounded = false;
+    let mut has_production_write = false;
 
-    if environment.is_production() {
-        let risky: Vec<String> = statements
-            .iter()
-            .filter(|statement| {
-                matches!(
-                    classify_sql(statement),
-                    QueryClassification::Write
-                        | QueryClassification::Destructive
-                        | QueryClassification::Unknown
-                )
-            })
-            .cloned()
-            .collect();
-        if !risky.is_empty() {
-            return Some(ConfirmationRequest {
-                reason: PRODUCTION_WRITE_REASON.to_string(),
-                statements: risky,
-            });
+    for statement in statements {
+        let truncate = is_truncate(statement);
+        let unbounded = is_unbounded_write(statement);
+        let production_write = environment.is_production()
+            && matches!(
+                classify_sql(statement),
+                QueryClassification::Write
+                    | QueryClassification::Destructive
+                    | QueryClassification::Unknown
+            );
+        has_truncate |= truncate;
+        has_unbounded |= unbounded;
+        has_production_write |= production_write;
+        if truncate || unbounded || production_write {
+            flagged.push(statement.clone());
         }
     }
 
-    None
+    if flagged.is_empty() {
+        return None;
+    }
+    let mut reasons: Vec<&str> = Vec::new();
+    if has_truncate {
+        reasons.push(TRUNCATE_REASON);
+    }
+    if has_unbounded {
+        reasons.push(UNBOUNDED_WRITE_REASON);
+    }
+    if has_production_write {
+        reasons.push(PRODUCTION_WRITE_REASON);
+    }
+    Some(ConfirmationRequest {
+        reason: reasons.join("; "),
+        statements: flagged,
+    })
 }
 
 /// Like [`confirmation_needed`], but a batch extracted from a non-SQL buffer that holds more
@@ -545,5 +528,66 @@ mod tests {
         .expect("non-sql batch needs confirmation");
         assert!(request.reason.starts_with(NON_SQL_MULTI_STATEMENT_REASON));
         assert!(request.reason.ends_with(TRUNCATE_REASON));
+    }
+
+    #[test]
+    fn production_truncate_and_insert_list_both_with_both_reasons() {
+        let request = confirmation_needed(
+            &statements(&["TRUNCATE t", "INSERT INTO x VALUES (1)"]),
+            Environment::Production,
+        )
+        .expect("batch needs confirmation");
+        assert_eq!(
+            request.reason,
+            format!("{TRUNCATE_REASON}; {PRODUCTION_WRITE_REASON}")
+        );
+        assert_eq!(
+            request.statements,
+            statements(&["TRUNCATE t", "INSERT INTO x VALUES (1)"])
+        );
+    }
+
+    #[test]
+    fn production_unbounded_delete_and_insert_list_both_with_both_reasons() {
+        let request = confirmation_needed(
+            &statements(&["DELETE FROM t", "INSERT INTO x VALUES (1)"]),
+            Environment::Production,
+        )
+        .expect("batch needs confirmation");
+        assert_eq!(
+            request.reason,
+            format!("{UNBOUNDED_WRITE_REASON}; {PRODUCTION_WRITE_REASON}")
+        );
+        assert_eq!(
+            request.statements,
+            statements(&["DELETE FROM t", "INSERT INTO x VALUES (1)"])
+        );
+    }
+
+    #[test]
+    fn development_truncate_and_insert_list_only_truncate() {
+        let request = confirmation_needed(
+            &statements(&["TRUNCATE t", "INSERT INTO x VALUES (1)"]),
+            Environment::Development,
+        )
+        .expect("truncate needs confirmation");
+        assert_eq!(request.reason, TRUNCATE_REASON);
+        assert_eq!(request.statements, statements(&["TRUNCATE t"]));
+    }
+
+    #[test]
+    fn non_sql_batch_combines_prefix_with_every_applicable_reason() {
+        let request = run_confirmation(
+            &statements(&["TRUNCATE t", "INSERT INTO x VALUES (1)"]),
+            Environment::Production,
+            true,
+        )
+        .expect("non-sql batch needs confirmation");
+        assert_eq!(
+            request.reason,
+            format!(
+                "{NON_SQL_MULTI_STATEMENT_REASON} \u{2014} {TRUNCATE_REASON}; {PRODUCTION_WRITE_REASON}"
+            )
+        );
     }
 }

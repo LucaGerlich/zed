@@ -98,14 +98,14 @@ fn decode_value(pg_type: &Type, raw: &[u8]) -> Result<CellValue, DecodeError> {
         | Type::REGNAMESPACE
         | Type::REGROLE => CellValue::Integer(u32::from_be_bytes(fixed(raw)?).into()),
         Type::INT8 => CellValue::Integer(i64::from_be_bytes(fixed(raw)?)),
-        Type::FLOAT4 => CellValue::Float(float4_as_f64(f32::from_be_bytes(fixed(raw)?))?),
+        Type::FLOAT4 => CellValue::Float(float4_as_f64(f32::from_be_bytes(fixed(raw)?))),
         Type::FLOAT8 => CellValue::Float(f64::from_be_bytes(fixed(raw)?)),
         Type::NUMERIC => CellValue::Numeric(decode_numeric(raw)?),
         Type::MONEY => CellValue::Numeric(format_money(i64::from_be_bytes(fixed(raw)?))),
         Type::TEXT | Type::VARCHAR | Type::BPCHAR | Type::NAME | Type::UNKNOWN | Type::XML => {
             CellValue::Text(utf8(raw)?)
         }
-        Type::CHAR => CellValue::Text(utf8(&fixed::<1>(raw)?)?),
+        Type::CHAR => CellValue::Text(String::from_utf8_lossy(&fixed::<1>(raw)?).into_owned()),
         Type::XID8 => {
             let value = u64::from_be_bytes(fixed(raw)?);
             match i64::try_from(value) {
@@ -320,10 +320,10 @@ fn format_date(days_since_postgres_epoch: i64) -> String {
     with_era(date, is_bc)
 }
 
-/// Formats an f32 with its shortest round-trip digits, so `0.1::float4` shows `0.1`
-/// instead of the f64 widening `0.10000000149011612`.
-fn float4_as_f64(value: f32) -> Result<f64, DecodeError> {
-    Ok(value.to_string().parse::<f64>()?)
+/// Widening alone would show `0.1::float4` as `0.10000000149011612`, so the f32 is re-read
+/// from its shortest round-trip text. The fallback is unreachable for Rust's f32 output.
+fn float4_as_f64(value: f32) -> f64 {
+    value.to_string().parse::<f64>().unwrap_or(f64::from(value))
 }
 
 /// Formats a pg_lsn like psql does, e.g. `0/16B3748`.
@@ -819,16 +819,8 @@ mod tests {
 
     #[test]
     fn float4_uses_single_precision_shortest_form() {
-        assert_eq!(
-            float4_as_f64(0.1).expect("finite float4").to_string(),
-            "0.1"
-        );
-        assert_eq!(
-            float4_as_f64(16_777_216.0)
-                .expect("finite float4")
-                .to_string(),
-            "16777216"
-        );
+        assert_eq!(float4_as_f64(0.1).to_string(), "0.1");
+        assert_eq!(float4_as_f64(16_777_216.0).to_string(), "16777216");
     }
 
     #[test]
