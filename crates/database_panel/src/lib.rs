@@ -3691,6 +3691,8 @@ const PERFORMANCE_PAGE_SIZE: usize = 500;
 const PERFORMANCE_SINGLE_STATEMENT_MESSAGE: &str =
     "Performance analysis needs exactly one statement. Place the cursor on it or select it.";
 const PERFORMANCE_READ_ONLY_MESSAGE: &str = "Performance analysis only runs read-only queries";
+const PERFORMANCE_BUSY_MESSAGE: &str =
+    "Finish or close the current result before analyzing performance";
 
 /// One timed execution of the analyzed query on the user connection.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -3752,6 +3754,12 @@ fn analyze_query_performance_action(
     let Some(result_panel) = workspace.panel::<ResultPanel>(cx) else {
         return;
     };
+    // The analysis would replace the user connection's open cursor and collide with a running
+    // statement, so it only starts when the result panel is idle.
+    if result_panel.read(cx).is_busy_or_owns_cursor() {
+        show_result_message(workspace, PERFORMANCE_BUSY_MESSAGE, window, cx);
+        return;
+    }
 
     result_panel.update(cx, |panel, cx| {
         panel.show_ddl(

@@ -509,6 +509,31 @@ async fn cancel_stops_script_before_next_statement(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+async fn open_cursor_keeps_panel_busy_until_closed(cx: &mut TestAppContext) {
+    let runtime = new_runtime();
+    let session = Arc::new(FakeSession::default());
+    let panel = cx.new(ResultPanel::new);
+
+    panel.update(cx, |panel, cx| {
+        panel.run_statements(
+            vec!["SELECT * FROM big_table".to_string()],
+            session.clone(),
+            runtime.clone(),
+            None,
+            cx,
+        );
+    });
+    wait_until(cx, &panel, |panel| {
+        idle(panel) && panel.cursor_owner.is_some()
+    });
+    assert!(panel.read_with(cx, |panel, _| panel.is_busy_or_owns_cursor()));
+
+    panel.update(cx, |panel, cx| panel.close_tab(0, cx));
+    wait_until(cx, &panel, |panel| !panel.is_busy_or_owns_cursor());
+    assert_eq!(session.closes(), 1);
+}
+
+#[gpui::test]
 async fn closing_owner_tab_closes_open_cursor(cx: &mut TestAppContext) {
     let runtime = new_runtime();
     let session = Arc::new(FakeSession::default());
