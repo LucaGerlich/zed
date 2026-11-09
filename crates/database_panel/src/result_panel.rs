@@ -2568,7 +2568,7 @@ impl Panel for ResultPanel {
     }
 
     fn activation_priority(&self) -> u32 {
-        5
+        8
     }
 
     fn starts_open(&self, _window: &Window, _cx: &App) -> bool {

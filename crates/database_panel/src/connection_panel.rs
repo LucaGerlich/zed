@@ -3014,7 +3014,7 @@ impl Panel for ConnectionPanel {
     }
 
     fn activation_priority(&self) -> u32 {
-        3
+        4
     }
 
     fn starts_open(&self, _window: &Window, _cx: &App) -> bool {
