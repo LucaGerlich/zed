@@ -1,262 +1,280 @@
-# PgBlade -- PostgreSQL IDE built on Zed
+# PgBlade User Guide
 
-PgBlade is a fork of [Zed](https://zed.dev) that adds a comprehensive PostgreSQL database IDE directly into the editor. Get Zed's speed and editing power with DBeaver-level database features.
+PgBlade is a PostgreSQL IDE built into a fork of [Zed](https://zed.dev), on the `pgblade-ide` branch. You connect to one or more PostgreSQL servers, write SQL in the editor, browse and edit data, and inspect or administer the server without leaving the editor.
 
-**53 commits | 102 actions | ~15K lines of database code | Zero clippy warnings**
-
-## Features
-
-### Connection Management
-- Save, edit, delete connection profiles with right-click context menu
-- SSH tunnel support (agent and key file authentication)
-- SSL mode configuration (Disable / Prefer / Require)
-- Passwords stored in the OS keychain (legacy SQLite copies are migrated and cleared)
-- Test connection before saving
-- Auto-detect DATABASE_URL from project `.env` files
-- Connection health ping (SELECT 1 every 30s, auto-disconnect on failure)
-- Auto-open database panel when saved connections exist
-- Connection color indicator in status bar (green=dev, yellow=staging, red=production)
-- Connection uptime display
-- Generate connection strings in 8 formats (URI, JDBC, .NET, Python, Node.js, Go, Rust, env var)
-
-### Schema Browser
-- DBeaver-style hierarchical tree: Database > Schemas > Tables/Views/Functions/Sequences
-- Per-table details: Columns (with PK/nullable indicators), Constraints, Foreign Keys, Indexes, Triggers
-- Estimated row counts on tables (~1.2K, ~3.5M format)
-- Table action buttons: SEL | INS | UPD | IDX | DDL | CNT | TRC | VAC
-- View definitions (DEF), function/trigger source (SRC), materialized view refresh (REF)
-- Single-click to expand, double-click to preview data
-- Schema object count summary in header
-- Auto-refresh schema tree after DDL queries (CREATE/ALTER/DROP)
-- SERVER admin section: Roles, Sessions, Settings, Extensions, Tablespaces, Locks, Activity, Health
-
-### Quick Action Toolbar
-Two rows of icon buttons when connected:
-- **Row 1:** Active Sessions | Lock Monitor | Table Sizes | Slow Queries | Table Bloat
-- **Row 2:** Health Check | Roles & Users | Server Settings
-
-### Query Execution
-- Execute SQL from any editor: **Cmd+Enter**
-- Execute selected text only (highlight + Cmd+Enter)
-- SQL-in-any-file: strips Python triple quotes, JS template literals, Rust raw strings
-- EXPLAIN ANALYZE with plan visualization: **Cmd+Alt+X**
-  - Warning indicators: SLOW (>100ms), BAD ESTIMATE (10x off), LARGE SEQ SCAN
-  - Sort method, buffer stats, parallel worker info, rows removed by filter
-- Query plan comparison: write two queries separated by `---`, compare plans side-by-side
-- Query performance analysis: runs query 3x, shows min/max/avg/median timing with recommendations
-- Query timeout configuration via SetTimeout action
-
-### SQL Auto-Completion
-- Native Zed CompletionProvider (inline popup, not a picker)
-- Schema-aware: tables, columns, functions, sequences, schemas
-- 50+ SQL keywords
-- Merges with Zed's LSP completions (composite/decorator pattern)
-- Updates when schema loads, clears on disconnect
-- Also available as Ctrl+Space picker for browsing
-
-### Result Grid
-- Built on Zed's native `ui::Table` component
-- Column sorting (click header, toggle asc/desc)
-- Inline row filtering (type to filter when panel is focused, Escape to clear)
-- Row selection with Edit Row / Delete Row SQL generation
-- Type-based cell coloring (numbers=accent, booleans=warning, NULLs=disabled)
-- Multiple result tabs with smart labels ("SELECT users" not raw SQL)
-- Tab pinning (pinned tabs survive close and clear)
-- Load More pagination (500 rows default, "Load 500 more" / "Load All" buttons)
-- Refresh button re-executes last query
-- Data masking toggle (masks password/token/email/phone columns)
-- Large cell values truncated to 500 chars
-
-### Data Export
-- **To clipboard:** CSV, JSON, INSERT, UPDATE, DELETE, TSV (Cmd+C)
-- **To file:** CSV and JSON saved to ~/Downloads/ with timestamp filenames
-- Copy all results or generate per-row SQL statements
-
-### SQL Tools
-- **SQL Formatting:** uppercase keywords, 4-space indent via sqlformat
-- **SQL Linting:** 10 anti-pattern checks (SELECT *, missing WHERE, leading LIKE wildcards, NOT IN with subquery, Cartesian joins, deep nesting, etc.) with severity levels
-- **AI Context Builder:** prepares query + full schema context for Zed's AI assistant (Cmd+;)
-
-### Code Generation (Schema-Aware)
-All generators use actual column names/types when connected:
-- **CRUD Generator:** SELECT/INSERT/UPDATE/DELETE/UPSERT with PK detection and $N placeholders
-- **Index Patterns:** B-tree, GIN, GiST, BRIN, partial, expression, covering, concurrent
-- **ALTER TABLE Templates:** add/modify/drop column, constraints, FK, rename
-- **GRANT/REVOKE Templates:** SELECT, INSERT/UPDATE/DELETE, ALL, WITH GRANT OPTION
-- **CREATE FUNCTION/TRIGGER Templates:** PL/pgSQL function and trigger boilerplate
-- **RLS Template:** Row Level Security policies with user isolation pattern
-- **Partition Template:** range/list partition creation, detach/attach
-- **Data Profile:** null percentages, distinct counts, random sample per column
-- **Migration Template:** timestamped UP/DOWN migration with BEGIN/COMMIT
-
-### SQL Snippets (Command Palette)
-- CTE (WITH ... AS)
-- Window Function (ROW_NUMBER, SUM OVER)
-- Upsert (INSERT ON CONFLICT DO UPDATE)
-- Pivot / Crosstab (COUNT FILTER)
-- Recursive CTE (tree traversal)
-- JSON Query (->>, @>, jsonb_array_length)
-- LATERAL JOIN
-- SELECT with JOIN (auto-generated from foreign keys)
-- GROUP BY Summary
-
-### Query Bookmarks
-- Save selected SQL as a named bookmark (persisted to SQLite)
-- View all bookmarks from command palette
-
-### Query History
-- Every executed query saved with timestamp, classification, database
-- View recent 100 queries from command palette
-
-### DBA Performance Analysis (22 actions)
-- pg_stat_statements (top queries by time)
-- Table Access Stats (seq vs index scans, DML counts)
-- Active Queries (currently running, with duration)
-- Slow Queries (non-idle, ordered by duration)
-- Cache Hit Ratio (index, table, total)
-- Index Usage / Unused Indexes / Missing Indexes / Duplicate Indexes
-- Table Bloat (dead tuples, bloat percentage)
-- Vacuum Progress / Autovacuum Status
-- Maintenance Recommendations (auto-detect tables needing VACUUM/ANALYZE)
-- IO Stats (heap/index cache hit ratios per table)
-- Checkpoint Stats (write/sync times, buffer stats)
-- Connection Age (long-lived connections)
-- Database Health Check (11 key metrics in one query)
-- Query Performance Analysis (3-iteration benchmark with recommendations)
-
-### Server Administration (17 actions)
-- View/Kill Sessions (pg_stat_activity, pg_terminate_backend)
-- View Locks (blocked/blocking query pairs)
-- Database Info / Table Sizes / Connection Stats / Connection Limits
-- WAL Status / Replication Status
-- View Settings (non-default pg_settings)
-- View HBA Rules (pg_hba_file_rules)
-- Config File Locations
-- Database Activity (commits, rollbacks, cache, DML per database)
-
-### User & Role Management (6 actions)
-- Create Role / Alter Role templates
-- Role Memberships (pg_auth_members hierarchy)
-- Role Permissions (per-role privileges)
-- Transfer Ownership (REASSIGN OWNED BY)
-
-### Security (4 actions)
-- View Privileges / View Policies (RLS)
-- Security Audit (SSL, logging, timeout settings)
-- RLS Template (Row Level Security boilerplate)
-
-### Schema Management
-- Create Schema / Create Database templates
-- Object Ownership viewer
-- Schema Comparison (column/index/FK counts)
-- Schema DDL Dump (full CREATE TABLE + INDEX export)
-- ER Diagram (Mermaid erDiagram format)
-- View Definitions / Dependencies / Comments / Extensions
-- Table Structure / Column Stats / Sequence Values
-- Event Triggers / Publications / Subscriptions
-- Partitions / Foreign Tables / Tablespaces
-
-### Data Import
-- Import CSV from clipboard (generates INSERT statements)
-- Import CSV and Execute (generates + runs INSERT statements)
-- Detect migration files in project (8 common directory patterns)
-
-### Status Bar
-- Connection indicator at bottom of window
-- Shows database@host with uptime (5s, 3m, 1h)
-- Color-coded by environment (green/yellow/red)
-- Tooltip with full connection details
-
-### From Zed (all features preserved)
-- Multi-cursor editing, vim mode, LSP support
-- Git panel, blame, diff
-- Global search (Cmd+Shift+F), file finder (Cmd+P)
-- 50+ themes, settings system
-- Integrated terminal
-- Extensions, collaboration
-- Tree-sitter syntax highlighting for all languages
-
-## Keyboard Shortcuts
-
-| Shortcut | Action |
-|----------|--------|
-| Cmd+Enter | Execute query (selected text or full buffer) |
-| Cmd+Alt+X | EXPLAIN ANALYZE |
-| Ctrl+Space | SQL auto-completion picker |
-| Ctrl+Shift+D | Toggle database panel |
-| Cmd+Shift+P | Command palette (all 102 actions searchable) |
+Status: connections, query execution, the data editor, transactions, results and editor intelligence are implemented. Schema and polish work (M6) is in progress. This guide describes what the branch does today.
 
 ## Requirements
 
-- PostgreSQL 12 or newer. Older servers are refused at connect time, because the schema browser reads generated-column metadata that only exists from PostgreSQL 12.
+- **macOS.** The bundled keymap and build instructions target macOS.
+- **Rust toolchain 1.98.1**, as pinned in `rust-toolchain.toml`. rustup selects it automatically.
+- **Metal Toolchain.** If the build fails with `xcrun: error: unable to find utility "metal"`, run `xcodebuild -downloadComponent MetalToolchain`. If that fails, run `xcodebuild -runFirstLaunch` and try again. See `docs/src/development/macos.md`.
+- **PostgreSQL 12 or newer** on every server you connect to. Older servers are refused at connect time with a clear error.
+- **`ssh` on the PATH** if you use SSH tunnels.
+- **Docker** only for the local test database (see [Test database](#test-database)).
 
-## Building
+## Build and run
 
-```bash
-# Clone the fork
-git clone https://github.com/LucaGerlich/zed.git pgblade
-cd pgblade
-
-# Build (requires Rust 1.85+, macOS)
-cargo build --release
-
-# Run
-cargo run --release
-
-# Run database-specific tests (requires Docker)
-cargo test -p pgblade-core
-cargo test -p pgblade-postgres  # needs: docker run -d --name pgblade-test -p 15432:5432 -e POSTGRES_USER=pgblade_test -e POSTGRES_PASSWORD=pgblade_test -e POSTGRES_DB=pgblade_test postgres:16-alpine
+```sh
+cargo run              # debug build of the app
+cargo run --release    # optimized build
+./script/clippy        # lint the workspace (use this instead of cargo clippy)
 ```
 
-## Architecture
+## Opening the database panel
 
-PgBlade adds 4 crates to Zed's 220+ crate workspace:
+- **Ctrl+Shift+D** toggles the database panel. It holds the connection navigator and the connection list.
+- **Cmd+Alt+Shift+O** opens Search Database Objects across all connected databases.
+- The **status bar** shows the connection bound to the focused SQL editor. Click it to switch the binding. It also shows the manual-commit toggle and the transaction indicator.
 
-| Crate | Purpose |
-|-------|---------|
-| `database_panel` | Zed panels (ConnectionPanel, ResultPanel, DatabaseStatusItem), 102 workspace actions, SQL completion provider |
-| `pgblade-core` | Domain types, SQLite storage (connections, history, bookmarks), SQL classifier, schema types, SSH tunnel |
-| `pgblade-postgres` | Async PostgreSQL driver (tokio-postgres), schema introspection, error mapping, row type conversion |
+## Connections
 
-### Key Design Decisions
-- **Zed's Table component** for result grid (virtualized, column resize, built-in scrolling)
-- **CompletionProvider trait** for inline auto-completion (merges with LSP, not a separate picker)
-- **OS keychain password storage** through Zed's credentials provider; new passwords are never written to the connection database
-- **System SSH binary** for tunnels (leverages user's ~/.ssh/config, no Rust SSH library needed)
-- **Legacy base64 password column** is only read to migrate older connections into the keychain, then cleared
-- **Async tokio runtime** in ConnectionPanel for non-blocking query execution
-- **EventEmitter pattern** for schema refresh after DDL queries
-- **WeakEntity references** for cross-panel communication (ConnectionPanel <-> ResultPanel)
+### Creating and editing
 
-## License
+Create, edit, duplicate, test and delete connections from the navigator's context menu or the connection form. The form covers:
 
-PgBlade is a fork of Zed. The fork inherits Zed's GPL-3.0-or-later license.
-The pgblade-core and pgblade-postgres crates are Apache-2.0 licensed.
+- name, host, port, database, user and password
+- SSL mode and root certificate
+- SSH tunnel settings
+- environment (Local, Development, Staging, Production)
+- read-only default
 
-## Comparison with DBeaver
+Deleting a connection asks for confirmation. Pasting a PostgreSQL URL into the form pre-fills it strictly and never echoes the password. A `DATABASE_URL` found in a project `.env` file only pre-fills the form. Nothing connects until you press Test or Save.
 
-| Feature | PgBlade | DBeaver Free |
-|---------|---------|--------------|
-| Editor quality | Zed (multi-cursor, vim, LSP) | Basic SQL editor |
-| Startup time | ~2 seconds | 10-30 seconds |
-| Memory usage | ~100MB | 500MB+ |
-| Git integration | Full (blame, diff, search) | None |
-| Terminal | Integrated | None |
-| Themes | 50+ | ~5 |
-| Schema browser | Full hierarchy + admin | Full hierarchy |
-| Query execution | Selected text + full buffer | Selected text + full buffer |
-| Auto-completion | Schema-aware + LSP | Schema-aware |
-| Result grid | Zed Table (virtualized) | Custom grid |
-| Data export | 5 formats + file | Multiple formats |
-| SQL formatting | Yes | Yes |
-| EXPLAIN visualization | Text tree with warnings | Graphical |
-| DBA tools | 22 performance actions | Session manager |
-| Admin tools | 17 server actions | Limited in free |
-| Code generation | Schema-aware CRUD, indexes | Templates |
-| SQL linting | 10 anti-patterns | None in free |
-| AI integration | Context builder for Zed AI | None in free |
-| SSH tunnels | Yes | Yes |
-| Data masking | Yes (toggle) | Enterprise only |
-| Connection health | Auto-ping | None |
-| .env detection | Yes | None |
-| SQL-in-any-file | Yes (strips quotes) | None |
+### SSL modes
+
+| Mode | Behaviour |
+|------|-----------|
+| Disable | No TLS. |
+| Prefer | Uses TLS if the server offers it. The certificate is not verified, unless you supply a root certificate. With a root certificate the chain is verified. |
+| Require | Requires TLS. The chain is verified only when a root certificate is set. |
+| Verify CA | Requires TLS and verifies the chain against the root certificate, which is mandatory. The host name is not checked. |
+| Verify Full | Requires TLS and verifies the chain and the host name, against the system roots or the supplied root certificate. |
+
+A root certificate path that cannot be read fails the connection in every TLS mode. It is never silently ignored.
+
+### SSH tunnels
+
+The tunnel runs the system `ssh` with a local port forward, so `~/.ssh/config` applies. Authentication uses the SSH agent (default) or a private key file you point to. Tunnels start off the UI thread.
+
+### Environments, read-only and production
+
+- The environment drives the colour in the status bar and navigator (Production red, Staging yellow) and the `PROD` / `STG` labels.
+- **Production** connections ask for confirmation before writes. See [Safety model](#safety-model).
+- Unknown environment values load as Production.
+- **Read-only** connections open every session with `READ ONLY` set on the server, for the metadata connection and the user connection alike. Writes are refused by PostgreSQL itself.
+
+### Passwords
+
+Passwords are stored in the operating-system keychain through Zed's credentials provider. They are not written to PgBlade's SQLite database. Passwords saved by older builds are migrated into the keychain and removed from the database.
+
+### Several connections at once
+
+Each connection has its own user session and its own metadata session, schema tree and SSH tunnel, if configured. A health check pings each connection every 30 seconds with a 10-second timeout. When a connection is lost, the navigator shows "Connection lost" and disconnects it. Click the saved connection to reconnect.
+
+If the user connection drops, PgBlade resets it. An open transaction is rolled back and the message reads "Connection was reset — the open transaction was rolled back". The next statement reconnects automatically.
+
+### Binding editors to connections
+
+Each SQL editor is bound to one connection. The binding is saved per file. Use the status bar picker to change it. Every editor action, such as run, explain, format, and confirmation, uses the editor's connection. Queued actions run against the connection they resolved to when they were started.
+
+### Other databases on the same server
+
+From the navigator you can open another database on the same server. PgBlade creates a temporary derived connection for it. Derived connections are never saved, inherit the server's environment and credentials, and open read-only by default.
+
+### Quitting with open transactions
+
+If manual-commit transactions are open when you quit, PgBlade lists the connections and offers **Commit all**, **Rollback all** or **Cancel**. If a transaction has failed, it can only be rolled back, so **Commit all** is not offered.
+
+## Query console
+
+Open a `.sql` file, or a scratch buffer, and bind it to a connection.
+
+### Running statements
+
+| Action | Behaviour |
+|--------|-----------|
+| Run statement (Cmd+Enter) | Runs the statement under the cursor. If text is selected, runs the selection. |
+| Run script (Ctrl+Cmd+Enter) | Runs every statement in order and stops at the first error. The Output tab shows each statement's result and timing. |
+| Cancel | Cancel button in the results panel. The `CancelQuery` action has no default key. |
+
+The statement splitter understands string literals, E-strings, dollar-quoted bodies, nested comments, `BEGIN ATOMIC` and `CREATE RULE` parentheses.
+
+SQL files are executed exactly as written and never rewritten. Code files, such as Python or Rust with embedded SQL, need a selection before they run. Their triple-quoted strings, template literals and raw strings are unwrapped for you. A multi-statement batch from a code file always asks for confirmation.
+
+PgBlade never adds a `LIMIT` to your SQL.
+
+### Manual commit mode and transactions
+
+Auto-commit is the default. Toggle **Manual commit** from the status bar, or use the `ToggleAutoCommit` action. In manual mode:
+
+- A **● Transaction** indicator appears while a transaction is open, with **Commit** and **Rollback** buttons (`CommitTransaction`, `RollbackTransaction`).
+- Savepoints and `COMMIT AND [NO] CHAIN` are tracked.
+- A statement that fails puts the transaction in a failed state. Following statements are rejected until you roll back.
+- A `COMMIT` on a failed transaction ends it as a rollback. PgBlade reports "The transaction had failed and was rolled back — nothing was committed".
+- Statements that cannot run inside a transaction, such as `VACUUM` and `CREATE INDEX CONCURRENTLY`, are recognised in manual mode.
+
+### Errors
+
+Server errors are highlighted at the position the server reports. The highlight clears on the next edit or run. The results panel offers **Go to error** and **Copy Error**.
+
+### Completion
+
+Completion appears while you type in SQL editors. **Ctrl+Space** (`SqlComplete`) opens it on demand. It is context-aware:
+
+- relations after `FROM`, `JOIN`, `UPDATE`, `INTO` and in comma joins
+- columns after `alias.`, including aliases defined later in the statement
+- schema members after `schema.`
+- CTEs, functions and keywords
+
+Nothing is suggested inside strings, comments, quoted identifiers or `$$` bodies. Names are quoted only when needed. The schema comes from the editor's own connection and is read live.
+
+### Formatting
+
+**Format SQL** (`FormatSql`, no default key) formats the selection, or the current statement if nothing is selected. It refuses when formatting would change a literal, a `$$` body, a quoted identifier, a comment, or the number of statements. Statements with `$$` bodies are always refused.
+
+### Explain
+
+- **Cmd+Alt+X** (`ExplainAnalyze`) runs `EXPLAIN (ANALYZE, COSTS, BUFFERS, FORMAT JSON)`. It executes the statement, so writes are confirmed first.
+- **Explain** (`Explain`, no default key) runs an estimate-only `EXPLAIN (COSTS, VERBOSE, FORMAT JSON)` and does not execute the statement.
+
+Both show the plan as an interactive tree. Hint badges mark the slowest node, row-estimate misses, filters that remove many rows, spills to disk, nested-loop inner sides and disk reads. Switch to a text view or copy the plan.
+
+## Results
+
+- **Typed values.** Numerics are exact. Timestamps, intervals, network types, enums, arrays, ranges, JSON and bytea render with their PostgreSQL types. NULL is shown distinctly from the empty string.
+- **Paging.** Results come from a server-side cursor. The first 500 rows load immediately. **Load 500 more** fetches the next page, and **Load All** drains the cursor up to 1,000,000 rows.
+- **Sort and filter.** Click a column header to sort. Type in the filter box to filter rows across all loaded values. Escape clears the filter.
+- **Selection and copy.** Click a cell, or shift-click to select a range. **Cmd+C** copies the selection as TSV, or a single cell's value. **Copy as** offers CSV, TSV, JSON, Markdown, SQL INSERT and SQL IN list. It copies the selected rows, or every visible row if nothing is selected.
+- **Cell viewer.** **Enter** opens the full value. JSON is pretty-printed exactly, without changing numbers or key order. Binary values show a hex dump with a UTF-8 view. Arrays appear one element per line.
+- **Quick save.** **Save CSV** and **Save JSON** write the visible rows (after filtering) to a timestamped file in your Downloads folder.
+- **Export to file.** The full export offers CSV, TSV, JSON lines, JSON array, SQL INSERT and Markdown. It streams from a server-side cursor in 5,000-row chunks, with progress and Cancel. A cancelled or failed export deletes its partial file and leaves existing files untouched. Only read statements can be exported. The default folder is the project root, or your home directory if no project is open. A **Reveal** button shows the file afterwards.
+- **Generated statements.** **UPD** and **DEL** copy UPDATE or DELETE statements for the visible rows to the clipboard.
+- **Columns.** Drag header borders to resize (up to 2,000 px). Double-click a border to fit the visible rows. Widths are kept across paging, sorting, filtering and re-runs of the same column.
+- **Data masking.** A toggle hides values in sensitive columns (names containing `password`, `token`, `secret`, `api_key` and similar) and partially masks personal-data columns (`email`, `phone`, `address`, `dob` and similar). Masking is for display only. It does not change query results or exports.
+- **Tabs.** Pin a result tab to keep it through close and clear. **Refresh** re-runs the query.
+
+## Data editor
+
+Open a table's data with a double-click in the navigator, the **Open data** action, or **Edit data** on a result.
+
+- Each connection and table gets one tab. Filtering (WHERE) and sorting (ORDER BY) run on the server. Rows load by cursor.
+- Edit cells inline. Set NULL, set DEFAULT, or set an empty string. Add and delete rows.
+- **Revert** discards the change for a cell, the selection or all pending changes.
+- Pending changes are highlighted, with a counter. **SQL preview** shows the exact statements.
+- **Save** applies all changes in one transaction. Updates and deletes are keyed by primary key. Each must match exactly one row, or the whole save rolls back. In manual-commit mode the save runs inside your open transaction, using a savepoint. Saving to a production connection asks for confirmation.
+- Unchanged cells are never written. Edits stay on their rows when the data reloads.
+- If a save's outcome is uncertain, for example after a connection loss, further saves are blocked until you discard the pending changes.
+
+Read-only cases:
+
+- Tables without a primary key open read-only.
+- Views and materialized views open read-only.
+- Generated columns and `GENERATED ALWAYS` identity columns cannot be edited.
+
+Press **Shift+Enter** on a cell to open the cell viewer for editing. See [Results](#results) for the viewer's behaviour.
+
+## Intelligence
+
+- **Completion.** See [Completion](#completion).
+- **Search Database Objects** (Cmd+Alt+Shift+O). A fuzzy search over tables, views, materialized views, functions (with argument lists) and sequences, across all connected connections. From a match, open the object's data, source or DDL on its own connection, or reveal it in the navigator.
+- **Go to Database Object** (`GoToDatabaseObject`, no default key). Shows the DDL or source of the object under the cursor. It resolves aliases, schema-qualified and quoted names, and columns (to their table). CTE names and unknown names are explained rather than guessed.
+
+## Schema tools
+
+### Navigator
+
+The navigator shows every saved connection and, under each connected one, its databases, schemas and objects: tables, views, materialized views, functions and sequences. Expanding a table shows its columns (with primary-key and nullable markers), constraints, foreign keys, indexes and triggers. The schema loads from one consistent snapshot. The metadata connection runs at `REPEATABLE READ` and `READ ONLY`, so the tree never mixes states from different moments.
+
+Right-click a table for its context menu, which includes **Structure** (the structure view). Table rows also have a **DDL** button. The `TableStructure` action opens the structure view from the command palette. `RefreshSchema` reloads a connection's tree. The tree refreshes automatically after DDL statements (`CREATE`, `ALTER`, `DROP`).
+
+### Action groups
+
+Every action lives in the command palette, and the groups below are a map, not an exhaustive list:
+
+- **Server administration:** sessions (`ViewSessions`, `KillBackend`), locks, database activity, settings, HBA rules, configuration files, replication and WAL status, connection limits, connection age, checkpoint and IO stats, vacuum progress, autovacuum status.
+- **Performance:** `pg_stat_statements` (`StatStatements`), table access stats, active and slow queries, cache hit ratio, index usage, unused, missing and duplicate indexes, table bloat, maintenance recommendations, `AnalyzePerformance` (a three-run benchmark), `HealthCheck`.
+- **Roles and security:** create and alter roles, role memberships and permissions, ownership transfer, privileges, row-level security policies and the RLS template, a security audit, grant templates.
+- **Schema and DDL:** schema dump (`DumpSchema`), ER diagram, schema comparison, view definitions and dependencies, comments, extensions, tablespaces, partitions, event triggers, publications and subscriptions, foreign tables, column statistics, sequence values, object ownership.
+- **Generators and snippets:** CRUD, ALTER TABLE, index patterns, migrations, data profile, connection strings in several languages, `pg_dump` commands, SQL snippets (CTE, window function, upsert, pivot, recursive CTE, JSON query, lateral join, joins from foreign keys, group summary).
+- **Import:** CSV from the clipboard (`ImportCsv`), and CSV import that also runs the inserts (`ImportCsvExecute`).
+- **Bookmarks and history:** save a selection as a bookmark, view bookmarks and query history.
+- **Session settings:** `SetTimeout` sets the statement timeout for the session.
+
+## Safety model
+
+Every statement is classified before it runs as Read, Write, Destructive or Unknown. The classifier is syntactic and runs on the statement text.
+
+- `SELECT … INTO` and row-locking reads (`FOR UPDATE`, `FOR SHARE`) count as writes.
+- `EXPLAIN ANALYZE` takes the classification of the statement it runs.
+- Text that does not parse counts as Unknown.
+
+Confirmation is required:
+
+- **On every connection:** `TRUNCATE`, and `UPDATE` or `DELETE` without a `WHERE` clause.
+- **On Production:** any write, destructive or unknown statement, and any data-editor save.
+- **Other cases:** `EXPLAIN ANALYZE` of a write, multi-statement SQL from a code file, table actions, and CSV import.
+
+Read-only connections refuse writes at the server, because the session is `READ ONLY`. Exports run only read statements, so a write or a row lock is never repeated.
+
+Limits of the classifier:
+
+- It does not inspect functions. A `SELECT` that calls a function with side effects, such as `nextval()`, is classified as a read. On a Production connection that is not read-only, such a statement runs without confirmation. A read-only connection rejects it at the server.
+- Statements that fail to parse are Unknown. On Production they are confirmed. On other environments they are not.
+
+## Keyboard shortcuts
+
+Bindings from the bundled macOS keymap:
+
+| Shortcut | Action | Where |
+|----------|--------|-------|
+| Cmd+Enter | `ExecuteQuery`: run statement at cursor or selection | Full SQL editors |
+| Ctrl+Cmd+Enter | `ExecuteScript`: run the whole script | Full SQL editors |
+| Cmd+Alt+X | `ExplainAnalyze`: run `EXPLAIN ANALYZE` | Full SQL editors |
+| Ctrl+Space | `SqlComplete`: open completion | Full SQL editors |
+| Cmd+Alt+Shift+O | `SearchDatabaseObjects` | Workspace |
+| Ctrl+Shift+D | Toggle the database panel | Workspace |
+| Enter | `ViewCell`: open the cell viewer | Result grid |
+| Shift+Enter | `ViewCell`: open the cell viewer | Data editor |
+| Cmd+C | `CopySelection`: copy the selection | Result grid, data editor |
+
+Actions without a default key, such as `Explain`, `FormatSql`, `CancelQuery`, `ToggleAutoCommit`, `CommitTransaction`, `RollbackTransaction` and `GoToDatabaseObject`, are in the command palette. Bind them in your keymap if you want a shortcut.
+
+## Test database
+
+`script/pgblade-test-db` manages a local PostgreSQL container for the integration tests and for manual testing. It needs Docker and the `postgres:16-alpine` image.
+
+```sh
+script/pgblade-test-db start       # start or create the container on 127.0.0.1:15432 (seeds on first creation)
+script/pgblade-test-db seed        # load the seed file again (idempotent)
+script/pgblade-test-db reset       # drop, recreate and seed
+script/pgblade-test-db psql        # interactive psql session
+script/pgblade-test-db stop
+script/pgblade-test-db start-ssl   # TLS server on 127.0.0.1:15433
+script/pgblade-test-db stop-ssl
+```
+
+Connection details:
+
+- **Plain:** `postgresql://pgblade_test:pgblade_test@127.0.0.1:15432/pgblade_test`
+- **TLS:** the same credentials on port 15433. The self-signed CA is written to `target/pgblade-test-ssl/ca.crt`. Use it as the root certificate with Verify CA or Verify Full.
+- **Second database:** `pgblade_test_2`. A read-only role, `pgblade_readonly`, is also seeded.
+
+The seed contains schemas `sales`, `inventory` and `audit`, enum, JSONB and array columns, partitioned tables, a 200,000-row table and `$$`-bodied functions.
+
+Run the test suites with:
+
+```sh
+PGBLADE_REQUIRE_TEST_DB=1 cargo test -p pgblade-core -p pgblade-postgres -p database_panel
+```
+
+With `PGBLADE_REQUIRE_TEST_DB=1`, tests that need the database fail when it is unreachable. Without it, they skip.
+
+## Known limitations
+
+- Foreign tables and custom types are not shown in the navigator, completion or object search.
+- With several windows open, completion uses the connections of the most recently opened window.
+- Format SQL refuses statements that contain `$$` bodies.
+- A connection deleted while it is still connecting can still open a session.
+- The safety classifier does not inspect functions. See [Safety model](#safety-model).
+- The fork has merged upstream Zed once (`d2a4fb6ded`, merge commit `45166a9aad`). No second merge has been made.
