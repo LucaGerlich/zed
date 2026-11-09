@@ -11,6 +11,7 @@ mod editor_binding;
 mod error_highlight;
 mod export;
 mod navigator_key;
+mod object_search;
 mod result_panel;
 mod sql_completion;
 pub mod sql_completion_provider;
@@ -60,6 +61,7 @@ actions!(
         RollbackTransaction,
         KillBackend,
         SearchObjects,
+        SearchDatabaseObjects,
         DatabaseInfo,
         TableSizes,
         SlowQueries,
@@ -271,6 +273,11 @@ pub fn init(cx: &mut App) {
             // Register the SearchObjects action on the workspace
             workspace.register_action(|workspace, _: &SearchObjects, window, cx| {
                 search_objects_action(workspace, window, cx);
+            });
+
+            // Register the SearchDatabaseObjects action on the workspace
+            workspace.register_action(|workspace, _: &SearchDatabaseObjects, window, cx| {
+                object_search::open(workspace, window, cx);
             });
 
             // Register the DatabaseInfo action on the workspace

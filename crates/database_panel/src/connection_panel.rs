@@ -42,6 +42,7 @@ use crate::editor_binding::{
 };
 use crate::export::{EXPORT_FORMAT_CHOICES, ExportFormat, project_root_directory};
 use crate::navigator_key::{Category, NodeKey, Section};
+use crate::object_search::{ObjectAction, ObjectKind};
 use crate::result_panel::ExportJob;
 use crate::table_data_editor::{
     EditorSource, TableDataEditor, TableMeta, TableTarget, open_table_data_editor,
@@ -3279,6 +3280,138 @@ impl ConnectionPanel {
             }
         })
         .detach();
+    }
+
+    /// Runs the action chosen in the database object search. Each action names its own
+    /// connection, so a search across databases never acts on the active one by accident.
+    pub(crate) fn perform_object_action(
+        &mut self,
+        action: ObjectAction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match action {
+            ObjectAction::OpenData {
+                connection_id,
+                schema,
+                name,
+            } => self.open_data_editor(connection_id, &schema, &name, window, cx),
+            ObjectAction::ShowSource {
+                connection_id,
+                schema,
+                name,
+            } => self.show_function_source(connection_id, &name, &schema, window, cx),
+            ObjectAction::ShowDdl {
+                connection_id,
+                schema,
+                name,
+            } => self.show_sequence_ddl(connection_id, &schema, &name, window, cx),
+            ObjectAction::Reveal {
+                connection_id,
+                schema,
+                kind,
+            } => self.reveal_object(connection_id, &schema, kind, cx),
+        }
+    }
+
+    /// Sequence DDL is read from the connection's own catalog. It is offered only for the
+    /// active connection until the DDL path stops depending on the active connection.
+    fn show_sequence_ddl(
+        &self,
+        connection_id: ConnectionId,
+        schema: &str,
+        name: &str,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.active_connection_id() != Some(connection_id) {
+            if let Some(workspace) = self.workspace.upgrade() {
+                workspace.update(cx, |workspace, cx| {
+                    workspace.show_toast(
+                        workspace::Toast::new(
+                            workspace::notifications::NotificationId::unique::<Self>(),
+                            "Make this connection active to view its DDL.".to_string(),
+                        ),
+                        cx,
+                    );
+                });
+            }
+            return;
+        }
+        let Some(session) = self.session(connection_id) else {
+            return;
+        };
+        let runtime = self.runtime.clone();
+        let sql = format!(
+            "SELECT format('CREATE SEQUENCE %I.%I AS %s START WITH %s INCREMENT BY %s \
+             MINVALUE %s MAXVALUE %s CACHE %s%s;', schemaname, sequencename, data_type, \
+             start_value, increment_by, min_value, max_value, cache_size, \
+             CASE WHEN cycle THEN ' CYCLE' ELSE '' END) AS definition \
+             FROM pg_sequences WHERE schemaname = {} AND sequencename = {}",
+            sql_string_literal(schema),
+            sql_string_literal(name),
+        );
+        let sequence_display = format!("{schema}.{name}");
+
+        cx.spawn(async move |this, cx| {
+            let result = runtime
+                .spawn(async move { session.execute(&sql).await })
+                .await;
+
+            let ddl = match result {
+                Ok(Ok(result_set)) => result_set
+                    .rows
+                    .first()
+                    .and_then(|row| row.first())
+                    .map(|cell| cell.display())
+                    .unwrap_or_else(|| format!("-- Could not fetch DDL for {sequence_display}")),
+                Ok(Err(error)) => {
+                    tracing::error!("failed to fetch sequence definition: {error}");
+                    return;
+                }
+                Err(error) => {
+                    tracing::error!("runtime error fetching sequence definition: {error}");
+                    return;
+                }
+            };
+
+            this.update(&mut *cx, |panel, cx| {
+                if let Some(workspace) = panel.workspace.upgrade() {
+                    workspace.update(cx, |workspace, cx| {
+                        if let Some(result_panel) = workspace.panel::<ResultPanel>(cx) {
+                            result_panel.update(cx, |rpanel, cx| rpanel.show_ddl(ddl, cx));
+                        }
+                    });
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Makes `connection_id` the active connection and expands its navigator path down to the
+    /// category of `kind`. The navigator has no row selection, so expanding is the reveal.
+    fn reveal_object(
+        &mut self,
+        connection_id: ConnectionId,
+        schema: &str,
+        kind: ObjectKind,
+        cx: &mut Context<Self>,
+    ) {
+        self.select_connection(connection_id, cx);
+        self.expanded_nodes
+            .insert(NodeKey::Connection(connection_id));
+        self.expanded_nodes.insert(NodeKey::Database(connection_id));
+        self.expanded_nodes.insert(NodeKey::Schema {
+            connection: connection_id,
+            schema: schema.to_string(),
+        });
+        self.expanded_nodes.insert(NodeKey::Category {
+            connection: connection_id,
+            schema: schema.to_string(),
+            category: kind.category(),
+        });
+        cx.notify();
     }
 
     /// Show the source code of a trigger as DDL in the result panel.
