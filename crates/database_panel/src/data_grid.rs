@@ -213,20 +213,29 @@ impl DataGrid {
         }
     }
 
-    /// The text Cmd+C puts on the clipboard for the current selection.
-    pub(crate) fn copy_selection_text(&self, filter: &str, loaded_rows: usize) -> Option<String> {
-        match self.copy_scope(filter, loaded_rows)? {
-            CopyScope::Rows(rows) => Some(self.format_indices(CopyFormat::Tsv, &rows, None, None)),
-            CopyScope::Cell { row, column } => self
+    /// The text Cmd+C puts on the clipboard for the current selection. `None` when nothing is
+    /// selected or the selection is hidden by the filter.
+    pub(crate) fn copy_selection_text(
+        &self,
+        filter: &str,
+        loaded_rows: usize,
+    ) -> anyhow::Result<Option<String>> {
+        match self.copy_scope(filter, loaded_rows) {
+            None => Ok(None),
+            Some(CopyScope::Rows(rows)) => self
+                .format_indices(CopyFormat::Tsv, &rows, None, None)
+                .map(Some),
+            Some(CopyScope::Cell { row, column }) => Ok(self
                 .rows
                 .get(row)
                 .and_then(|cells| cells.get(column))
-                .map(cell_text),
+                .map(cell_text)),
         }
     }
 
-    /// The text a "Copy as" choice puts on the clipboard. Without a selection it covers every
-    /// visible row. `column` matters only for `CopyFormat::SqlInList`.
+    /// The text a "Copy as" choice puts on the clipboard. When the selected rows are hidden by
+    /// the filter, or nothing is selected, every visible row is copied. `column` matters only for
+    /// `CopyFormat::SqlInList`.
     pub(crate) fn copy_as_text(
         &self,
         format: CopyFormat,
@@ -234,22 +243,32 @@ impl DataGrid {
         filter: &str,
         source_table: Option<&(String, String)>,
         loaded_rows: usize,
-    ) -> Option<String> {
-        let rows: Vec<usize> = match self.selection {
+    ) -> anyhow::Result<Option<String>> {
+        let selected = match self.selection {
             Some(_) => self.selected_rows(filter),
-            None => self.visible_indices(filter).to_vec(),
+            None => Vec::new(),
+        };
+        let rows: Vec<usize> = if selected.is_empty() {
+            self.visible_indices(filter).to_vec()
+        } else {
+            selected
         }
         .into_iter()
         .filter(|&row| row < loaded_rows)
         .collect();
         if rows.is_empty() {
-            return None;
+            return Ok(None);
         }
-        Some(self.format_indices(format, &rows, column, source_table))
+        self.format_indices(format, &rows, column, source_table)
+            .map(Some)
     }
 
     /// Every visible row in `format`, ignoring the selection. Used by the file exports.
-    pub(crate) fn format_visible(&self, format: CopyFormat, filter: &str) -> String {
+    pub(crate) fn format_visible(
+        &self,
+        format: CopyFormat,
+        filter: &str,
+    ) -> anyhow::Result<String> {
         let rows = self.visible_indices(filter);
         self.format_indices(format, &rows, None, None)
     }
@@ -260,7 +279,7 @@ impl DataGrid {
         row_indices: &[usize],
         column: Option<usize>,
         source_table: Option<&(String, String)>,
-    ) -> String {
+    ) -> anyhow::Result<String> {
         format_rows(
             format,
             &CopyInput {
@@ -273,9 +292,25 @@ impl DataGrid {
         )
     }
 
-    /// Whether `row_index` is in the selection under `filter`.
-    pub(crate) fn is_row_selected(&self, row_index: usize, filter: &str) -> bool {
-        self.selected_rows(filter).contains(&row_index)
+    /// Whether a click on this cell falls inside the selection under `filter`. A row selection
+    /// covers every column, and a range of rows covers every column of its rows.
+    pub(crate) fn is_cell_selected(
+        &self,
+        row_index: usize,
+        column_index: usize,
+        filter: &str,
+    ) -> bool {
+        let rows = self.selected_rows(filter);
+        if !rows.contains(&row_index) {
+            return false;
+        }
+        if rows.len() > 1 {
+            return true;
+        }
+        match self.selection.and_then(|selection| selection.column) {
+            Some(column) => column == column_index,
+            None => true,
+        }
     }
 
     /// Sorts by `column`, or flips the direction when it already is the sort column.

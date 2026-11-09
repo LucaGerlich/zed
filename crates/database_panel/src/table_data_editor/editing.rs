@@ -253,34 +253,41 @@ impl TableDataEditor {
 
     /// Cmd+C. Copies the loaded values of the selected rows, or of a single selected cell.
     /// Pending edits are not copied, and an open inline edit keeps its own copy.
-    pub(super) fn copy_selection(&self, cx: &mut Context<Self>) {
+    pub(super) fn copy_selection(&mut self, cx: &mut Context<Self>) {
         if self.inline_edit.is_some() {
             return;
         }
-        let Some(grid) = self.grid.as_ref() else {
-            return;
+        let outcome = match self.grid.as_ref() {
+            Some(grid) => grid.copy_selection_text("", self.base_row_count),
+            None => return,
         };
-        if let Some(text) = grid.copy_selection_text("", self.base_row_count) {
-            cx.write_to_clipboard(ClipboardItem::new_string(text));
-        }
+        self.finish_copy(outcome, cx);
     }
 
     /// "Copy as" over the loaded values. Without a selection it covers every loaded row.
     pub(super) fn copy_as(
-        &self,
+        &mut self,
         format: CopyFormat,
         column: Option<usize>,
         cx: &mut Context<Self>,
     ) {
-        let Some(grid) = self.grid.as_ref() else {
-            return;
-        };
         let source_table = (self.target.schema.clone(), self.target.table.clone());
-        if let Some(text) =
-            grid.copy_as_text(format, column, "", Some(&source_table), self.base_row_count)
-        {
-            cx.write_to_clipboard(ClipboardItem::new_string(text));
+        let outcome = match self.grid.as_ref() {
+            Some(grid) => {
+                grid.copy_as_text(format, column, "", Some(&source_table), self.base_row_count)
+            }
+            None => return,
+        };
+        self.finish_copy(outcome, cx);
+    }
+
+    fn finish_copy(&mut self, outcome: anyhow::Result<Option<String>>, cx: &mut Context<Self>) {
+        match outcome {
+            Ok(Some(text)) => cx.write_to_clipboard(ClipboardItem::new_string(text)),
+            Ok(None) => {}
+            Err(error) => self.edit_message = Some(format!("{error:#}")),
         }
+        cx.notify();
     }
 
     /// A context-menu choice on a cell. A cell outside the selection becomes the selection, and
@@ -297,7 +304,7 @@ impl TableDataEditor {
             && self
                 .grid
                 .as_ref()
-                .is_some_and(|grid| grid.is_row_selected(row_index, ""));
+                .is_some_and(|grid| grid.is_cell_selected(row_index, column, ""));
         if !keeps_selection {
             self.select_cell(row_index, column, cx);
         }

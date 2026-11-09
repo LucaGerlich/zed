@@ -594,3 +594,61 @@ async fn view_cell_reads_the_focused_grid_cell_and_refuses_an_open_inline_edit(
         })
         .expect("workspace window");
 }
+
+#[gpui::test]
+async fn cmd_c_copies_the_loaded_value_of_a_selected_cell(cx: &mut TestAppContext) {
+    let session = FakeSession::new(false);
+    let (editor, cx) = loaded_editor(cx, session.clone(), &keyed_tree(), Environment::Local).await;
+    let loaded = editor.read_with(cx, |editor, _| {
+        editor.grid.as_ref().and_then(|grid| {
+            grid.rows()
+                .first()
+                .and_then(|row| row.get(1))
+                .map(CellValue::display)
+        })
+    });
+    editor.update_in(cx, |editor, _window, cx| {
+        editor.select_cell(0, 1, cx);
+        editor.copy_selection(cx);
+    });
+    let copied = cx.read_from_clipboard().and_then(|item| item.text());
+    assert_eq!(copied, loaded);
+    assert!(copied.is_some());
+}
+
+#[gpui::test]
+async fn shift_click_range_copies_every_loaded_row_of_the_range(cx: &mut TestAppContext) {
+    let session = FakeSession::new(false);
+    let (editor, cx) = loaded_editor(cx, session.clone(), &keyed_tree(), Environment::Local).await;
+    let loaded_rows = editor.read_with(cx, |editor, _| {
+        editor.grid.as_ref().map_or(0, DataGrid::row_count)
+    });
+    assert!(loaded_rows >= 2, "the fixture loads at least two rows");
+    editor.update_in(cx, |editor, window, cx| {
+        editor.select_cell(0, 1, cx);
+        editor.cell_clicked(
+            1,
+            1,
+            CellClick {
+                double: false,
+                shift: true,
+            },
+            window,
+            cx,
+        );
+        editor.copy_selection(cx);
+    });
+    let copied = cx
+        .read_from_clipboard()
+        .and_then(|item| item.text())
+        .expect("a range copies text");
+    assert_eq!(
+        copied.lines().count(),
+        3,
+        "header plus two rows: {copied:?}"
+    );
+    assert!(
+        copied.lines().skip(1).all(|line| line.contains("open")),
+        "{copied:?}"
+    );
+}

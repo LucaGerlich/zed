@@ -330,7 +330,7 @@ fn shift_click_range_copies_the_visible_order_of_a_sorted_grid() {
     grid.select_cell(0, 0);
     grid.extend_selection(1, 0, "");
     assert_eq!(
-        grid.copy_selection_text("", 4).as_deref(),
+        grid.copy_selection_text("", 4).expect("copy").as_deref(),
         Some("id\n1\n2\n3\n")
     );
 }
@@ -339,7 +339,10 @@ fn shift_click_range_copies_the_visible_order_of_a_sorted_grid() {
 fn a_single_selected_cell_copies_only_its_value() {
     let mut grid = id_grid(&[3, 1, 2, 9]);
     grid.select_cell(2, 0);
-    assert_eq!(grid.copy_selection_text("", 4).as_deref(), Some("2"));
+    assert_eq!(
+        grid.copy_selection_text("", 4).expect("copy").as_deref(),
+        Some("2")
+    );
 }
 
 #[test]
@@ -352,6 +355,7 @@ fn copy_as_on_a_single_cell_covers_its_whole_row() {
     grid.select_cell(1, 1);
     assert_eq!(
         grid.copy_as_text(CopyFormat::Csv, None, "", None, 2)
+            .expect("copy")
             .as_deref(),
         Some("id,name\r\n2,b\r\n")
     );
@@ -360,9 +364,10 @@ fn copy_as_on_a_single_cell_covers_its_whole_row() {
 #[test]
 fn nothing_selected_copies_nothing_but_copy_as_covers_every_visible_row() {
     let grid = id_grid(&[3, 1, 2]);
-    assert_eq!(grid.copy_selection_text("", 3), None);
+    assert_eq!(grid.copy_selection_text("", 3).expect("copy"), None);
     assert_eq!(
         grid.copy_as_text(CopyFormat::Tsv, None, "", None, 3)
+            .expect("copy")
             .as_deref(),
         Some("id\n1\n2\n3\n")
     );
@@ -395,9 +400,59 @@ fn rows_past_the_loaded_count_are_not_copied() {
     grid.select_cell(0, 0);
     grid.extend_selection(2, 0, "");
     assert_eq!(
-        grid.copy_selection_text("", 2).as_deref(),
+        grid.copy_selection_text("", 2).expect("copy").as_deref(),
         Some("id\n1\n2\n")
     );
-    assert_eq!(grid.copy_selection_text("", 1).as_deref(), Some("1"));
-    assert_eq!(grid.copy_selection_text("", 0), None);
+    assert_eq!(
+        grid.copy_selection_text("", 1).expect("copy").as_deref(),
+        Some("1")
+    );
+    assert_eq!(grid.copy_selection_text("", 0).expect("copy"), None);
+}
+
+#[test]
+fn a_cell_selection_covers_only_its_own_column_of_its_row() {
+    let rows = vec![vec![CellValue::Integer(1), CellValue::Integer(2)]];
+    let mut grid = DataGrid::new(vec![integer_column("a"), integer_column("b")], rows);
+    grid.select_cell(0, 0);
+    assert!(grid.is_cell_selected(0, 0, ""));
+    assert!(!grid.is_cell_selected(0, 1, ""));
+}
+
+#[test]
+fn a_row_selection_covers_every_column_of_its_row() {
+    let rows = vec![vec![CellValue::Integer(1), CellValue::Integer(2)]];
+    let mut grid = DataGrid::new(vec![integer_column("a"), integer_column("b")], rows);
+    grid.toggle_selection(0);
+    assert!(grid.is_cell_selected(0, 1, ""));
+}
+
+#[test]
+fn a_multi_row_range_covers_every_column_of_its_rows() {
+    let rows = vec![
+        vec![CellValue::Integer(1), CellValue::Integer(2)],
+        vec![CellValue::Integer(3), CellValue::Integer(4)],
+    ];
+    let mut grid = DataGrid::new(vec![integer_column("a"), integer_column("b")], rows);
+    grid.select_cell(0, 0);
+    grid.extend_selection(1, 0, "");
+    assert!(grid.is_cell_selected(1, 1, ""));
+    assert!(grid.is_cell_selected(0, 0, ""));
+}
+
+#[test]
+fn copy_as_falls_back_to_visible_rows_when_the_selection_is_filtered_out() {
+    let rows = vec![
+        vec![CellValue::Text("alpha".to_string())],
+        vec![CellValue::Text("beta".to_string())],
+    ];
+    let mut grid = DataGrid::new(vec![text_column("name")], rows);
+    grid.select_cell(0, 0);
+    assert_eq!(grid.copy_selection_text("beta", 2).expect("copy"), None);
+    assert_eq!(
+        grid.copy_as_text(CopyFormat::Csv, None, "beta", None, 2)
+            .expect("copy")
+            .as_deref(),
+        Some("name\r\nbeta\r\n")
+    );
 }

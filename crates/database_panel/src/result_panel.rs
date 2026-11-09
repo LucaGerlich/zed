@@ -187,6 +187,8 @@ pub struct ResultPanel {
     /// The cursor this panel opened on the user connection and has not closed, if any.
     cursor: Option<CursorToken>,
     operation: Option<ActiveOperation>,
+    /// Why the last copy or save did not produce text, shown in the footer.
+    copy_error: Option<String>,
 }
 
 /// One statement of a script run, with the output log accumulated so far.
@@ -226,6 +228,7 @@ impl ResultPanel {
             cursor_owner: None,
             cursor: None,
             operation: None,
+            copy_error: None,
         }
     }
 
@@ -1307,33 +1310,43 @@ impl ResultPanel {
     }
 
     /// Cmd+C: the selected rows as TSV with a header, or the raw value of a single selected cell.
-    pub(crate) fn copy_selection(&self, cx: &mut Context<Self>) {
-        let Some(grid) = self.active_grid() else {
-            return;
+    fn copy_selection(&mut self, cx: &mut Context<Self>) {
+        let outcome = match self.active_grid() {
+            Some(grid) => grid.copy_selection_text(&self.filter_text, grid.row_count()),
+            None => return,
         };
-        if let Some(text) = grid.copy_selection_text(&self.filter_text, grid.row_count()) {
-            cx.write_to_clipboard(ClipboardItem::new_string(text));
-        }
+        self.finish_copy(outcome, cx);
     }
 
     /// "Copy as": the selected rows, or every visible row when nothing is selected.
-    fn copy_as(&self, format: CopyFormat, column: Option<usize>, cx: &mut Context<Self>) {
-        let Some(origin) = self.tabs.get(self.active_tab) else {
-            return;
+    fn copy_as(&mut self, format: CopyFormat, column: Option<usize>, cx: &mut Context<Self>) {
+        let outcome = match self
+            .tabs
+            .get(self.active_tab)
+            .map(|tab| (&tab.state, &tab.source_table))
+        {
+            Some((ResultState::Success { grid, .. }, source_table)) => grid.copy_as_text(
+                format,
+                column,
+                &self.filter_text,
+                source_table.as_ref(),
+                grid.row_count(),
+            ),
+            _ => return,
         };
-        let ResultState::Success { grid, .. } = &origin.state else {
-            return;
-        };
-        let text = grid.copy_as_text(
-            format,
-            column,
-            &self.filter_text,
-            origin.source_table.as_ref(),
-            grid.row_count(),
-        );
-        if let Some(text) = text {
-            cx.write_to_clipboard(ClipboardItem::new_string(text));
+        self.finish_copy(outcome, cx);
+    }
+
+    fn finish_copy(&mut self, outcome: anyhow::Result<Option<String>>, cx: &mut Context<Self>) {
+        match outcome {
+            Ok(Some(text)) => {
+                cx.write_to_clipboard(ClipboardItem::new_string(text));
+                self.copy_error = None;
+            }
+            Ok(None) => {}
+            Err(error) => self.copy_error = Some(format!("{error:#}")),
         }
+        cx.notify();
     }
 
     /// A click selects the cell. Shift-click extends the selection from its anchor instead.
@@ -1369,7 +1382,7 @@ impl ResultPanel {
         let keeps_selection = action != CellMenuAction::ViewValue
             && self
                 .active_grid()
-                .is_some_and(|grid| grid.is_row_selected(row_index, &filter));
+                .is_some_and(|grid| grid.is_cell_selected(row_index, column_index, &filter));
         if !keeps_selection {
             self.click_cell(row_index, column_index, false, cx);
         }
@@ -1381,20 +1394,27 @@ impl ResultPanel {
     }
 
     /// Export the visible rows as CSV to a file in ~/Downloads.
-    fn export_csv_to_file(&self, _cx: &mut Context<Self>) {
+    fn export_csv_to_file(&mut self, _cx: &mut Context<Self>) {
         self.save_visible_rows(CopyFormat::Csv, "csv", "CSV");
     }
 
     /// Export the visible rows as JSON to a file in ~/Downloads.
-    fn export_json_to_file(&self, _cx: &mut Context<Self>) {
+    fn export_json_to_file(&mut self, _cx: &mut Context<Self>) {
         self.save_visible_rows(CopyFormat::Json, "json", "JSON");
     }
 
-    fn save_visible_rows(&self, format: CopyFormat, extension: &str, label: &str) {
-        let Some(grid) = self.active_grid() else {
-            return;
+    fn save_visible_rows(&mut self, format: CopyFormat, extension: &str, label: &str) {
+        let outcome = match self.active_grid() {
+            Some(grid) => grid.format_visible(format, &self.filter_text),
+            None => return,
         };
-        let content = grid.format_visible(format, &self.filter_text);
+        let content = match outcome {
+            Ok(content) => content,
+            Err(error) => {
+                self.copy_error = Some(format!("{error:#}"));
+                return;
+            }
+        };
         let filename = format!(
             "pgblade_export_{}.{extension}",
             chrono::Utc::now().format("%Y%m%d_%H%M%S")
@@ -1405,10 +1425,11 @@ impl ResultPanel {
 
         match std::fs::write(&path, content) {
             Ok(_) => {
+                self.copy_error = None;
                 tracing::info!("Exported {label} to {}", path.display());
             }
             Err(error) => {
-                tracing::error!("{label} export failed: {error}");
+                self.copy_error = Some(format!("{label} export failed: {error}"));
             }
         }
     }
@@ -2024,6 +2045,13 @@ impl ResultPanel {
             .border_t_1()
             .border_color(cx.theme().colors().border)
             .bg(cx.theme().colors().title_bar_background);
+        if let Some(message) = &self.copy_error {
+            footer = footer.child(
+                Label::new(message.clone())
+                    .size(LabelSize::XSmall)
+                    .color(Color::Error),
+            );
+        }
 
         // Left side: row count + timing
         footer = footer.child(
