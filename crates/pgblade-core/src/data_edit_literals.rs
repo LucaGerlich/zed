@@ -3,7 +3,8 @@ use crate::result::CellValue;
 use crate::sql_quote::string_literal;
 
 /// Renders a primary key value for a WHERE clause. Plain numbers and booleans are unambiguous.
-/// NaN and infinities are quoted so they still coerce to the column type.
+/// Infinities are quoted so they coerce to the column type. NaN is rejected before rendering,
+/// see `reject_nan_key`.
 pub(crate) fn key_literal(column_name: &str, value: &CellValue) -> Result<String, DataEditError> {
     match value {
         CellValue::Null => Err(DataEditError::NullPrimaryKey {
@@ -11,7 +12,7 @@ pub(crate) fn key_literal(column_name: &str, value: &CellValue) -> Result<String
         }),
         CellValue::Boolean(flag) => Ok(flag.to_string()),
         CellValue::Integer(number) => Ok(number.to_string()),
-        CellValue::Float(number) if number.is_nan() => Ok("'NaN'".to_string()),
+        CellValue::Float(number) if number.is_nan() => Err(DataEditError::NanPrimaryKey),
         CellValue::Float(number) if number.is_infinite() && number.is_sign_positive() => {
             Ok("'Infinity'".to_string())
         }

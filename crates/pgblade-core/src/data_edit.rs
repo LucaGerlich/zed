@@ -32,7 +32,7 @@ pub enum CellEdit {
 }
 
 /// Stable identity of an insert row. Positions shift when rows are removed, ids do not.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct InsertRowId(u64);
 
 #[derive(Debug, Clone, PartialEq)]
@@ -126,6 +126,7 @@ impl PendingChanges {
         assignable_column(&self.columns, column_name)?;
         match target {
             CellTarget::Existing(key) => {
+                reject_nan_key(&key)?;
                 self.require_primary_key()?;
                 if self.primary_key.iter().any(|name| name == column_name) {
                     return Err(DataEditError::PrimaryKeyColumn);
@@ -155,7 +156,6 @@ impl PendingChanges {
         Ok(())
     }
 
-    /// Reverting a cell that is not pending is an error, the same as targeting a missing row.
     pub fn clear_cell(
         &mut self,
         target: CellTarget,
@@ -164,6 +164,7 @@ impl PendingChanges {
         find_column(&self.columns, column_name)?;
         match target {
             CellTarget::Existing(key) => {
+                reject_nan_key(&key)?;
                 let position = self
                     .updates
                     .iter()
@@ -211,6 +212,7 @@ impl PendingChanges {
 
     /// Drops pending updates for the row, so the saved statement is a single DELETE.
     pub fn mark_delete(&mut self, key: RowKey) -> Result<(), DataEditError> {
+        reject_nan_key(&key)?;
         self.require_primary_key()?;
         key_condition(&self.columns, &self.primary_key, &key)?;
         self.updates.retain(|row| row.key != key);
@@ -220,15 +222,16 @@ impl PendingChanges {
         Ok(())
     }
 
-    pub fn unmark_delete(&mut self, key: &RowKey) {
+    pub fn unmark_delete(&mut self, key: &RowKey) -> Result<(), DataEditError> {
+        reject_nan_key(key)?;
         self.deletes.retain(|existing| existing != key);
+        Ok(())
     }
 
     pub fn is_empty(&self) -> bool {
         self.change_count() == 0
     }
 
-    /// Counts rows, not cells: one per updated row, inserted row and deleted row.
     pub fn change_count(&self) -> usize {
         self.updates.len() + self.inserts.len() + self.deletes.len()
     }
@@ -273,10 +276,12 @@ pub enum DataEditError {
     NoPrimaryKey,
     #[error("column '{column}' does not exist on the table")]
     UnknownColumn { column: String },
-    #[error("Column '{column}' is generated and cannot be edited")]
+    #[error("column '{column}' is generated and cannot be edited")]
     GeneratedColumn { column: String },
     #[error("Primary key columns cannot be edited")]
     PrimaryKeyColumn,
+    #[error("Rows whose primary key contains NaN cannot be edited")]
+    NanPrimaryKey,
     #[error("primary key column '{column}' is NULL, so the row cannot be matched")]
     NullPrimaryKey { column: String },
     #[error("row key has {actual} values but the primary key has {expected} columns")]
@@ -420,6 +425,23 @@ fn assignment_value(edit: &CellEdit) -> String {
         CellEdit::Value(text) => string_literal(text),
         CellEdit::Null => "NULL".to_string(),
         CellEdit::Default => "DEFAULT".to_string(),
+    }
+}
+
+/// NaN never compares equal to itself, so a key containing it could not be matched in the
+/// pending lists. Infinities compare equal and stay allowed.
+fn reject_nan_key(key: &RowKey) -> Result<(), DataEditError> {
+    if key.0.iter().any(contains_nan) {
+        return Err(DataEditError::NanPrimaryKey);
+    }
+    Ok(())
+}
+
+fn contains_nan(value: &CellValue) -> bool {
+    match value {
+        CellValue::Float(number) => number.is_nan(),
+        CellValue::Array(elements) => elements.iter().any(contains_nan),
+        _ => false,
     }
 }
 

@@ -275,7 +275,9 @@ fn unmarking_a_delete_keeps_the_row_out_of_the_statements() {
     changes
         .mark_delete(key(1, "x"))
         .expect("delete should apply");
-    changes.unmark_delete(&key(1, "x"));
+    changes
+        .unmark_delete(&key(1, "x"))
+        .expect("unmark should apply");
     assert!(changes.is_empty());
 }
 
@@ -516,7 +518,7 @@ fn generated_column_cannot_be_edited_or_inserted() {
             .set_cell(CellTarget::Inserted(id), "total", value("1"))
             .unwrap_err()
             .to_string(),
-        "Column 'total' is generated and cannot be edited"
+        "column 'total' is generated and cannot be edited"
     );
 }
 
@@ -585,11 +587,10 @@ fn array_and_bytes_key_values_render_as_text_literals() {
 }
 
 #[test]
-fn float_key_values_quote_only_non_finite_numbers() {
+fn float_key_values_render_numbers_and_infinities() {
     let columns = vec![column("amount", "numeric"), column("note", "text")];
     let cases = [
         (1.5, "1.5"),
-        (f64::NAN, "'NaN'"),
         (f64::INFINITY, "'Infinity'"),
         (f64::NEG_INFINITY, "'-Infinity'"),
     ];
@@ -612,6 +613,78 @@ fn float_key_values_quote_only_non_finite_numbers() {
             statements[0].sql
         );
     }
+}
+
+#[test]
+fn nan_primary_keys_are_rejected_at_every_entry_point() {
+    let columns = vec![column("amount", "numeric"), column("note", "text")];
+    let nan_key = RowKey(vec![CellValue::Float(f64::NAN)]);
+    let nested_nan_key = RowKey(vec![CellValue::Array(vec![CellValue::Float(f64::NAN)])]);
+    for key_value in [nan_key, nested_nan_key] {
+        let mut changes = PendingChanges::new(columns.clone(), vec!["amount".to_string()]);
+        assert_eq!(
+            changes.set_cell(CellTarget::Existing(key_value.clone()), "note", value("1")),
+            Err(DataEditError::NanPrimaryKey)
+        );
+        assert_eq!(
+            changes.clear_cell(CellTarget::Existing(key_value.clone()), "note"),
+            Err(DataEditError::NanPrimaryKey)
+        );
+        assert_eq!(
+            changes.mark_delete(key_value.clone()),
+            Err(DataEditError::NanPrimaryKey)
+        );
+        assert_eq!(
+            changes.unmark_delete(&key_value),
+            Err(DataEditError::NanPrimaryKey)
+        );
+        assert!(changes.is_empty());
+    }
+}
+
+#[test]
+fn nan_primary_key_message_is_user_facing() {
+    assert_eq!(
+        DataEditError::NanPrimaryKey.to_string(),
+        "Rows whose primary key contains NaN cannot be edited"
+    );
+}
+
+#[test]
+fn infinite_primary_keys_match_themselves_across_edits() {
+    let columns = vec![column("amount", "numeric"), column("note", "text")];
+    let infinite_key = RowKey(vec![CellValue::Float(f64::INFINITY)]);
+    let mut changes = PendingChanges::new(columns, vec!["amount".to_string()]);
+    changes
+        .set_cell(
+            CellTarget::Existing(infinite_key.clone()),
+            "note",
+            value("a"),
+        )
+        .expect("edit should apply");
+    changes
+        .set_cell(
+            CellTarget::Existing(infinite_key.clone()),
+            "note",
+            value("b"),
+        )
+        .expect("edit should apply");
+    assert_eq!(changes.change_count(), 1);
+    changes
+        .mark_delete(infinite_key.clone())
+        .expect("delete should apply");
+    assert_eq!(
+        changes.set_cell(
+            CellTarget::Existing(infinite_key.clone()),
+            "note",
+            value("c")
+        ),
+        Err(DataEditError::RowDeleted)
+    );
+    changes
+        .unmark_delete(&infinite_key)
+        .expect("unmark should apply");
+    assert!(changes.is_empty());
 }
 
 #[test]
