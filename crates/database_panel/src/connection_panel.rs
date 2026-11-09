@@ -26,10 +26,16 @@ use pgblade_security::KeychainStore;
 use crate::ResultPanel;
 use crate::SqlCompletionProvider;
 
-/// Escape a string for use inside a SQL single-quoted literal.
-/// Handles single quotes and backslashes.
-pub(crate) fn escape_sql_string(s: &str) -> String {
-    s.replace('\\', "\\\\").replace('\'', "''")
+/// A complete string literal for `value`, valid under either setting of
+/// standard_conforming_strings. Plain text is single-quoted. Text with a backslash becomes an
+/// E-string, where the backslash must be doubled too.
+pub(crate) fn sql_string_literal(value: &str) -> String {
+    let quoted = value.replace('\'', "''");
+    if value.contains('\\') {
+        format!("E'{}'", quoted.replace('\\', "\\\\"))
+    } else {
+        format!("'{quoted}'")
+    }
 }
 
 /// Escape a string for use in a LIKE/ILIKE pattern inside a SQL literal.
@@ -1224,11 +1230,11 @@ impl ConnectionPanel {
 
     /// Show the SQL definition of a view or materialized view.
     fn show_view_definition(&self, view_name: &str, window: &mut Window, cx: &mut Context<Self>) {
-        let safe_name = escape_sql_string(view_name);
+        let safe_name = sql_string_literal(view_name);
         let sql = format!(
-            "SELECT definition FROM pg_views WHERE viewname = '{safe_name}' \
+            "SELECT definition FROM pg_views WHERE viewname = {safe_name} \
              UNION ALL \
-             SELECT definition FROM pg_matviews WHERE matviewname = '{safe_name}'"
+             SELECT definition FROM pg_matviews WHERE matviewname = {safe_name}"
         );
         self.execute_metadata_in_result_panel(&sql, window, cx);
     }
@@ -1245,13 +1251,13 @@ impl ConnectionPanel {
             return;
         };
         let runtime = self.runtime.clone();
-        let safe_name = escape_sql_string(func_name);
-        let safe_schema = escape_sql_string(schema);
+        let safe_name = sql_string_literal(func_name);
+        let safe_schema = sql_string_literal(schema);
         let sql = format!(
             "SELECT pg_get_functiondef(p.oid) AS definition \
              FROM pg_proc p \
              JOIN pg_namespace n ON n.oid = p.pronamespace \
-             WHERE p.proname = '{safe_name}' AND n.nspname = '{safe_schema}'"
+             WHERE p.proname = {safe_name} AND n.nspname = {safe_schema}"
         );
         let func_display = format!("{schema}.{func_name}");
 
@@ -1314,17 +1320,17 @@ impl ConnectionPanel {
             return;
         };
         let runtime = self.runtime.clone();
-        let safe_trigger = escape_sql_string(trigger_name);
-        let safe_table = escape_sql_string(table_name);
-        let safe_schema = escape_sql_string(schema);
+        let safe_trigger = sql_string_literal(trigger_name);
+        let safe_table = sql_string_literal(table_name);
+        let safe_schema = sql_string_literal(schema);
         let sql = format!(
             "SELECT pg_get_triggerdef(t.oid, true) AS definition \
              FROM pg_trigger t \
              JOIN pg_class c ON c.oid = t.tgrelid \
              JOIN pg_namespace n ON n.oid = c.relnamespace \
-             WHERE t.tgname = '{safe_trigger}' \
-             AND c.relname = '{safe_table}' \
-             AND n.nspname = '{safe_schema}'"
+             WHERE t.tgname = {safe_trigger} \
+             AND c.relname = {safe_table} \
+             AND n.nspname = {safe_schema}"
         );
         let trigger_display = format!("{schema}.{table_name}.{trigger_name}");
 
@@ -3186,6 +3192,26 @@ impl Panel for ConnectionPanel {
 
 #[cfg(test)]
 mod tests {
+    use super::sql_string_literal;
+    #[test]
+    fn sql_string_literal_quotes_plain_text() {
+        assert_eq!(sql_string_literal("users"), "'users'");
+    }
+
+    #[test]
+    fn sql_string_literal_doubles_single_quotes() {
+        assert_eq!(sql_string_literal("o'brien"), "'o''brien'");
+    }
+
+    #[test]
+    fn sql_string_literal_uses_an_escape_string_for_backslashes() {
+        assert_eq!(sql_string_literal("a\\b"), "E'a\\\\b'");
+    }
+
+    #[test]
+    fn sql_string_literal_doubles_quotes_and_backslashes_together() {
+        assert_eq!(sql_string_literal("a'\\b"), "E'a''\\\\b'");
+    }
     use pgblade_core::error::{PostgresErrorDetails, QueryError};
     use pgblade_core::schema::{ColumnInfo, IndexInfo, TableEntry, TableInfo, TableKind};
 

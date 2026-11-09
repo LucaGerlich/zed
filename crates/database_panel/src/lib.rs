@@ -1526,7 +1526,7 @@ fn import_csv_action(workspace: &mut Workspace, window: &mut Window, cx: &mut Co
                 if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("null") {
                     "NULL".to_string()
                 } else {
-                    format!("'{}'", trimmed.replace('\'', "''"))
+                    connection_panel::sql_string_literal(trimmed)
                 }
             })
             .collect();
@@ -1816,12 +1816,12 @@ fn view_definition_action(
         return;
     };
     let view_name = selected.trim();
-    let safe_name = connection_panel::escape_sql_string(view_name);
+    let safe_name = connection_panel::sql_string_literal(view_name);
 
     let sql = format!(
-        "SELECT definition FROM pg_views WHERE viewname = '{safe_name}' \
+        "SELECT definition FROM pg_views WHERE viewname = {safe_name} \
          UNION ALL \
-         SELECT definition FROM pg_matviews WHERE matviewname = '{safe_name}'"
+         SELECT definition FROM pg_matviews WHERE matviewname = {safe_name}"
     );
     execute_system_query(workspace, &sql, window, cx);
 }
@@ -1842,7 +1842,7 @@ fn column_stats_action(
     let Some(selected) = get_sql_from_editor(&editor, cx) else {
         return;
     };
-    let table_name = connection_panel::escape_sql_string(selected.trim());
+    let table_name = connection_panel::sql_string_literal(selected.trim());
 
     let sql = format!(
         "SELECT \
@@ -1853,7 +1853,7 @@ fn column_stats_action(
             null_frac AS null_fraction, \
             avg_width \
         FROM pg_stats \
-        WHERE tablename = '{table_name}' \
+        WHERE tablename = {table_name} \
         ORDER BY attname"
     );
     execute_system_query(workspace, &sql, window, cx);
@@ -1965,7 +1965,7 @@ fn view_dependencies_action(
     let Some(selected) = get_sql_from_editor(&editor, cx) else {
         return;
     };
-    let table_name = connection_panel::escape_sql_string(selected.trim());
+    let table_name = connection_panel::sql_string_literal(selected.trim());
 
     let sql = format!(
         "SELECT DISTINCT \
@@ -1974,7 +1974,7 @@ fn view_dependencies_action(
             d.deptype AS dependency_type \
         FROM pg_depend d \
         JOIN pg_class c ON c.oid = d.refobjid \
-        WHERE c.relname = '{table_name}' \
+        WHERE c.relname = {table_name} \
             AND d.deptype IN ('n', 'a') \
             AND d.classid = 'pg_class'::regclass \
         UNION \
@@ -1983,7 +1983,7 @@ fn view_dependencies_action(
             conrelid::regclass AS dependent_object, \
             'fk: ' || conname AS dependency_type \
         FROM pg_constraint \
-        WHERE confrelid = (SELECT oid FROM pg_class WHERE relname = '{table_name}') \
+        WHERE confrelid = (SELECT oid FROM pg_class WHERE relname = {table_name}) \
         ORDER BY dependent_object"
     );
     execute_system_query(workspace, &sql, window, cx);
@@ -2582,7 +2582,7 @@ fn table_structure_action(
     let Some(selected) = get_sql_from_editor(&editor, cx) else {
         return;
     };
-    let table_name = connection_panel::escape_sql_string(selected.trim());
+    let table_name = connection_panel::sql_string_literal(selected.trim());
 
     let sql = format!(
         "SELECT \
@@ -2598,9 +2598,9 @@ fn table_structure_action(
             SELECT kcu.column_name \
             FROM information_schema.table_constraints tc \
             JOIN information_schema.key_column_usage kcu ON tc.constraint_name = kcu.constraint_name \
-            WHERE tc.constraint_type = 'PRIMARY KEY' AND tc.table_name = '{table_name}' \
+            WHERE tc.constraint_type = 'PRIMARY KEY' AND tc.table_name = {table_name} \
         ) pk ON pk.column_name = c.column_name \
-        WHERE c.table_name = '{table_name}' \
+        WHERE c.table_name = {table_name} \
         ORDER BY c.ordinal_position"
     );
     execute_system_query(workspace, &sql, window, cx);
@@ -2674,7 +2674,7 @@ fn csv_insert_statements(
                     if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("null") {
                         "NULL".to_string()
                     } else {
-                        format!("'{}'", trimmed.replace('\'', "''"))
+                        connection_panel::sql_string_literal(trimmed)
                     }
                 })
                 .collect::<Vec<_>>()
@@ -4050,7 +4050,7 @@ fn role_permissions_action(
     let Some(selected) = get_sql_from_editor(&editor, cx) else {
         return;
     };
-    let role = selected.trim().replace('\'', "''");
+    let role = connection_panel::sql_string_literal(selected.trim());
 
     let sql = format!(
         "SELECT \
@@ -4058,7 +4058,7 @@ fn role_permissions_action(
             table_name AS object, \
             string_agg(privilege_type, ', ' ORDER BY privilege_type) AS privileges \
         FROM information_schema.table_privileges \
-        WHERE grantee = '{role}' \
+        WHERE grantee = {role} \
         GROUP BY table_schema, table_name \
         ORDER BY table_schema, table_name"
     );
@@ -4214,6 +4214,7 @@ fn rls_template_action(
     };
     let table = selected.trim();
     let table_sql = connection_panel::quoted_identifier(table);
+    let table_literal = connection_panel::sql_string_literal(table);
 
     let sql = format!(
         "-- Row Level Security for {table_sql}\n\n\
@@ -4230,7 +4231,7 @@ fn rls_template_action(
          \tTO readonly_role\n\
          \tUSING (true);\n\n\
          -- View policies\n\
-         SELECT * FROM pg_policies WHERE tablename = '{table}';\n\n\
+         SELECT * FROM pg_policies WHERE tablename = {table_literal};\n\n\
          -- Disable RLS\n\
          -- ALTER TABLE {table_sql} DISABLE ROW LEVEL SECURITY;"
     );

@@ -12,7 +12,7 @@ use ui::{
 use workspace::Workspace;
 use workspace::dock::{DockPosition, Panel, PanelEvent};
 
-use crate::connection_panel::escape_sql_identifier;
+use crate::connection_panel::{escape_sql_identifier, sql_string_literal};
 use crate::{PERFORMANCE_ITERATIONS, PERFORMANCE_PAGE_SIZE, PerformanceSample, performance_report};
 use pgblade_core::driver::DatabaseSession;
 use pgblade_core::error::QueryError;
@@ -2767,18 +2767,6 @@ fn quote_identifier(name: &str) -> String {
     format!("\"{}\"", escape_sql_identifier(name))
 }
 
-/// A text literal that means the same text under either setting of standard_conforming_strings.
-/// With backslashes present it becomes an E-string, where `\` must be doubled. Quotes are
-/// doubled in both forms.
-fn quote_text(text: &str) -> String {
-    let quoted = text.replace('\'', "''");
-    if text.contains('\\') {
-        format!("E'{}'", quoted.replace('\\', "\\\\"))
-    } else {
-        format!("'{quoted}'")
-    }
-}
-
 /// The literal for a cell in generated SQL. Unsupported types become a bare NULL, never the
 /// server-supplied type name, which could otherwise break out of a comment.
 fn cell_to_sql_literal(cell: &CellValue) -> String {
@@ -2792,14 +2780,14 @@ fn cell_to_sql_literal(cell: &CellValue) -> String {
             let hex: String = bytes.iter().map(|byte| format!("{byte:02x}")).collect();
             format!(r"E'\\x{hex}'::bytea")
         }
-        CellValue::Json(text) => format!("{}::jsonb", quote_text(text)),
-        CellValue::Array(items) => quote_text(&array_literal(items)),
+        CellValue::Json(text) => format!("{}::jsonb", sql_string_literal(text)),
+        CellValue::Array(items) => sql_string_literal(&array_literal(items)),
         CellValue::Text(text)
         | CellValue::Timestamp(text)
         | CellValue::Date(text)
         | CellValue::Time(text)
         | CellValue::Uuid(text)
-        | CellValue::Interval(text) => quote_text(text),
+        | CellValue::Interval(text) => sql_string_literal(text),
     }
 }
 
@@ -2824,7 +2812,7 @@ fn numeric_literal(text: &str) -> String {
     if is_plain_decimal(text) {
         text.to_string()
     } else {
-        quote_text(text)
+        sql_string_literal(text)
     }
 }
 
