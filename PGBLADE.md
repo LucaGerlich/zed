@@ -45,7 +45,7 @@ Deleting a connection asks for confirmation. Pasting a PostgreSQL URL into the f
 
 | Mode | Behaviour |
 |------|-----------|
-| Disable | No TLS. |
+| Disable | No TLS. New connections default to Prefer; the form warns when Disable is chosen for a host other than this machine. |
 | Prefer | Uses TLS if the server offers it. The certificate is not verified, unless you supply a root certificate. With a root certificate the chain is verified. |
 | Require | Requires TLS. The chain is verified only when a root certificate is set. |
 | Verify CA | Requires TLS and verifies the chain against the root certificate, which is mandatory. The host name is not checked. |
@@ -236,6 +236,8 @@ Bindings from the bundled macOS keymap:
 | Enter | `ViewCell`: open the cell viewer | Result grid |
 | Shift+Enter | `ViewCell`: open the cell viewer | Data editor |
 | Cmd+C | `CopySelection`: copy the selection | Result grid, data editor |
+
+On Linux and Windows the same actions use Ctrl in place of Cmd, with these differences: run statement is Ctrl+Enter in `.sql`, `.psql` and `.pgsql` files only (elsewhere Ctrl+Enter keeps the editor's "newline below"), run script is Ctrl+Shift+Alt+Enter, and toggling the database panel has no default key because Ctrl+Shift+D opens the debug panel there.
 
 Actions without a default key, such as `Explain`, `FormatSql`, `CancelQuery`, `ToggleAutoCommit`, `CommitTransaction`, `RollbackTransaction` and `GoToDatabaseObject`, are in the command palette. Bind them in your keymap if you want a shortcut.
 
