@@ -39,8 +39,8 @@ use crate::derived_connection::{
     existing_derived, file_binding_write, late_connect,
 };
 use crate::editor_binding::{
-    ActionConnection, ActionTarget, EditorKey, action_target, completion_target,
-    resolve_editor_connection,
+    ActionConnection, ActionTarget, EditorKey, action_target, canonical_path, completion_target,
+    resolve_editor_connection, stale_binding_paths,
 };
 use crate::navigator_key::{Category, NodeKey, Section};
 
@@ -454,6 +454,8 @@ pub struct ConnectionPanel {
     active_editor: Option<EditorKey>,
     // Actions waiting for a closed connection; a key here means that connect is in flight
     pending_actions: HashMap<ConnectionId, PendingAction>,
+    // Connections whose connect task has not finished; a second connect is refused
+    connecting: HashSet<ConnectionId>,
 }
 
 impl ConnectionPanel {
@@ -587,6 +589,7 @@ impl ConnectionPanel {
             editor_bindings: HashMap::new(),
             active_editor: None,
             pending_actions: HashMap::new(),
+            connecting: HashSet::new(),
         };
         panel.reload_saved_connections(cx);
         panel.load_editor_bindings(cx);
@@ -1234,6 +1237,13 @@ impl ConnectionPanel {
         parent: Option<ConnectionId>,
         cx: &mut Context<Self>,
     ) {
+        if !self.connecting.insert(profile.id) {
+            self.report_error(
+                format!("Connecting to {} is already in progress.", profile.name),
+                cx,
+            );
+            return;
+        }
         self.error_message = None;
         // A result that arrives later must not steal a selection the user made meanwhile
         let selected_when_requested = self.connections.selected();
@@ -1268,7 +1278,7 @@ impl ConnectionPanel {
                     Err(error) => {
                         tracing::error!("SSH tunnel failed: {error}");
                         this.update(cx, |panel, cx| {
-                            panel.pending_actions.remove(&connection_id);
+                            panel.end_connect_attempt(connection_id);
                             panel.error_message = Some(format!("SSH tunnel failed: {error}"));
                             cx.notify();
                         })
@@ -1309,13 +1319,13 @@ impl ConnectionPanel {
                             match late_connect(parent, profile_saved, parent_open, existing) {
                                 LateConnect::ProfileRemoved => {
                                     // Dropping the session and tunnel here closes them
-                                    panel.pending_actions.remove(&connection_id);
+                                    panel.end_connect_attempt(connection_id);
                                     cx.notify();
                                     return None;
                                 }
                                 LateConnect::ParentClosed => {
                                     // Dropping the session and tunnel here closes them
-                                    panel.pending_actions.remove(&connection_id);
+                                    panel.end_connect_attempt(connection_id);
                                     panel.error_message =
                                         Some("Parent connection was closed".to_string());
                                     cx.notify();
@@ -1362,7 +1372,7 @@ impl ConnectionPanel {
                             cx.notify();
                             panel.fetch_schema(connection_id, cx);
                             panel.start_health_check(connection_id, cx);
-                            panel.pending_actions.remove(&connection_id)
+                            panel.end_connect_attempt(connection_id)
                         })
                         .ok()
                         .flatten();
@@ -1373,7 +1383,7 @@ impl ConnectionPanel {
                 Ok(Err(e)) => {
                     tracing::error!("connection failed: {e}");
                     this.update(cx, |panel, cx| {
-                        panel.pending_actions.remove(&connection_id);
+                        panel.end_connect_attempt(connection_id);
                         panel.error_message = Some(format!("Connection failed: {e}"));
                         cx.notify();
                     })
@@ -1382,7 +1392,7 @@ impl ConnectionPanel {
                 Err(e) => {
                     tracing::error!("runtime error: {e}");
                     this.update(cx, |panel, cx| {
-                        panel.pending_actions.remove(&connection_id);
+                        panel.end_connect_attempt(connection_id);
                         panel.error_message = Some(format!("Runtime error: {e}"));
                         cx.notify();
                     })
@@ -1391,6 +1401,12 @@ impl ConnectionPanel {
             }
         })
         .detach();
+    }
+
+    /// Ends a connect attempt on every exit. Returns the action that waited for it, if any.
+    fn end_connect_attempt(&mut self, connection_id: ConnectionId) -> Option<PendingAction> {
+        self.connecting.remove(&connection_id);
+        self.pending_actions.remove(&connection_id)
     }
 
     /// Snapshot of the open connections for the derived-connection rules.
@@ -1812,10 +1828,42 @@ impl ConnectionPanel {
     fn load_editor_bindings(&mut self, cx: &mut Context<Self>) {
         match self.storage.load_editor_bindings() {
             Ok(bindings) => {
-                self.editor_bindings = bindings
+                let stored: Vec<String> = bindings.iter().map(|(path, _)| path.clone()).collect();
+                let renames: HashMap<String, String> =
+                    stale_binding_paths(&stored, |path| canonical_path(path.to_path_buf()))
+                        .into_iter()
+                        .collect();
+                let mut failures = Vec::new();
+                let canonical_bindings: Vec<(String, ConnectionId)> = bindings
+                    .into_iter()
+                    .map(|(path, id)| match renames.get(&path) {
+                        Some(canonical) => match self
+                            .storage
+                            .save_editor_binding(canonical, &id)
+                            .and_then(|()| self.storage.delete_editor_binding(&path))
+                        {
+                            Ok(()) => (canonical.clone(), id),
+                            Err(error) => {
+                                failures.push(format!("{path}: {error}"));
+                                (path, id)
+                            }
+                        },
+                        None => (path, id),
+                    })
+                    .collect();
+                self.editor_bindings = canonical_bindings
                     .into_iter()
                     .map(|(path, id)| (EditorKey::File(PathBuf::from(path)), id))
                     .collect();
+                if !failures.is_empty() {
+                    self.report_error(
+                        format!(
+                            "Could not update stored editor binding paths: {}",
+                            failures.join("; ")
+                        ),
+                        cx,
+                    );
+                }
             }
             Err(error) => {
                 self.report_error(format!("Could not load editor bindings: {error}"), cx);
@@ -2305,7 +2353,10 @@ impl ConnectionPanel {
         }
         self.reload_saved_connections(cx);
         if let Err(error) = self.storage.delete_editor_bindings_for_connection(&id) {
-            tracing::error!("could not remove editor bindings of a deleted connection: {error}");
+            self.report_error(
+                format!("Could not remove the editor bindings of the deleted connection: {error}"),
+                cx,
+            );
         }
         self.editor_bindings.retain(|_, bound| *bound != id);
         self.pending_actions.remove(&id);

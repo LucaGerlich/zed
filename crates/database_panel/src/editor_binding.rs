@@ -1,4 +1,4 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use editor::Editor;
 use gpui::{App, Entity, EntityId};
@@ -103,6 +103,21 @@ pub fn buffer_key(buffer: &Entity<Buffer>, cx: &App) -> EditorKey {
 /// canonicalized (for example one that was deleted) keeps the given form.
 pub fn canonical_path(path: PathBuf) -> PathBuf {
     std::fs::canonicalize(&path).unwrap_or(path)
+}
+
+/// Stored binding paths that canonicalize to another path, as (stored, canonical) pairs.
+/// Paths that stay the same, or that have no UTF-8 canonical form, are left out.
+pub fn stale_binding_paths(
+    stored: &[String],
+    canonicalize: impl Fn(&Path) -> PathBuf,
+) -> Vec<(String, String)> {
+    stored
+        .iter()
+        .filter_map(|path| {
+            let canonical = canonicalize(Path::new(path)).to_str()?.to_string();
+            (canonical != *path).then(|| (path.clone(), canonical))
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -224,5 +239,22 @@ mod tests {
     fn missing_path_keeps_its_given_form() {
         let missing = PathBuf::from("/definitely/not/here/query.sql");
         assert_eq!(canonical_path(missing.clone()), missing);
+    }
+
+    #[test]
+    fn stale_binding_paths_lists_only_paths_that_canonicalize_elsewhere() {
+        let stored = vec![
+            "/link/a.sql".to_string(),
+            "/real/b.sql".to_string(),
+            "/gone/c.sql".to_string(),
+        ];
+        let canonicalize = |path: &Path| match path.to_str() {
+            Some("/link/a.sql") => PathBuf::from("/real/a.sql"),
+            _ => path.to_path_buf(),
+        };
+        assert_eq!(
+            stale_binding_paths(&stored, canonicalize),
+            vec![("/link/a.sql".to_string(), "/real/a.sql".to_string())]
+        );
     }
 }
