@@ -1497,6 +1497,20 @@ fn schema_tree_leaves_out_other_sessions_temporary_objects() {
             .expect("temp table should be created");
     });
 
+    let temp_schemas = runtime
+        .block_on(async {
+            owner
+                .execute(
+                    "SELECT nspname::text FROM pg_namespace WHERE nspname LIKE 'pg\\_temp\\_%'",
+                )
+                .await
+        })
+        .expect("pg_namespace should be readable");
+    assert!(
+        !temp_schemas.rows.is_empty(),
+        "the owner's temporary schema should exist in pg_namespace, so the exclusion is exercised"
+    );
+
     let tree = runtime
         .block_on(async { observer.load_schema_tree().await })
         .expect("schema tree should load");
