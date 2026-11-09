@@ -3029,3 +3029,72 @@ fn table_structure_of_a_missing_table_is_empty() {
     assert!(structure.triggers.is_empty());
     assert!(structure.partitions.is_empty());
 }
+
+#[test]
+fn killed_user_connection_reports_reset_and_reconnects() {
+    let runtime = test_runtime();
+    if !require_test_db(&runtime) {
+        return;
+    }
+    let session = connect_with(&runtime, &test_profile());
+    let table = unique_table("t_reset");
+
+    runtime.block_on(async {
+        session
+            .execute_user(&format!("CREATE TABLE {table} (id int)"), 500)
+            .await
+            .unwrap();
+        session.execute_user("BEGIN", 500).await.unwrap();
+        session
+            .execute_user(&format!("INSERT INTO {table} VALUES (7)"), 500)
+            .await
+            .unwrap();
+        let pid_outcome = session
+            .execute_user("SELECT pg_backend_pid()", 500)
+            .await
+            .unwrap();
+        let pid = *integers(&rows_of(pid_outcome).0)
+            .first()
+            .expect("backend pid row");
+
+        session
+            .execute(&format!("SELECT pg_terminate_backend({pid})"))
+            .await
+            .unwrap();
+        for _ in 0..50 {
+            if session.is_closed() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert!(session.is_closed(), "the user backend should have exited");
+
+        let error = session
+            .execute_user("SELECT 1", 500)
+            .await
+            .expect_err("the first operation after the kill must report the reset");
+        assert!(
+            matches!(
+                error,
+                QueryError::ConnectionReset {
+                    transaction_rolled_back: true
+                }
+            ),
+            "unexpected error: {error:?}"
+        );
+        assert!(!session.in_transaction());
+
+        let after = session
+            .execute_user(&format!("SELECT id FROM {table}"), 500)
+            .await
+            .unwrap();
+        assert!(
+            rows_of(after).0.is_empty(),
+            "the insert must not survive the reset"
+        );
+        session
+            .execute_user(&format!("DROP TABLE {table}"), 500)
+            .await
+            .unwrap();
+    });
+}

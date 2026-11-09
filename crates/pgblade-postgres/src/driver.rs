@@ -148,6 +148,27 @@ impl PostgresDriver {
     }
 }
 
+const READ_ONLY_SESSION_SQL: &str = "SET SESSION CHARACTERISTICS AS TRANSACTION READ ONLY";
+
+/// Everything needed to open a replacement user connection with the same settings.
+#[derive(Clone)]
+pub(crate) struct UserConnector {
+    config: Config,
+    tls: Option<MakeTlsConnector>,
+    read_only: bool,
+}
+
+impl UserConnector {
+    /// Must run on the runtime: connecting spawns the connection's I/O task.
+    pub(crate) async fn open(&self) -> Result<Client, tokio_postgres::Error> {
+        let client = connect_client(&self.config, self.tls.clone()).await?;
+        if self.read_only {
+            client.batch_execute(READ_ONLY_SESSION_SQL).await?;
+        }
+        Ok(client)
+    }
+}
+
 /// Drive a connection's I/O on the current runtime until it closes.
 async fn drive_connection<S, T>(connection: Connection<S, T>)
 where
@@ -226,6 +247,11 @@ impl DatabaseDriver for PostgresDriver {
         let read_only = profile.read_only_default;
         let runtime = self.runtime.clone();
 
+        let connector = UserConnector {
+            config: config.clone(),
+            tls: tls.clone(),
+            read_only,
+        };
         let (metadata, user) = futures::try_join!(
             Self::open_connection(&runtime, config.clone(), tls.clone(), profile),
             Self::open_connection(&runtime, config, tls, profile),
@@ -248,7 +274,7 @@ impl DatabaseDriver for PostgresDriver {
         if read_only {
             for client in [&metadata, &user] {
                 client
-                    .batch_execute("SET SESSION CHARACTERISTICS AS TRANSACTION READ ONLY")
+                    .batch_execute(READ_ONLY_SESSION_SQL)
                     .await
                     .map_err(|e| ConnectionError::Other {
                         message: format!("failed to set read-only mode: {e}"),
@@ -256,7 +282,7 @@ impl DatabaseDriver for PostgresDriver {
             }
         }
 
-        let session = PostgresSession::new(metadata, user, runtime, server_version);
+        let session = PostgresSession::new(metadata, user, runtime, server_version, connector);
 
         Ok(Box::new(session))
     }

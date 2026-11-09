@@ -47,6 +47,39 @@ pub enum QueryError {
     #[error("write blocked: connection is in read-only mode")]
     ReadOnlyViolation,
 
+    /// The user connection was lost mid-operation (a task panic or a dropped server connection).
+    /// The next user operation reconnects.
+    #[error("{}", reset_message(*transaction_rolled_back))]
+    ConnectionReset { transaction_rolled_back: bool },
+
     #[error("{message}")]
     Other { message: String },
+}
+
+fn reset_message(transaction_rolled_back: bool) -> &'static str {
+    if transaction_rolled_back {
+        "Connection was reset \u{2014} the open transaction was rolled back"
+    } else {
+        "Connection was reset"
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reset_message_names_the_rolled_back_transaction_only_when_one_was_open() {
+        let with_transaction = QueryError::ConnectionReset {
+            transaction_rolled_back: true,
+        };
+        let without_transaction = QueryError::ConnectionReset {
+            transaction_rolled_back: false,
+        };
+        assert_eq!(
+            with_transaction.to_string(),
+            "Connection was reset \u{2014} the open transaction was rolled back"
+        );
+        assert_eq!(without_transaction.to_string(), "Connection was reset");
+    }
 }
