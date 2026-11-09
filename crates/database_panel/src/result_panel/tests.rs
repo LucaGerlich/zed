@@ -8,10 +8,7 @@ use pgblade_core::data_edit::PlannedStatement;
 use pgblade_core::driver::{ApplyError, ApplyErrorKind, DatabaseSession};
 use pgblade_core::error::{PostgresErrorDetails, QueryError};
 use pgblade_core::result::{CellValue, ColumnMeta, ExecutionOutcome, ResultSet};
-use pgblade_core::schema::{
-    ColumnInfo, ConstraintInfo, DatabaseInfo, ForeignKeyInfo, FunctionInfo, IndexInfo, SchemaInfo,
-    SequenceInfo, TableInfo, TriggerInfo,
-};
+use pgblade_core::schema::DatabaseInfo;
 
 use std::sync::Arc;
 
@@ -229,62 +226,6 @@ impl DatabaseSession for FakeSession {
     }
 
     async fn list_databases(&self) -> Result<Vec<DatabaseInfo>, QueryError> {
-        unsupported()
-    }
-
-    async fn list_schemas(&self) -> Result<Vec<SchemaInfo>, QueryError> {
-        unsupported()
-    }
-
-    async fn list_tables(&self, _schema: &str) -> Result<Vec<TableInfo>, QueryError> {
-        unsupported()
-    }
-
-    async fn list_columns(
-        &self,
-        _schema: &str,
-        _table: &str,
-    ) -> Result<Vec<ColumnInfo>, QueryError> {
-        unsupported()
-    }
-
-    async fn list_constraints(
-        &self,
-        _schema: &str,
-        _table: &str,
-    ) -> Result<Vec<ConstraintInfo>, QueryError> {
-        unsupported()
-    }
-
-    async fn list_foreign_keys(
-        &self,
-        _schema: &str,
-        _table: &str,
-    ) -> Result<Vec<ForeignKeyInfo>, QueryError> {
-        unsupported()
-    }
-
-    async fn list_indexes(
-        &self,
-        _schema: &str,
-        _table: &str,
-    ) -> Result<Vec<IndexInfo>, QueryError> {
-        unsupported()
-    }
-
-    async fn list_triggers(
-        &self,
-        _schema: &str,
-        _table: &str,
-    ) -> Result<Vec<TriggerInfo>, QueryError> {
-        unsupported()
-    }
-
-    async fn list_functions(&self, _schema: &str) -> Result<Vec<FunctionInfo>, QueryError> {
-        unsupported()
-    }
-
-    async fn list_sequences(&self, _schema: &str) -> Result<Vec<SequenceInfo>, QueryError> {
         unsupported()
     }
 

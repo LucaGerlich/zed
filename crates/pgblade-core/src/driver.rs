@@ -4,10 +4,7 @@ use crate::connection::ConnectionProfile;
 use crate::data_edit::PlannedStatement;
 use crate::error::{ConnectionError, QueryError};
 use crate::result::{ExecutionOutcome, ResultSet};
-use crate::schema::{
-    ColumnInfo, ConstraintInfo, DatabaseInfo, ForeignKeyInfo, FunctionInfo, IndexInfo, SchemaInfo,
-    SchemaTree, SequenceInfo, TableInfo, TriggerInfo,
-};
+use crate::schema::{DatabaseInfo, SchemaTree};
 
 /// Trait boundary for database drivers.
 ///
@@ -139,45 +136,6 @@ pub trait DatabaseSession: Send + Sync {
 
     /// List the databases on this server that accept connections, ordered by name.
     async fn list_databases(&self) -> Result<Vec<DatabaseInfo>, QueryError>;
-
-    /// List all user-visible schemas.
-    async fn list_schemas(&self) -> Result<Vec<SchemaInfo>, QueryError>;
-
-    /// List tables and views in a schema.
-    async fn list_tables(&self, schema: &str) -> Result<Vec<TableInfo>, QueryError>;
-
-    /// List columns for a table.
-    async fn list_columns(&self, schema: &str, table: &str) -> Result<Vec<ColumnInfo>, QueryError>;
-
-    /// List constraints for a table.
-    async fn list_constraints(
-        &self,
-        schema: &str,
-        table: &str,
-    ) -> Result<Vec<ConstraintInfo>, QueryError>;
-
-    /// List foreign keys for a table.
-    async fn list_foreign_keys(
-        &self,
-        schema: &str,
-        table: &str,
-    ) -> Result<Vec<ForeignKeyInfo>, QueryError>;
-
-    /// List indexes for a table.
-    async fn list_indexes(&self, schema: &str, table: &str) -> Result<Vec<IndexInfo>, QueryError>;
-
-    /// List triggers for a table.
-    async fn list_triggers(
-        &self,
-        schema: &str,
-        table: &str,
-    ) -> Result<Vec<TriggerInfo>, QueryError>;
-
-    /// List functions and procedures in a schema.
-    async fn list_functions(&self, schema: &str) -> Result<Vec<FunctionInfo>, QueryError>;
-
-    /// List sequences in a schema.
-    async fn list_sequences(&self, schema: &str) -> Result<Vec<SequenceInfo>, QueryError>;
 
     /// Load the whole schema tree of every user schema in one pass. The number
     /// of catalog queries does not depend on how many objects the database has.

@@ -803,8 +803,14 @@ fn metadata_connection_works_while_cursor_is_open() {
             .unwrap();
         assert!(rows_of(first).1);
 
-        let tables = session.list_tables("public").await.unwrap();
-        assert!(tables.iter().any(|table| table.name == "big_table"));
+        let tree = session.load_schema_tree().await.unwrap();
+        assert!(tree.schemas.iter().any(|entry| {
+            entry.info.name == "public"
+                && entry
+                    .tables
+                    .iter()
+                    .any(|table| table.info.name == "big_table")
+        }));
         session.ping().await.unwrap();
 
         let second = session.fetch_more(100).await.unwrap();
