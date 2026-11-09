@@ -1123,3 +1123,41 @@ async fn deleting_a_row_with_cell_edits_says_they_were_dropped(cx: &mut TestAppC
         assert!(message.contains("dropped"), "{message}");
     });
 }
+
+#[gpui::test]
+async fn discarding_after_an_uncertain_save_reloads_and_clears_the_block(cx: &mut TestAppContext) {
+    let session = FakeSession::new(false);
+    session.fail_apply_with(ApplyErrorKind::RollbackFailed {
+        cause: Box::new(ApplyErrorKind::RowCountMismatch {
+            expected: 1,
+            actual: 0,
+        }),
+        rollback: QueryError::Other {
+            message: "connection lost".to_string(),
+        },
+    });
+    let (editor, cx) = loaded_editor(cx, session.clone(), &keyed_tree(), Environment::Local).await;
+    editor.update_in(cx, |editor, window, cx| {
+        editor.select_cell(0, 1, cx);
+        editor.begin_inline_edit(window, cx);
+        type_into_inline_edit(editor, "closed", window, cx);
+        editor.commit_inline_edit(window, cx);
+        editor.save(window, cx);
+    });
+    cx.run_until_parked();
+    editor.update_in(cx, |editor, window, cx| {
+        editor.request_reload(window, cx);
+    });
+    // The prompt offers only Discard and Cancel, so the reload waits for Discard.
+    cx.run_until_parked();
+    assert_eq!(session.executed().len(), 1);
+    editor.read_with(cx, |editor, _| assert_eq!(editor.pending.change_count(), 1));
+
+    cx.simulate_prompt_answer("Discard");
+    cx.run_until_parked();
+    assert_eq!(session.executed().len(), 2, "Discard reloads the page");
+    editor.read_with(cx, |editor, _| {
+        assert!(editor.pending.is_empty());
+        assert!(!editor.save_uncertain, "a reload clears the uncertainty");
+    });
+}

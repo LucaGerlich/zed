@@ -11,9 +11,35 @@ use super::pending::new_pending;
 const KEEP_CHANGES: &str = "Keep pending changes";
 const DISCARD_CHANGES: &str = "Discard";
 const CANCEL: &str = "Cancel";
+const PENDING_DETAIL: &str = "Reloading replaces the rows the edits were made on. Keep them to see them on their rows again, or discard them.";
+const UNCERTAIN_DETAIL: &str = "The save outcome is uncertain \u{2014} refresh to see the current data before saving again. Discard the pending edits to reload.";
 
 /// What runs once a reload is allowed to go ahead.
 type ReloadAction = Box<dyn FnOnce(&mut TableDataEditor, &mut Context<TableDataEditor>)>;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ReloadChoice {
+    Keep,
+    Discard,
+    Cancel,
+}
+
+/// The answers offered for pending edits, with their labels. After an uncertain save Keep is not
+/// offered: the statements may already have run, and keeping them would let Save run them again.
+pub(super) fn reload_options(save_uncertain: bool) -> &'static [(&'static str, ReloadChoice)] {
+    if save_uncertain {
+        &[
+            (DISCARD_CHANGES, ReloadChoice::Discard),
+            (CANCEL, ReloadChoice::Cancel),
+        ]
+    } else {
+        &[
+            (KEEP_CHANGES, ReloadChoice::Keep),
+            (DISCARD_CHANGES, ReloadChoice::Discard),
+            (CANCEL, ReloadChoice::Cancel),
+        ]
+    }
+}
 
 impl TableDataEditor {
     pub(super) fn request_reload(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -36,15 +62,26 @@ impl TableDataEditor {
             then(self, cx);
             return;
         }
+        let options = reload_options(self.save_uncertain);
+        let labels: Vec<&str> = options.iter().map(|(label, _)| *label).collect();
+        let choices: Vec<ReloadChoice> = options.iter().map(|(_, choice)| *choice).collect();
+        let detail = if self.save_uncertain {
+            UNCERTAIN_DETAIL
+        } else {
+            PENDING_DETAIL
+        };
         let answer = window.prompt(
             PromptLevel::Warning,
             "This table has pending changes",
-            Some("Reloading replaces the rows the edits were made on. Keep them to see them on their rows again, or discard them."),
-            &[KEEP_CHANGES, DISCARD_CHANGES, CANCEL],
+            Some(detail),
+            &labels,
             cx,
         );
         cx.spawn(async move |this, cx| {
-            let Ok(choice) = answer.await else {
+            let Ok(index) = answer.await else {
+                return;
+            };
+            let Some(choice) = choices.get(index).copied() else {
                 return;
             };
             let resolved = this.update(cx, |editor, cx| {
@@ -59,20 +96,22 @@ impl TableDataEditor {
 
     fn resolve_pending_choice(
         &mut self,
-        choice: usize,
+        choice: ReloadChoice,
         then: ReloadAction,
         cx: &mut Context<Self>,
     ) {
         match choice {
-            0 => then(self, cx),
-            1 => {
+            // Defensive: Keep is not offered after an uncertain save, and must not run anyway.
+            ReloadChoice::Keep if self.save_uncertain => {}
+            ReloadChoice::Keep => then(self, cx),
+            ReloadChoice::Discard => {
                 self.pending = new_pending(&self.meta);
                 self.inline_edit = None;
                 self.edit_message = None;
                 self.sync_insert_rows();
                 then(self, cx);
             }
-            _ => {}
+            ReloadChoice::Cancel => {}
         }
     }
 }
@@ -125,5 +164,35 @@ mod tests {
     fn a_countdown_with_no_saves_is_done_only_when_asked_once_more() {
         let mut countdown = PendingSaveCountdown::new(0);
         assert!(countdown.finish_one());
+    }
+}
+
+#[cfg(test)]
+mod option_tests {
+    use super::{ReloadChoice, reload_options};
+
+    #[test]
+    fn an_uncertain_save_offers_discard_and_cancel_but_not_keep() {
+        let choices: Vec<ReloadChoice> = reload_options(true)
+            .iter()
+            .map(|(_, choice)| *choice)
+            .collect();
+        assert_eq!(choices, vec![ReloadChoice::Discard, ReloadChoice::Cancel]);
+    }
+
+    #[test]
+    fn a_clean_save_history_offers_keep_discard_and_cancel() {
+        let choices: Vec<ReloadChoice> = reload_options(false)
+            .iter()
+            .map(|(_, choice)| *choice)
+            .collect();
+        assert_eq!(
+            choices,
+            vec![
+                ReloadChoice::Keep,
+                ReloadChoice::Discard,
+                ReloadChoice::Cancel
+            ]
+        );
     }
 }
