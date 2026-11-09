@@ -202,3 +202,17 @@ Plan: `docs/pgblade-plans/m5-intelligence.md`.
 - [x] Editor commands run on the focused SQL editor's connection; navigator and panel commands on the navigator's; reruns after connecting a saved binding target the editor that started them
 - [x] Function source and navigator DDL always use the clicked object's connection and exact function overload
 - [x] Format SQL formats the selection or current statement only and refuses when it would change a literal, body, quoted identifier, comment or the statement count
+
+## Phase 13: PgBlade IDE — M6 Schema & polish (2026-11-10) -- COMPLETED
+Plan: `docs/pgblade-plans/m6-schema-polish.md`.
+- [x] Interactive EXPLAIN plan tree (collapsible nodes, self/total time, estimated vs actual rows, loops, buffers) with hot-spot hints (slowest node, misestimates, filtering seq scans, disk spills, heavy nested loops, disk reads); time attribution verified against real CTE / InitPlan / SubPlan / parallel plans; estimate-only `Explain` action that never runs the statement
+- [x] Table structure view per table: columns (identity/generated, comments), constraints incl. FK actions, indexes (definition, validity, size), triggers, partitions, DDL; from the navigator ("Structure") and the TableStructure action
+- [x] Quit asks Commit all / Rollback all / Cancel when any connection has an open transaction
+- [x] A lost or crashed user connection is closed at once (the server rolls back), reported as "Connection was reset", and reconnects on the next statement; failed rollbacks reset too; Cancel only hits the statement it was meant for and uses TLS when the connection does
+- [x] Schema tree loads from one consistent read-only snapshot, with a bounded retry when concurrent DDL drops an object mid-load; expression indexes and INCLUDE columns shown correctly
+- [x] Statements PostgreSQL refuses inside a transaction (DISCARD ALL, COMMIT/ROLLBACK PREPARED, subscriptions, ALTER SYSTEM, CLUSTER …) run outside the implicit transaction in manual mode
+- [x] Security: SSH settings can't inject ssh options; new connections default to TLS (Prefer) with a warning for unencrypted remote hosts; Prefer with a root certificate verifies the chain; legacy passwords always erased, kept out of debug output, and old copies scrubbed from the SQLite file
+- [x] Robustness: one completion wrapper per editor (language servers no longer cross-wired), status item never reads editors during an update and redraws only on change, file system work off the UI thread, exports replace files atomically (the old Save CSV/JSON buttons are gone)
+- [x] Linux and Windows keymaps for the PgBlade actions
+- [x] Oversized files split (move-only): no file in the PgBlade crates exceeds 800 non-test lines
+- [x] User guide rewritten (`PGBLADE.md`); release `./script/clippy` clean; 907 tests passing
