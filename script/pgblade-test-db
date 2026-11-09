@@ -134,7 +134,7 @@ generate_ssl_certificates() {
     chmod 600 "$ca_key" "$server_key"
 }
 
-# A second, unrelated CA. Tests use it to prove verify-full pins the configured root.
+# A second, unrelated CA. Tests use it to prove verify-full rejects certificates from another CA.
 generate_other_ca_certificate() {
     if [[ -f "$SSL_DIR/other-ca.crt" ]]; then
         return 0
@@ -152,7 +152,9 @@ cmd_start_ssl() {
     elif [[ -n "$(docker ps -a --filter "name=^${SSL_CONTAINER}\$" --format '{{.Names}}')" ]]; then
         docker start "$SSL_CONTAINER" >/dev/null
     else
-        generate_ssl_certificates
+        # Keys are written by openssl with the process umask, so generate them in a subshell
+        # with a restrictive umask. Otherwise they could be briefly world-readable.
+        (umask 077 && generate_ssl_certificates)
         # The server key must be owned by the postgres user, so copy the mounted files
         # into a container-local directory and fix ownership before the server starts.
         docker run -d --name "$SSL_CONTAINER" \

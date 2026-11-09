@@ -1252,7 +1252,7 @@ fn ssl_verify_ca_without_root_cert_fails_closed() {
 }
 
 #[test]
-fn ssl_verify_full_with_unrelated_ca_fails_because_root_is_pinned() {
+fn ssl_verify_full_with_unrelated_ca_fails() {
     let runtime = test_runtime();
     if !require_ssl_test_db() {
         return;

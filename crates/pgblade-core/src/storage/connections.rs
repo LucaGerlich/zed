@@ -585,6 +585,38 @@ mod corrupt_row_tests {
     }
 
     #[test]
+    fn whitespace_only_ssh_config_is_unreadable() {
+        let storage = StorageManager::in_memory().unwrap();
+        storage.save_connection(&sample_profile("blank")).unwrap();
+        corrupt(&storage, "blank", "ssh_config = '   '");
+
+        let loaded = storage.load_connections().unwrap();
+
+        assert!(loaded.profiles.is_empty());
+        assert_eq!(loaded.unreadable.len(), 1);
+        assert!(
+            loaded.unreadable[0]
+                .reason
+                .contains("SSH configuration is missing")
+        );
+    }
+
+    #[test]
+    fn port_zero_row_is_unreadable() {
+        let storage = StorageManager::in_memory().unwrap();
+        storage
+            .save_connection(&sample_profile("zero-port"))
+            .unwrap();
+        corrupt(&storage, "zero-port", "port = 0");
+
+        let loaded = storage.load_connections().unwrap();
+
+        assert!(loaded.profiles.is_empty());
+        assert_eq!(loaded.unreadable.len(), 1);
+        assert!(loaded.unreadable[0].reason.contains("outside 1-65535"));
+    }
+
+    #[test]
     fn empty_json_object_ssh_config_disables_ssh() {
         let storage = StorageManager::in_memory().unwrap();
         storage.save_connection(&sample_profile("plain")).unwrap();
