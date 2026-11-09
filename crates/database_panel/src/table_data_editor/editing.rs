@@ -206,6 +206,10 @@ impl TableDataEditor {
     pub(super) fn select_cell(&mut self, row_index: usize, column: usize, cx: &mut Context<Self>) {
         let target = self.row_target(row_index);
         self.focus_cell(target, column, cx);
+        if let Some(grid) = self.grid.as_mut() {
+            grid.select_cell(row_index, column);
+        }
+        cx.notify();
     }
 
     /// Toggles the selection of a row, as a row click does.
@@ -273,8 +277,7 @@ impl TableDataEditor {
             None => original.clone().unwrap_or_default(),
         };
         if needs_viewer(&prefill) {
-            window.dispatch_action(Box::new(crate::ViewCell), cx);
-            return Ok(());
+            return self.open_cell_viewer(window, cx);
         }
         let input = cx.new(|cx| Editor::single_line(window, cx));
         input.update(cx, |input, cx| input.set_text(prefill.as_str(), window, cx));

@@ -1,13 +1,16 @@
 use std::rc::Rc;
 
-use gpui::{App, Context, Window};
+use gpui::{App, Context, WeakEntity, Window};
 
 use pgblade_core::data_edit::{CellEdit, CellTarget, seed_text};
 use pgblade_core::result::CellValue;
 
 use super::TableDataEditor;
 use super::editing::{CellFocus, ROW_NOT_LOADED};
-use crate::cell_viewer::{CellEditing, CellViewerRequest, ViewerWrite, ViewerWriter, pretty_json};
+use crate::cell_viewer::{
+    CellEditing, CellViewer, CellViewerRequest, ViewerWrite, ViewerWriter, grid_cell_request,
+    pretty_json,
+};
 
 impl TableDataEditor {
     pub(crate) fn cell_viewer_request(
@@ -20,6 +23,9 @@ impl TableDataEditor {
         }
         if !self.grid_focus.contains_focused(window, cx) {
             return Err("Focus a cell in the grid to view it".to_string());
+        }
+        if self.active_cell.is_none() {
+            return self.grid_selection_request();
         }
         let (focus, row_index) = self.focused_cell()?;
         let column_name = self
@@ -50,6 +56,37 @@ impl TableDataEditor {
             value,
             editing,
         })
+    }
+
+    pub(super) fn open_cell_viewer(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
+        let request = self.cell_viewer_request(window, cx)?;
+        let workspace = self
+            .workspace
+            .as_ref()
+            .and_then(WeakEntity::upgrade)
+            .ok_or_else(|| "The data editor is not open in a workspace".to_string())?;
+        workspace.update(cx, |workspace, cx| {
+            workspace.toggle_modal(window, cx, |window, cx| {
+                CellViewer::new(request, window, cx)
+            });
+        });
+        Ok(())
+    }
+
+    /// Tables without a key have no cell targets, so their selected grid cell is viewed read-only.
+    fn grid_selection_request(&self) -> Result<CellViewerRequest, String> {
+        let grid = self
+            .grid
+            .as_ref()
+            .ok_or_else(|| "Select a cell first".to_string())?;
+        let (row_index, column) = grid
+            .selected_cell()
+            .ok_or_else(|| "Select a cell first".to_string())?;
+        grid_cell_request(grid, row_index, column)
     }
 
     fn cell_editing(

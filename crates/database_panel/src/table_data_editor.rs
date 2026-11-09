@@ -213,6 +213,7 @@ pub struct TableDataEditor {
     save_uncertain: bool,
     /// Focused after a cell click, so Enter on the grid starts an edit.
     grid_focus: FocusHandle,
+    workspace: Option<WeakEntity<Workspace>>,
 }
 
 impl TableDataEditor {
@@ -273,6 +274,7 @@ impl TableDataEditor {
             failed_target: None,
             save_uncertain: false,
             grid_focus: cx.focus_handle(),
+            workspace: None,
         }
     }
 
@@ -573,6 +575,8 @@ pub(crate) fn open_table_data_editor(
         return;
     }
     let editor = cx.new(|cx| TableDataEditor::new(source, panel, window, cx));
+    let workspace_handle = workspace.weak_handle();
+    editor.update(cx, |editor, _| editor.workspace = Some(workspace_handle));
     workspace.add_item_to_active_pane(Box::new(editor.clone()), None, true, window, cx);
     editor.update(cx, |editor, cx| editor.apply_inputs(cx));
 }

@@ -1,6 +1,6 @@
 use super::*;
 
-use crate::cell_viewer::{ViewerWrite, focused_cell_request};
+use crate::cell_viewer::{CellViewer, ViewerWrite, focused_cell_request};
 
 #[gpui::test]
 async fn editing_a_cell_and_saving_sends_the_update(cx: &mut TestAppContext) {
@@ -405,15 +405,110 @@ async fn the_cell_viewer_on_a_generated_column_is_read_only(cx: &mut TestAppCont
 }
 
 #[gpui::test]
-async fn the_cell_viewer_on_a_table_without_a_key_is_read_only(cx: &mut TestAppContext) {
+async fn a_click_on_a_cell_without_a_key_opens_the_full_value_read_only(cx: &mut TestAppContext) {
     let session = FakeSession::new(false);
+    let long = format!("{}END", "y".repeat(800));
+    session.queue_result(
+        columns(),
+        vec![vec![CellValue::Integer(1), CellValue::Text(long.clone())]],
+    );
     let (editor, cx) =
         loaded_editor(cx, session.clone(), &keyless_tree(), Environment::Local).await;
     editor.update_in(cx, |editor, window, cx| {
-        editor.select_cell(0, 1, cx);
-        window.focus(&editor.grid_focus, cx);
-        assert!(editor.cell_viewer_request(window, cx).is_err());
+        editor.cell_clicked(0, 1, false, window, cx);
+        let request = editor
+            .cell_viewer_request(window, cx)
+            .expect("a read-only request for the clicked cell");
+        assert!(request.editing.is_none());
+        assert!(matches!(request.value, CellValue::Text(ref text) if *text == long));
     });
+}
+
+#[gpui::test]
+async fn view_cell_on_a_table_without_a_key_opens_the_read_only_viewer(cx: &mut TestAppContext) {
+    init_test(cx);
+    let fs = FakeFs::new(cx.executor());
+    let project = Project::test(fs, [], cx).await;
+    let window = cx.add_window(|window, cx| Workspace::test_new(project.clone(), window, cx));
+    let session = FakeSession::new(false);
+    let long = format!("{}END", "z".repeat(800));
+    session.queue_result(
+        columns(),
+        vec![vec![CellValue::Integer(1), CellValue::Text(long.clone())]],
+    );
+    let shared: Arc<dyn DatabaseSession> = session.clone();
+    let tree = keyless_tree();
+    let source = source(shared, Some(&tree));
+    window
+        .update(cx, |workspace, window, cx| {
+            open_table_data_editor(workspace, source, None, window, cx);
+        })
+        .expect("workspace window");
+    cx.run_until_parked();
+
+    window
+        .update(cx, |workspace, window, cx| {
+            let editor = workspace
+                .items_of_type::<TableDataEditor>(cx)
+                .next()
+                .expect("an open data editor");
+            editor.update(cx, |editor, cx| {
+                editor.cell_clicked(0, 1, false, window, cx)
+            });
+            let request = focused_cell_request(workspace, window, cx)
+                .expect("a read-only request for the clicked cell");
+            assert!(request.editing.is_none());
+            assert!(matches!(request.value, CellValue::Text(ref text) if *text == long));
+        })
+        .expect("workspace window");
+}
+
+#[gpui::test]
+async fn enter_on_a_long_value_opens_the_cell_viewer(cx: &mut TestAppContext) {
+    init_test(cx);
+    let fs = FakeFs::new(cx.executor());
+    let project = Project::test(fs, [], cx).await;
+    let window = cx.add_window(|window, cx| Workspace::test_new(project.clone(), window, cx));
+    let session = FakeSession::new(false);
+    session.queue_result(
+        columns(),
+        vec![vec![
+            CellValue::Integer(1),
+            CellValue::Text("line one\nline two".to_string()),
+        ]],
+    );
+    let shared: Arc<dyn DatabaseSession> = session.clone();
+    let tree = keyed_tree();
+    let source = source(shared, Some(&tree));
+    window
+        .update(cx, |workspace, window, cx| {
+            open_table_data_editor(workspace, source, None, window, cx);
+        })
+        .expect("workspace window");
+    cx.run_until_parked();
+
+    let editor = window
+        .read_with(cx, |workspace, cx| {
+            workspace.items_of_type::<TableDataEditor>(cx).next()
+        })
+        .expect("workspace window")
+        .expect("an open data editor");
+    cx.update_window(window.into(), |_, window, cx| {
+        editor.update(cx, |editor, cx| {
+            editor.select_cell(0, 1, cx);
+            window.focus(&editor.grid_focus, cx);
+            editor.begin_inline_edit(window, cx);
+        });
+    })
+    .expect("workspace window");
+    cx.run_until_parked();
+
+    let opened = window
+        .read_with(cx, |workspace, cx| {
+            workspace.active_modal::<CellViewer>(cx).is_some()
+        })
+        .expect("workspace window");
+    assert!(opened);
 }
 
 #[gpui::test]
