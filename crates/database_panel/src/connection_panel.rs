@@ -355,6 +355,20 @@ fn connect_in_flight(
     connecting.contains(&connection_id) || reading_passwords.contains(&connection_id)
 }
 
+/// Reserves the stored-password read for a connect. Refused while the same connection is
+/// connecting or its password is already being read, so every connect path shares one guard.
+fn reserve_password_read(
+    connecting: &HashSet<ConnectionId>,
+    reading_passwords: &mut HashSet<ConnectionId>,
+    connection_id: ConnectionId,
+) -> bool {
+    if connect_in_flight(connecting, reading_passwords, connection_id) {
+        return false;
+    }
+    reading_passwords.insert(connection_id);
+    true
+}
+
 /// Pairs each legacy password with its saved profile. Entries without a
 /// profile, with an empty password, or whose keychain password the user already
 /// wrote this session need no migration.
@@ -1178,13 +1192,6 @@ impl ConnectionPanel {
         let Some(profile) = self.saved_connections.get(index).cloned() else {
             return;
         };
-        if connect_in_flight(&self.connecting, &self.reading_passwords, profile.id) {
-            self.report_error(
-                format!("Connecting to {} is already in progress.", profile.name),
-                cx,
-            );
-            return;
-        }
         self.connect_with_stored_password(profile, window, cx);
     }
 
@@ -1195,9 +1202,15 @@ impl ConnectionPanel {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if !reserve_password_read(&self.connecting, &mut self.reading_passwords, profile.id) {
+            self.report_error(
+                format!("Connecting to {} is already in progress.", profile.name),
+                cx,
+            );
+            return;
+        }
         let provider = zed_credentials_provider::global(cx);
         let credentials_url = profile.credentials_url();
-        self.reading_passwords.insert(profile.id);
         cx.spawn_in(window, async move |this, cx| {
             let stored = provider.read_credentials(&credentials_url, cx).await;
             this.update_in(cx, |panel, window, cx| {
@@ -5888,7 +5901,8 @@ impl Panel for ConnectionPanel {
 mod tests {
     use super::{
         ClosePrompt, LegacyPasswordMigration, connect_in_flight, legacy_password_migrations,
-        next_close_prompt, qualified_name_sql, schema_and_table_literals, sql_string_literal,
+        next_close_prompt, qualified_name_sql, reserve_password_read, schema_and_table_literals,
+        sql_string_literal,
     };
     use pgblade_core::connection::{
         ConnectionId, ConnectionProfile, Environment, SshConfig, SslMode,
@@ -6204,6 +6218,21 @@ mod tests {
         assert!(connect_in_flight(&connecting, &reading, reading_id));
         assert!(connect_in_flight(&connecting, &reading, connecting_id));
         assert!(!connect_in_flight(&connecting, &reading, idle_id));
+    }
+
+    #[test]
+    fn password_read_is_reserved_once_until_it_is_released() {
+        let id = ConnectionId::new();
+        let mut reading = HashSet::new();
+        let connecting = HashSet::new();
+
+        assert!(reserve_password_read(&connecting, &mut reading, id));
+        assert!(!reserve_password_read(&connecting, &mut reading, id));
+        reading.remove(&id);
+        assert!(reserve_password_read(&connecting, &mut reading, id));
+
+        let busy = HashSet::from([id]);
+        assert!(!reserve_password_read(&busy, &mut HashSet::new(), id));
     }
 
     #[test]
