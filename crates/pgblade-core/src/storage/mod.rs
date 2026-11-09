@@ -14,6 +14,12 @@ pub enum StorageError {
 
     #[error("record not found")]
     NotFound,
+
+    #[error("failed to serialize stored settings: {0}")]
+    Serialization(#[from] serde_json::Error),
+
+    #[error("stored data is corrupt: {0}")]
+    Corrupt(String),
 }
 
 /// Manages the local SQLite database used for persisting connection
@@ -96,39 +102,41 @@ impl StorageManager {
             ",
         )?;
 
-        // Migration: add ssh_config column (idempotent — silently ignored if exists)
-        let _ = self.conn.execute(
-            "ALTER TABLE connections ADD COLUMN ssh_config TEXT DEFAULT '{}'",
-            [],
-        );
+        self.add_connections_column_if_missing("ssh_config", "TEXT DEFAULT '{}'")?;
+        self.add_connections_column_if_missing("password", "TEXT DEFAULT ''")?;
+        self.add_connections_column_if_missing("ssl_root_cert", "TEXT")?;
 
-        // Migration: add password column as fallback for keychain
-        let _ = self.conn.execute(
-            "ALTER TABLE connections ADD COLUMN password TEXT DEFAULT ''",
-            [],
-        );
-
-        // Migration: ssl_root_cert column (guarded because SQLite has no ADD COLUMN IF NOT EXISTS)
-        let has_ssl_root_cert: i64 = self.conn.query_row(
-            "SELECT COUNT(*) FROM pragma_table_info('connections') WHERE name = 'ssl_root_cert'",
-            [],
-            |row| row.get(0),
-        )?;
-        if has_ssl_root_cert == 0 {
-            self.conn
-                .execute("ALTER TABLE connections ADD COLUMN ssl_root_cert TEXT", [])?;
-        }
-
-        // Migration: bookmarks table
-        let _ = self.conn.execute_batch(
+        self.conn.execute_batch(
             "CREATE TABLE IF NOT EXISTS bookmarks (
                 id TEXT PRIMARY KEY,
                 name TEXT NOT NULL,
                 sql_text TEXT NOT NULL,
                 created_at TEXT NOT NULL
             )",
-        );
+        )?;
 
+        Ok(())
+    }
+
+    /// SQLite has no `ADD COLUMN IF NOT EXISTS`, so the column is checked first.
+    /// Any other failure while adding it is returned to the caller.
+    fn add_connections_column_if_missing(
+        &self,
+        column: &str,
+        definition: &str,
+    ) -> Result<(), StorageError> {
+        let existing: i64 = self.conn.query_row(
+            "SELECT COUNT(*) FROM pragma_table_info('connections') WHERE name = ?1",
+            rusqlite::params![column],
+            |row| row.get(0),
+        )?;
+        if existing > 0 {
+            return Ok(());
+        }
+        self.conn.execute(
+            &format!("ALTER TABLE connections ADD COLUMN {column} {definition}"),
+            [],
+        )?;
         Ok(())
     }
 
@@ -344,5 +352,15 @@ mod tests {
             .unwrap();
 
         assert!(storage.load_legacy_passwords().unwrap().is_empty());
+    }
+
+    #[test]
+    fn running_migrations_again_keeps_existing_data() {
+        let storage = StorageManager::in_memory().unwrap();
+        storage.save_connection(&test_profile()).unwrap();
+
+        storage.run_migrations().unwrap();
+
+        assert_eq!(storage.load_connections().unwrap().len(), 1);
     }
 }

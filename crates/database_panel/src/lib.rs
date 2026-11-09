@@ -666,9 +666,30 @@ pub fn init(cx: &mut App) {
             if let Some(window) = window {
                 let workspace_weak = cx.weak_entity();
                 let provider_clone = provider_for_workspace.clone();
-                let connection =
-                    cx.new(|cx| ConnectionPanel::new(workspace_weak, provider_clone, window, cx));
-                workspace.add_panel(connection.clone(), window, cx);
+                let connection = match connection_panel::PanelServices::open() {
+                    Ok(services) => {
+                        let connection = cx.new(|cx| {
+                            ConnectionPanel::new(
+                                workspace_weak,
+                                provider_clone,
+                                services,
+                                window,
+                                cx,
+                            )
+                        });
+                        workspace.add_panel(connection.clone(), window, cx);
+                        Some(connection)
+                    }
+                    Err(error) => {
+                        tracing::error!("connection panel unavailable: {error:#}");
+                        let toast = workspace::Toast::new(
+                            workspace::notifications::NotificationId::unique::<ConnectionPanel>(),
+                            format!("Database panel unavailable: {error:#}"),
+                        );
+                        workspace.show_toast(toast, cx);
+                        None
+                    }
+                };
 
                 let results = cx.new(ResultPanel::new);
 
@@ -692,7 +713,9 @@ pub fn init(cx: &mut App) {
                 workspace.add_panel(results, window, cx);
 
                 // Auto-open the connection panel if there are saved connections
-                let has_saved = connection.read(cx).has_saved_connections();
+                let has_saved = connection
+                    .as_ref()
+                    .is_some_and(|panel| panel.read(cx).has_saved_connections());
                 if has_saved {
                     workspace.open_panel::<ConnectionPanel>(window, cx);
                 }
@@ -981,7 +1004,7 @@ fn execute_query_action(
         window,
         cx,
         move |app| {
-            conn_panel.update(app, |panel, _cx| panel.save_to_history(&history_entry));
+            conn_panel.update(app, |panel, cx| panel.save_to_history(&history_entry, cx));
             result_panel.update(app, |panel, cx| {
                 panel.run_statements(confirmed_statements, session, runtime, None, cx);
             });
@@ -1172,7 +1195,15 @@ fn view_history_action(
     let Some(conn_panel) = workspace.panel::<ConnectionPanel>(cx) else {
         return;
     };
-    let history = conn_panel.read(cx).load_history();
+    let history = match conn_panel.read(cx).load_history() {
+        Ok(history) => history,
+        Err(error) => {
+            conn_panel.update(cx, |panel, cx| {
+                panel.report_error(format!("Could not load query history: {error}"), cx);
+            });
+            return;
+        }
+    };
 
     let columns = vec![
         pgblade_core::result::ColumnMeta {
@@ -2436,10 +2467,7 @@ fn save_bookmark_action(workspace: &mut Workspace, cx: &mut Context<Workspace>) 
     let Some(conn_panel) = workspace.panel::<ConnectionPanel>(cx) else {
         return;
     };
-    conn_panel.update(cx, |panel, _cx| {
-        panel.save_bookmark(&sql);
-        tracing::info!("Bookmark saved");
-    });
+    conn_panel.update(cx, |panel, cx| panel.save_bookmark(&sql, cx));
 }
 
 /// Display all saved bookmarks in the result panel.
@@ -2451,7 +2479,15 @@ fn view_bookmarks_action(
     let Some(conn_panel) = workspace.panel::<ConnectionPanel>(cx) else {
         return;
     };
-    let bookmarks = conn_panel.read(cx).load_bookmarks();
+    let bookmarks = match conn_panel.read(cx).load_bookmarks() {
+        Ok(bookmarks) => bookmarks,
+        Err(error) => {
+            conn_panel.update(cx, |panel, cx| {
+                panel.report_error(format!("Could not load bookmarks: {error}"), cx);
+            });
+            return;
+        }
+    };
 
     let columns = vec![
         pgblade_core::result::ColumnMeta {

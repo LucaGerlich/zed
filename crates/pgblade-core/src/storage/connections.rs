@@ -21,16 +21,11 @@ impl StorageManager {
                 profile.database,
                 profile.username
             ],
-            |row| {
-                let id_str: String = row.get(0)?;
-                Ok(ConnectionId(
-                    uuid::Uuid::parse_str(&id_str).unwrap_or_else(|_| uuid::Uuid::new_v4()),
-                ))
-            },
+            |row| row.get::<_, String>(0),
         );
 
         match result {
-            Ok(id) => Ok(Some(id)),
+            Ok(id_text) => Ok(Some(parse_connection_id(&id_text)?)),
             Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
             Err(e) => Err(StorageError::Database(e)),
         }
@@ -40,7 +35,7 @@ impl StorageManager {
     /// Never touches the legacy `password` column or `created_at`.
     pub fn save_connection(&self, profile: &ConnectionProfile) -> Result<(), StorageError> {
         let now = chrono::Utc::now().to_rfc3339();
-        let ssh_json = serde_json::to_string(&profile.ssh).unwrap_or_else(|_| "{}".to_string());
+        let ssh_json = serde_json::to_string(&profile.ssh)?;
         self.conn.execute(
             "INSERT INTO connections
                 (id, name, host, port, database_name, username, environment, ssl_mode, ssl_root_cert, read_only_default, ssh_config, created_at, updated_at)
@@ -76,7 +71,9 @@ impl StorageManager {
         Ok(())
     }
 
-    /// Loads all saved connection profiles ordered by name.
+    /// Loads all saved connection profiles ordered by name. A row with unreadable
+    /// stored settings fails the whole load, so a profile is never returned without
+    /// its SSH tunnel configuration.
     pub fn load_connections(&self) -> Result<Vec<ConnectionProfile>, StorageError> {
         let mut stmt = self.conn.prepare(
             "SELECT id, name, host, port, database_name, username, environment, ssl_mode, read_only_default, ssh_config, ssl_root_cert
@@ -84,41 +81,27 @@ impl StorageManager {
              ORDER BY name",
         )?;
 
-        let profiles = stmt
+        let rows = stmt
             .query_map([], |row| {
-                let id_str: String = row.get(0)?;
-                let name: String = row.get(1)?;
-                let host: String = row.get(2)?;
-                let port: i64 = row.get(3)?;
-                let database: String = row.get(4)?;
-                let username: String = row.get(5)?;
-                let env_str: String = row.get(6)?;
-                let ssl_str: String = row.get(7)?;
-                let read_only: i64 = row.get(8)?;
-                let ssh_json: String = row.get::<_, String>(9).unwrap_or_else(|_| "{}".to_string());
-                let ssl_root_cert: Option<String> = row.get(10)?;
-
-                let ssh: SshConfig = serde_json::from_str(&ssh_json).unwrap_or_default();
-
-                Ok(ConnectionProfile {
-                    id: ConnectionId(
-                        uuid::Uuid::parse_str(&id_str).unwrap_or_else(|_| uuid::Uuid::new_v4()),
-                    ),
-                    name,
-                    host,
-                    port: port as u16,
-                    database,
-                    username,
-                    environment: parse_environment(&env_str),
-                    ssl_mode: parse_ssl_mode(&ssl_str),
-                    ssl_root_cert,
-                    read_only_default: read_only != 0,
-                    ssh,
+                Ok(StoredConnectionRow {
+                    id: row.get(0)?,
+                    name: row.get(1)?,
+                    host: row.get(2)?,
+                    port: row.get(3)?,
+                    database: row.get(4)?,
+                    username: row.get(5)?,
+                    environment: row.get(6)?,
+                    ssl_mode: row.get(7)?,
+                    read_only_default: row.get(8)?,
+                    ssh_config: row.get(9)?,
+                    ssl_root_cert: row.get(10)?,
                 })
             })?
             .collect::<Result<Vec<_>, _>>()?;
 
-        Ok(profiles)
+        rows.into_iter()
+            .map(StoredConnectionRow::into_profile)
+            .collect()
     }
 
     /// Deletes a connection profile by its ID.
@@ -134,6 +117,56 @@ impl StorageManager {
 
         Ok(())
     }
+}
+
+/// One `connections` row before its text columns are parsed.
+struct StoredConnectionRow {
+    id: String,
+    name: String,
+    host: String,
+    port: i64,
+    database: String,
+    username: String,
+    environment: String,
+    ssl_mode: String,
+    read_only_default: i64,
+    ssh_config: String,
+    ssl_root_cert: Option<String>,
+}
+
+impl StoredConnectionRow {
+    fn into_profile(self) -> Result<ConnectionProfile, StorageError> {
+        let id = parse_connection_id(&self.id)?;
+        let ssh = parse_ssh_config(&self.ssh_config, id)?;
+        Ok(ConnectionProfile {
+            id,
+            name: self.name,
+            host: self.host,
+            port: self.port as u16,
+            database: self.database,
+            username: self.username,
+            environment: parse_environment(&self.environment),
+            ssl_mode: parse_ssl_mode(&self.ssl_mode),
+            ssl_root_cert: self.ssl_root_cert,
+            read_only_default: self.read_only_default != 0,
+            ssh,
+        })
+    }
+}
+
+fn parse_connection_id(text: &str) -> Result<ConnectionId, StorageError> {
+    uuid::Uuid::parse_str(text)
+        .map(ConnectionId)
+        .map_err(|_| StorageError::Corrupt(format!("connection id '{text}' is not a UUID")))
+}
+
+fn parse_ssh_config(json: &str, id: ConnectionId) -> Result<SshConfig, StorageError> {
+    serde_json::from_str(json).map_err(|error| {
+        StorageError::Corrupt(format!(
+            "SSH settings of connection {} are unreadable: {error}",
+            id.0
+        ))
+    })
 }
 
 /// Parses an environment string back into the `Environment` enum.
@@ -277,5 +310,45 @@ mod tests {
         different.port = 5433;
         let result = storage.find_duplicate(&different).unwrap();
         assert_eq!(result, None);
+    }
+}
+
+#[cfg(test)]
+mod corrupt_row_tests {
+    use super::*;
+
+    #[test]
+    fn corrupt_ssh_settings_fail_the_load() {
+        let storage = StorageManager::in_memory().unwrap();
+        let profile = ConnectionProfile {
+            id: ConnectionId::new(),
+            name: "broken".into(),
+            host: "db.example.com".into(),
+            port: 5432,
+            database: "app".into(),
+            username: "app".into(),
+            environment: Environment::Local,
+            ssl_mode: SslMode::Prefer,
+            ssl_root_cert: None,
+            read_only_default: false,
+            ssh: SshConfig::default(),
+        };
+        storage.save_connection(&profile).unwrap();
+        storage
+            .connection()
+            .execute("UPDATE connections SET ssh_config = 'not json'", [])
+            .unwrap();
+
+        let error = storage.load_connections().unwrap_err();
+
+        assert!(matches!(error, StorageError::Corrupt(_)));
+    }
+
+    #[test]
+    fn unparseable_connection_id_is_an_error() {
+        assert!(matches!(
+            parse_connection_id("not-a-uuid"),
+            Err(StorageError::Corrupt(_))
+        ));
     }
 }

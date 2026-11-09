@@ -77,8 +77,12 @@ impl SshTunnel {
 
 impl Drop for SshTunnel {
     fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        if let Err(error) = self.child.kill() {
+            tracing::warn!("failed to stop SSH tunnel process: {error}");
+        }
+        if let Err(error) = self.child.wait() {
+            tracing::warn!("failed to reap SSH tunnel process: {error}");
+        }
     }
 }
 

@@ -2,6 +2,7 @@ use std::collections::HashSet;
 use std::rc::Rc;
 use std::sync::Arc;
 
+use anyhow::Context as _;
 use editor::Editor;
 use gpui::*;
 use tokio::runtime::Runtime;
@@ -320,6 +321,42 @@ fn legacy_password_migrations(
         .collect()
 }
 
+const DEFAULT_POSTGRES_PORT: u16 = 5432;
+const DEFAULT_SSH_PORT: u16 = 22;
+
+/// Reads a port field. An empty field means the default. Anything else must be a
+/// valid port, so a typo is reported instead of connecting to the default port.
+fn parse_port(text: &str, default: u16) -> Result<u16, String> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return Ok(default);
+    }
+    trimmed
+        .parse()
+        .map_err(|_| format!("'{trimmed}' is not a valid port number"))
+}
+
+/// Storage and the database runtime, opened before the panel is created so a
+/// failure can be shown to the user instead of crashing the workspace.
+pub struct PanelServices {
+    storage: StorageManager,
+    runtime: Arc<Runtime>,
+}
+
+impl PanelServices {
+    pub fn open() -> anyhow::Result<Self> {
+        let storage = StorageManager::init().context("could not open the local database")?;
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .context("could not start the database runtime")?;
+        Ok(Self {
+            storage,
+            runtime: Arc::new(runtime),
+        })
+    }
+}
+
 pub fn register(workspace: &mut Workspace) {
     workspace.register_action(|workspace, _: &ToggleFocus, window, cx| {
         workspace.toggle_panel_focus::<ConnectionPanel>(window, cx);
@@ -383,23 +420,11 @@ impl ConnectionPanel {
     pub fn new(
         workspace: WeakEntity<Workspace>,
         sql_completion_provider: Rc<SqlCompletionProvider>,
+        services: PanelServices,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let storage = StorageManager::init().unwrap_or_else(|e| {
-            tracing::error!("failed to init storage: {e}");
-            StorageManager::in_memory().unwrap()
-        });
-
-        let saved = storage.load_connections().unwrap_or_default();
-        let legacy_passwords = storage.load_legacy_passwords().unwrap_or_else(|error| {
-            tracing::error!("failed to read legacy connection passwords: {error}");
-            Vec::new()
-        });
-        let migrations = legacy_password_migrations(&saved, &legacy_passwords);
-        if !migrations.is_empty() {
-            Self::spawn_legacy_password_migration(migrations, cx);
-        }
+        let PanelServices { storage, runtime } = services;
 
         let host_editor = cx.new(|cx| {
             let mut editor = Editor::single_line(window, cx);
@@ -460,18 +485,12 @@ impl ConnectionPanel {
             editor
         });
 
-        let runtime = Arc::new(
-            tokio::runtime::Builder::new_multi_thread()
-                .enable_all()
-                .build()
-                .expect("failed to create tokio runtime"),
-        );
         let driver = PostgresDriver::new(runtime.clone());
 
-        Self {
+        let mut panel = Self {
             focus_handle: cx.focus_handle(),
             active: false,
-            saved_connections: saved,
+            saved_connections: Vec::new(),
             show_form: false,
             host_editor,
             port_editor,
@@ -496,6 +515,40 @@ impl ConnectionPanel {
             editing_connection_id: None,
             sql_completion_provider,
             user_written_connection_ids: HashSet::new(),
+        };
+        panel.reload_saved_connections(cx);
+        panel.start_legacy_password_migration(cx);
+        panel
+    }
+
+    /// Shows an error in the panel until the next action clears it.
+    pub fn report_error(&mut self, message: String, cx: &mut Context<Self>) {
+        tracing::error!("{message}");
+        self.error_message = Some(message);
+        cx.notify();
+    }
+
+    /// A failed load keeps the previous list and shows the error.
+    fn reload_saved_connections(&mut self, cx: &mut Context<Self>) {
+        match self.storage.load_connections() {
+            Ok(connections) => self.saved_connections = connections,
+            Err(error) => {
+                self.report_error(format!("Could not load saved connections: {error}"), cx);
+            }
+        }
+    }
+
+    fn start_legacy_password_migration(&mut self, cx: &mut Context<Self>) {
+        match self.storage.load_legacy_passwords() {
+            Ok(legacy) => {
+                let migrations = legacy_password_migrations(&self.saved_connections, &legacy);
+                if !migrations.is_empty() {
+                    Self::spawn_legacy_password_migration(migrations, cx);
+                }
+            }
+            Err(error) => {
+                self.report_error(format!("Could not read legacy passwords: {error}"), cx);
+            }
         }
     }
 
@@ -544,38 +597,34 @@ impl ConnectionPanel {
 
     fn save_connection(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
         let host = self.host_editor.read(cx).text(cx);
-        let port_str = self.port_editor.read(cx).text(cx);
+        let port_text = self.port_editor.read(cx).text(cx);
         let database = self.database_editor.read(cx).text(cx);
         let username = self.username_editor.read(cx).text(cx);
         let password = self.password_editor.read(cx).text(cx);
 
-        let ssh = if self.ssh_enabled {
-            let key_path = self.ssh_key_editor.read(cx).text(cx);
-            let auth = match &self.ssh_auth {
-                SshAuth::KeyFile { .. } if !key_path.trim().is_empty() => SshAuth::KeyFile {
-                    path: key_path.trim().to_string(),
-                },
-                _ => SshAuth::Agent,
-            };
-            SshConfig {
-                enabled: true,
-                host: self.ssh_host_editor.read(cx).text(cx),
-                port: self.ssh_port_editor.read(cx).text(cx).parse().unwrap_or(22),
-                username: self.ssh_username_editor.read(cx).text(cx),
-                auth,
+        let port = match parse_port(&port_text, DEFAULT_POSTGRES_PORT) {
+            Ok(port) => port,
+            Err(message) => {
+                self.report_error(message, cx);
+                return;
             }
-        } else {
-            SshConfig::default()
+        };
+        let ssh = match self.form_ssh_config(cx) {
+            Ok(ssh) => ssh,
+            Err(message) => {
+                self.report_error(message, cx);
+                return;
+            }
         };
 
-        // Reuse the editing ID if editing an existing connection, otherwise generate new
-        let connection_id = self.editing_connection_id.take().unwrap_or_default();
+        // Keep the edited id until the save succeeds, so a failed save can be retried
+        let connection_id = self.editing_connection_id.unwrap_or_default();
 
         let profile = ConnectionProfile {
             id: connection_id,
             name: format!("{}@{}", database, host),
             host,
-            port: port_str.parse().unwrap_or(5432),
+            port,
             database,
             username,
             environment: self.form_environment,
@@ -592,21 +641,44 @@ impl ConnectionPanel {
             },
             Ok(None) => profile,
             Err(error) => {
-                self.error_message =
-                    Some(format!("Could not check for existing connections: {error}"));
-                cx.notify();
+                self.report_error(
+                    format!("Could not check for existing connections: {error}"),
+                    cx,
+                );
                 return;
             }
         };
 
         if let Err(error) = self.storage.save_connection(&profile) {
-            self.error_message = Some(format!("Could not save connection: {error}"));
-            cx.notify();
+            self.report_error(format!("Could not save connection: {error}"), cx);
             return;
         }
 
-        self.saved_connections = self.storage.load_connections().unwrap_or_default();
+        self.editing_connection_id = None;
+        self.reload_saved_connections(cx);
         self.store_password_and_connect(profile, password, cx);
+    }
+
+    /// Reads the SSH section of the form. Fails with a message on an invalid port.
+    fn form_ssh_config(&self, cx: &App) -> Result<SshConfig, String> {
+        if !self.ssh_enabled {
+            return Ok(SshConfig::default());
+        }
+        let key_path = self.ssh_key_editor.read(cx).text(cx);
+        let auth = match &self.ssh_auth {
+            SshAuth::KeyFile { .. } if !key_path.trim().is_empty() => SshAuth::KeyFile {
+                path: key_path.trim().to_string(),
+            },
+            _ => SshAuth::Agent,
+        };
+        let port = parse_port(&self.ssh_port_editor.read(cx).text(cx), DEFAULT_SSH_PORT)?;
+        Ok(SshConfig {
+            enabled: true,
+            host: self.ssh_host_editor.read(cx).text(cx),
+            port,
+            username: self.ssh_username_editor.read(cx).text(cx),
+            auth,
+        })
     }
 
     /// Writes the password to the OS credentials store, then connects. The form
@@ -631,18 +703,24 @@ impl ConnectionPanel {
                 Ok(()) => {
                     panel.user_written_connection_ids.insert(profile.id);
                     // The keychain now holds the authoritative password; drop the stale legacy copy.
-                    if let Err(error) = panel.storage.clear_legacy_password(&profile.id) {
-                        tracing::error!("failed to clear legacy password: {error}");
-                    }
+                    let legacy_cleared = panel.storage.clear_legacy_password(&profile.id);
                     panel.show_form = false;
                     panel.connect(profile, password, cx);
+                    if let Err(error) = legacy_cleared {
+                        panel.report_error(
+                            format!(
+                                "Password saved, but the old copy could not be cleared: {error}"
+                            ),
+                            cx,
+                        );
+                    }
                 }
                 Err(error) => {
                     tracing::error!("failed to store connection password: {error}");
-                    panel.error_message = Some(format!(
-                        "Could not store the password in the keychain: {error}"
-                    ));
-                    cx.notify();
+                    panel.report_error(
+                        format!("Could not store the password in the keychain: {error}"),
+                        cx,
+                    );
                 }
             })
             .ok();
@@ -683,17 +761,16 @@ impl ConnectionPanel {
                     );
                     continue;
                 }
-                match this.update(cx, |panel, _| {
-                    panel.storage.clear_legacy_password(&migration.id)
-                }) {
-                    Ok(Ok(())) => {}
-                    Ok(Err(error)) => {
-                        tracing::error!("failed to clear legacy password: {error}");
+                let cleared = this.update(cx, |panel, cx| {
+                    if let Err(error) = panel.storage.clear_legacy_password(&migration.id) {
+                        panel.report_error(
+                            format!("Could not clear a migrated legacy password: {error}"),
+                            cx,
+                        );
                     }
-                    Err(error) => {
-                        tracing::error!("connection panel dropped during migration: {error}");
-                        break;
-                    }
+                });
+                if cleared.is_err() {
+                    break;
                 }
             }
         })
@@ -707,11 +784,19 @@ impl ConnectionPanel {
         let username = self.username_editor.read(cx).text(cx);
         let password = self.password_editor.read(cx).text(cx);
 
+        let port = match parse_port(&port_str, DEFAULT_POSTGRES_PORT) {
+            Ok(port) => port,
+            Err(message) => {
+                self.report_error(message, cx);
+                return;
+            }
+        };
+
         let profile = ConnectionProfile {
             id: pgblade_core::connection::ConnectionId::new(),
             name: "test".to_string(),
             host,
-            port: port_str.parse().unwrap_or(5432),
+            port,
             database,
             username,
             environment: self.form_environment,
@@ -1245,7 +1330,7 @@ impl ConnectionPanel {
     }
 
     /// Save a query to the history store.
-    pub fn save_to_history(&self, sql: &str) {
+    pub fn save_to_history(&mut self, sql: &str, cx: &mut Context<Self>) {
         let database = self
             .active_profile()
             .map(|p| p.database.as_str())
@@ -1260,16 +1345,19 @@ impl ConnectionPanel {
             error: None,
             database: database.to_string(),
         };
-        let _ = self.storage.save_query(&record);
+        if let Err(error) = self.storage.save_query(&record) {
+            self.report_error(format!("Could not save query history: {error}"), cx);
+        }
     }
 
-    /// Load recent query history records.
-    pub fn load_history(&self) -> Vec<pgblade_core::query::QueryRecord> {
-        self.storage.load_recent_history(100).unwrap_or_default()
+    pub fn load_history(
+        &self,
+    ) -> Result<Vec<pgblade_core::query::QueryRecord>, pgblade_core::storage::StorageError> {
+        self.storage.load_recent_history(100)
     }
 
-    /// Save the current SQL as a bookmark using the first line (up to 50 chars) as the name.
-    pub fn save_bookmark(&self, sql: &str) {
+    /// Saves the SQL as a bookmark, named by its first line (up to 50 chars).
+    pub fn save_bookmark(&mut self, sql: &str, cx: &mut Context<Self>) {
         let name: String = sql
             .lines()
             .next()
@@ -1277,12 +1365,15 @@ impl ConnectionPanel {
             .chars()
             .take(50)
             .collect();
-        let _ = self.storage.save_bookmark(&name, sql);
+        if let Err(error) = self.storage.save_bookmark(&name, sql) {
+            self.report_error(format!("Could not save bookmark: {error}"), cx);
+        }
     }
 
-    /// Load all saved bookmarks.
-    pub fn load_bookmarks(&self) -> Vec<(String, String, String, String)> {
-        self.storage.load_bookmarks().unwrap_or_default()
+    pub fn load_bookmarks(
+        &self,
+    ) -> Result<Vec<(String, String, String, String)>, pgblade_core::storage::StorageError> {
+        self.storage.load_bookmarks()
     }
 
     /// Closes one connection. Its session, SSH tunnel and background tasks are dropped.
@@ -1295,7 +1386,7 @@ impl ConnectionPanel {
         self.ssh_enabled = false;
         self.sync_completion_items();
         // Reload saved connections so the list is fresh
-        self.saved_connections = self.storage.load_connections().unwrap_or_default();
+        self.reload_saved_connections(cx);
         tracing::info!(
             "connection closed, {} still open",
             self.connections.connected_ids().len()
@@ -1329,7 +1420,7 @@ impl ConnectionPanel {
             cx.notify();
             return;
         }
-        self.saved_connections = self.storage.load_connections().unwrap_or_default();
+        self.reload_saved_connections(cx);
         Self::delete_stored_password(credentials_url, cx);
         cx.notify();
     }
@@ -3672,7 +3763,7 @@ mod tests {
 
     use super::{
         ConnectionPanel, HealthOutcome, classify_ping, create_index_template_sql,
-        insert_template_sql, select_preview_sql, update_template_sql,
+        insert_template_sql, parse_port, select_preview_sql, update_template_sql,
     };
 
     fn postgres_error() -> QueryError {
@@ -3856,5 +3947,21 @@ mod tests {
         let profiles = [profile_with_id(ConnectionId::new(), "alice")];
 
         assert!(legacy_password_migrations(&profiles, &[]).is_empty());
+    }
+
+    #[test]
+    fn empty_port_field_uses_the_default() {
+        assert_eq!(parse_port("  ", 5432), Ok(5432));
+    }
+
+    #[test]
+    fn valid_port_field_is_parsed() {
+        assert_eq!(parse_port(" 15432 ", 5432), Ok(15432));
+    }
+
+    #[test]
+    fn invalid_port_field_is_an_error_not_the_default() {
+        assert!(parse_port("54x32", 5432).is_err());
+        assert!(parse_port("70000", 5432).is_err());
     }
 }
