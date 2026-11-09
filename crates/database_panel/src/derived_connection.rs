@@ -81,15 +81,20 @@ pub enum LateConnect {
     Insert,
     Existing(ConnectionId),
     ParentClosed,
+    ProfileRemoved,
 }
 
+/// `profile_saved` is whether the connection is still in the saved list. A saved connection
+/// deleted while its connect was in flight must not reappear, so its result is dropped.
 pub fn late_connect(
     parent: Option<ConnectionId>,
+    profile_saved: bool,
     parent_open: bool,
     existing: Option<ConnectionId>,
 ) -> LateConnect {
     match parent {
-        None => LateConnect::Insert,
+        None if profile_saved => LateConnect::Insert,
+        None => LateConnect::ProfileRemoved,
         Some(_) if !parent_open => LateConnect::ParentClosed,
         Some(_) => match existing {
             Some(existing) => LateConnect::Existing(existing),
@@ -289,11 +294,11 @@ mod tests {
     fn late_connect_for_a_closed_parent_is_dropped() {
         let parent = ConnectionId::new();
         assert_eq!(
-            late_connect(Some(parent), false, None),
+            late_connect(Some(parent), false, false, None),
             LateConnect::ParentClosed
         );
         assert_eq!(
-            late_connect(Some(parent), false, Some(ConnectionId::new())),
+            late_connect(Some(parent), false, false, Some(ConnectionId::new())),
             LateConnect::ParentClosed
         );
     }
@@ -301,15 +306,19 @@ mod tests {
     #[test]
     fn late_connect_with_an_open_parent_inserts_or_focuses_existing() {
         let (parent, existing) = (ConnectionId::new(), ConnectionId::new());
-        assert_eq!(late_connect(Some(parent), true, None), LateConnect::Insert);
+        assert_eq!(late_connect(Some(parent), false, true, None), LateConnect::Insert);
         assert_eq!(
-            late_connect(Some(parent), true, Some(existing)),
+            late_connect(Some(parent), false, true, Some(existing)),
             LateConnect::Existing(existing)
         );
     }
 
     #[test]
-    fn late_saved_connect_always_inserts() {
-        assert_eq!(late_connect(None, false, None), LateConnect::Insert);
+    fn late_saved_connect_inserts_only_while_the_profile_is_saved() {
+        assert_eq!(late_connect(None, true, false, None), LateConnect::Insert);
+        assert_eq!(
+            late_connect(None, false, false, None),
+            LateConnect::ProfileRemoved
+        );
     }
 }

@@ -1302,7 +1302,17 @@ impl ConnectionPanel {
                                     .any(|profile| profile.id == parent_id)
                                     && panel.connections.get(parent_id).is_some()
                             });
-                            match late_connect(parent, parent_open, existing) {
+                            let profile_saved = panel
+                                .saved_connections
+                                .iter()
+                                .any(|profile| profile.id == connection_id);
+                            match late_connect(parent, profile_saved, parent_open, existing) {
+                                LateConnect::ProfileRemoved => {
+                                    // Dropping the session and tunnel here closes them
+                                    panel.pending_actions.remove(&connection_id);
+                                    cx.notify();
+                                    return None;
+                                }
                                 LateConnect::ParentClosed => {
                                     // Dropping the session and tunnel here closes them
                                     panel.pending_actions.remove(&connection_id);
