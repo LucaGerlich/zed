@@ -7,12 +7,15 @@
 //!
 //! Set PGBLADE_REQUIRE_TEST_DB=1 to fail instead of skipping when the database is unreachable.
 
+use std::net::{SocketAddr, TcpStream};
+use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Duration;
 
 use pgblade_core::connection::{ConnectionId, ConnectionProfile, Environment, SshConfig, SslMode};
 use pgblade_core::driver::{DatabaseDriver, DatabaseSession};
 use pgblade_core::error::{ConnectionError, PostgresErrorDetails, QueryError};
-use pgblade_core::result::{CellValue, ExecutionOutcome};
+use pgblade_core::result::{CellValue, ExecutionOutcome, ResultSet};
 use pgblade_postgres::PostgresDriver;
 use tokio::runtime::Runtime;
 
@@ -36,6 +39,7 @@ fn test_profile() -> ConnectionProfile {
         username: "pgblade_test".to_string(),
         environment: Environment::Local,
         ssl_mode: SslMode::Disable,
+        ssl_root_cert: None,
         read_only_default: false,
         ssh: SshConfig::default(),
     }
@@ -188,7 +192,12 @@ fn returns_structured_error_on_invalid_sql() {
     let err = result.expect_err("query should fail");
     match err {
         QueryError::Postgres(details) => {
-            let PostgresErrorDetails { code, severity, message, .. } = *details;
+            let PostgresErrorDetails {
+                code,
+                severity,
+                message,
+                ..
+            } = *details;
             assert_eq!(code, "42P01", "should be 'undefined_table' error code");
             assert_eq!(severity, "ERROR");
             assert!(
@@ -1012,5 +1021,204 @@ fn decodes_extended_builtin_types() {
     match &row[7] {
         CellValue::Integer(v) => assert_eq!(*v, 7),
         other => panic!("expected Integer(7) for xid8, got: {other:?}"),
+    }
+}
+
+const PLAIN_PORT: u16 = 15432;
+const SSL_PORT: u16 = 15433;
+
+/// Returns whether the TLS test container (`script/pgblade-test-db start-ssl`) accepts connections.
+///
+/// Skips like `require_test_db`, failing instead when `PGBLADE_REQUIRE_TEST_DB` is set.
+fn require_ssl_test_db() -> bool {
+    let address = SocketAddr::from(([127, 0, 0, 1], SSL_PORT));
+    if TcpStream::connect_timeout(&address, Duration::from_secs(1)).is_ok() {
+        return true;
+    }
+
+    let require_test_db =
+        std::env::var("PGBLADE_REQUIRE_TEST_DB").is_ok_and(|value| !value.is_empty());
+    if require_test_db {
+        panic!(
+            "TLS test database is required (PGBLADE_REQUIRE_TEST_DB is set) but unreachable on \
+             127.0.0.1:{SSL_PORT}. Start it with: script/pgblade-test-db start-ssl"
+        );
+    }
+
+    eprintln!("SKIPPING: TLS test database not available. Run: script/pgblade-test-db start-ssl");
+    false
+}
+
+fn ssl_root_cert_path() -> String {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../target/pgblade-test-ssl/ca.crt")
+        .to_string_lossy()
+        .into_owned()
+}
+
+fn ssl_profile(ssl_mode: SslMode, ssl_root_cert: Option<String>) -> ConnectionProfile {
+    ConnectionProfile {
+        host: "127.0.0.1".to_string(),
+        port: SSL_PORT,
+        ssl_mode,
+        ssl_root_cert,
+        ..test_profile()
+    }
+}
+
+/// Runs admin SQL against the plain test database with a direct tokio-postgres connection.
+fn run_admin_sql(runtime: &Arc<Runtime>, sql: &str) {
+    let connection_string = format!(
+        "host=127.0.0.1 port={PLAIN_PORT} user=pgblade_test password=pgblade_test dbname=pgblade_test"
+    );
+    runtime.block_on(async {
+        let (client, connection) =
+            tokio_postgres::connect(&connection_string, tokio_postgres::NoTls)
+                .await
+                .expect("admin connection should open");
+        tokio::spawn(async move {
+            if let Err(error) = connection.await {
+                eprintln!("admin connection error: {error}");
+            }
+        });
+        client
+            .batch_execute(sql)
+            .await
+            .expect("admin SQL should succeed");
+    });
+}
+
+fn query_tls_flag(runtime: &Arc<Runtime>, session: &dyn DatabaseSession) -> bool {
+    let result_set: ResultSet = runtime
+        .block_on(async {
+            session
+                .execute("SELECT ssl FROM pg_stat_ssl WHERE pid = pg_backend_pid()")
+                .await
+        })
+        .expect("pg_stat_ssl query should succeed");
+    match &result_set.rows[0][0] {
+        CellValue::Boolean(value) => *value,
+        other => panic!("expected boolean ssl flag, got {other:?}"),
+    }
+}
+
+#[test]
+fn password_with_quote_and_backslash_connects() {
+    let runtime = test_runtime();
+    if !require_test_db(&runtime) {
+        return;
+    }
+
+    let role = "pgblade_quote_test";
+    let password = r"it's a \ test";
+    let escaped_password = password.replace('\'', "''");
+    run_admin_sql(&runtime, &format!("DROP ROLE IF EXISTS {role}"));
+    run_admin_sql(
+        &runtime,
+        &format!("CREATE ROLE {role} LOGIN PASSWORD '{escaped_password}'"),
+    );
+
+    let driver = PostgresDriver::new(runtime.clone());
+    let mut profile = test_profile();
+    profile.username = role.to_string();
+    let result = runtime.block_on(async { driver.connect(&profile, password).await });
+
+    run_admin_sql(&runtime, &format!("DROP ROLE IF EXISTS {role}"));
+    result.expect("password containing quote and backslash should connect");
+}
+
+#[test]
+fn ssl_require_connects_over_tls() {
+    let runtime = test_runtime();
+    if !require_ssl_test_db() {
+        return;
+    }
+
+    let driver = PostgresDriver::new(runtime.clone());
+    let profile = ssl_profile(SslMode::Require, None);
+    let session = runtime
+        .block_on(async { driver.connect(&profile, test_password()).await })
+        .expect("require should connect to the TLS server without verification");
+
+    assert!(
+        query_tls_flag(&runtime, session.as_ref()),
+        "session should use TLS"
+    );
+}
+
+#[test]
+fn ssl_verify_ca_with_root_cert_connects() {
+    let runtime = test_runtime();
+    if !require_ssl_test_db() {
+        return;
+    }
+
+    let driver = PostgresDriver::new(runtime.clone());
+    let profile = ssl_profile(SslMode::VerifyCa, Some(ssl_root_cert_path()));
+    let session = runtime
+        .block_on(async { driver.connect(&profile, test_password()).await })
+        .expect("verify-ca with the generated CA should connect");
+
+    assert!(
+        query_tls_flag(&runtime, session.as_ref()),
+        "session should use TLS"
+    );
+}
+
+#[test]
+fn ssl_verify_full_with_root_cert_connects() {
+    let runtime = test_runtime();
+    if !require_ssl_test_db() {
+        return;
+    }
+
+    let driver = PostgresDriver::new(runtime.clone());
+    let profile = ssl_profile(SslMode::VerifyFull, Some(ssl_root_cert_path()));
+    runtime
+        .block_on(async { driver.connect(&profile, test_password()).await })
+        .expect("verify-full with the generated CA should connect (SAN covers 127.0.0.1)");
+}
+
+#[test]
+fn ssl_verify_full_without_root_cert_fails_with_ssl_error() {
+    let runtime = test_runtime();
+    if !require_ssl_test_db() {
+        return;
+    }
+
+    let driver = PostgresDriver::new(runtime.clone());
+    let profile = ssl_profile(SslMode::VerifyFull, None);
+    let result = runtime.block_on(async { driver.connect(&profile, test_password()).await });
+
+    let err = result
+        .err()
+        .expect("verify-full must reject the self-signed chain");
+    assert!(
+        matches!(err, ConnectionError::Ssl { .. }),
+        "expected Ssl error, got: {err:?}"
+    );
+}
+
+#[test]
+fn ssl_require_against_plain_server_fails_with_tls_error() {
+    let runtime = test_runtime();
+    if !require_test_db(&runtime) {
+        return;
+    }
+
+    let driver = PostgresDriver::new(runtime.clone());
+    let mut profile = test_profile();
+    profile.ssl_mode = SslMode::Require;
+    let result = runtime.block_on(async { driver.connect(&profile, test_password()).await });
+
+    match result
+        .err()
+        .expect("require must fail against a server without TLS")
+    {
+        ConnectionError::Ssl { reason } => assert!(
+            reason.contains("does not support TLS"),
+            "expected a 'does not support TLS' reason, got: {reason}"
+        ),
+        other => panic!("expected Ssl error, got: {other:?}"),
     }
 }

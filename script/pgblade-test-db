@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Manage a local PostgreSQL test database for PgBlade integration tests.
 # Connection: postgresql://pgblade_test:pgblade_test@127.0.0.1:15432/pgblade_test
+# TLS variant (start-ssl): same credentials on 127.0.0.1:15433, self-signed CA in target/pgblade-test-ssl/ca.crt
 
 set -euo pipefail
 
@@ -12,6 +13,11 @@ PG_DB="pgblade_test"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 SEED_FILE="$SCRIPT_DIR/pgblade-test-db-seed.sql"
 
+SSL_CONTAINER="pgblade-test-ssl"
+SSL_PORT="15433"
+SSL_DIR="$SCRIPT_DIR/../target/pgblade-test-ssl"
+SSL_CONTAINER_CERT_DIR="/etc/pgblade-ssl"
+
 usage() {
     cat <<USAGE
 Usage: script/pgblade-test-db <command>
@@ -22,6 +28,8 @@ Commands:
   reset   Drop and recreate the container, then seed
   stop    Stop the container
   psql    Open an interactive psql session in the container
+  start-ssl  Start (or create) the $SSL_CONTAINER container on 127.0.0.1:$SSL_PORT with TLS enabled
+  stop-ssl   Stop the $SSL_CONTAINER container
 USAGE
 }
 
@@ -35,14 +43,15 @@ container_running() {
 
 wait_until_ready() {
     # Probe over TCP: the image's temporary init server only listens on the unix socket.
+    local container="${1:-$CONTAINER}"
     local attempt
     for attempt in $(seq 1 30); do
-        if docker exec "$CONTAINER" pg_isready -h 127.0.0.1 -U "$PG_USER" >/dev/null 2>&1; then
+        if docker exec "$container" pg_isready -h 127.0.0.1 -U "$PG_USER" >/dev/null 2>&1; then
             return 0
         fi
         sleep 1
     done
-    echo "error: $CONTAINER did not become ready within 30 seconds" >&2
+    echo "error: $container did not become ready within 30 seconds" >&2
     return 1
 }
 
@@ -88,12 +97,88 @@ cmd_psql() {
     docker exec -it "$CONTAINER" psql -U "$PG_USER" -d "$PG_DB"
 }
 
+generate_ssl_certificates() {
+    if [[ -f "$SSL_DIR/ca.crt" && -f "$SSL_DIR/server.crt" && -f "$SSL_DIR/server.key" ]]; then
+        return 0
+    fi
+
+    mkdir -p "$SSL_DIR"
+    local ca_key="$SSL_DIR/ca.key"
+    local ca_cert="$SSL_DIR/ca.crt"
+    local server_key="$SSL_DIR/server.key"
+    local server_csr="$SSL_DIR/server.csr"
+    local server_cert="$SSL_DIR/server.crt"
+    local server_ext="$SSL_DIR/server.ext"
+
+    openssl req -x509 -newkey rsa:2048 -nodes -keyout "$ca_key" -out "$ca_cert" -days 3650 \
+        -subj "/CN=PgBlade Test CA" \
+        -addext "basicConstraints=critical,CA:TRUE" \
+        -addext "keyUsage=critical,keyCertSign,cRLSign" >/dev/null 2>&1
+
+    openssl req -newkey rsa:2048 -nodes -keyout "$server_key" -out "$server_csr" \
+        -subj "/CN=localhost" >/dev/null 2>&1
+
+    # Host-name checks need SAN entries for both the name and the IP the tests connect to.
+    printf '%s\n' \
+        "subjectAltName=DNS:localhost,IP:127.0.0.1" \
+        "basicConstraints=CA:FALSE" \
+        "keyUsage=digitalSignature,keyEncipherment" \
+        "extendedKeyUsage=serverAuth" >"$server_ext"
+
+    # macOS Security.framework rejects server certificates valid for more than 825 days.
+    openssl x509 -req -in "$server_csr" -CA "$ca_cert" -CAkey "$ca_key" -CAcreateserial \
+        -out "$server_cert" -days 397 -extfile "$server_ext" >/dev/null 2>&1
+
+    rm -f "$server_csr" "$server_ext" "$SSL_DIR/ca.srl"
+    chmod 600 "$ca_key" "$server_key"
+}
+
+cmd_start_ssl() {
+    if [[ -n "$(docker ps --filter "name=^${SSL_CONTAINER}\$" --format '{{.Names}}')" ]]; then
+        echo "$SSL_CONTAINER is already running"
+    elif [[ -n "$(docker ps -a --filter "name=^${SSL_CONTAINER}\$" --format '{{.Names}}')" ]]; then
+        docker start "$SSL_CONTAINER" >/dev/null
+    else
+        generate_ssl_certificates
+        # The server key must be owned by the postgres user, so copy the mounted files
+        # into a container-local directory and fix ownership before the server starts.
+        docker run -d --name "$SSL_CONTAINER" \
+            -p "127.0.0.1:${SSL_PORT}:5432" \
+            -e POSTGRES_USER="$PG_USER" \
+            -e POSTGRES_PASSWORD="$PG_USER" \
+            -e POSTGRES_DB="$PG_DB" \
+            -v "$SSL_DIR:/pgblade-ssl-src:ro" \
+            --entrypoint sh \
+            "$IMAGE" -c "
+                set -e
+                mkdir -p $SSL_CONTAINER_CERT_DIR
+                cp /pgblade-ssl-src/server.crt /pgblade-ssl-src/server.key $SSL_CONTAINER_CERT_DIR/
+                chown postgres:postgres $SSL_CONTAINER_CERT_DIR/server.crt $SSL_CONTAINER_CERT_DIR/server.key
+                chmod 600 $SSL_CONTAINER_CERT_DIR/server.key
+                exec docker-entrypoint.sh postgres \
+                    -c ssl=on \
+                    -c ssl_cert_file=$SSL_CONTAINER_CERT_DIR/server.crt \
+                    -c ssl_key_file=$SSL_CONTAINER_CERT_DIR/server.key
+            " >/dev/null
+    fi
+
+    wait_until_ready "$SSL_CONTAINER"
+    echo "$SSL_CONTAINER ready: postgresql://$PG_USER:$PG_USER@127.0.0.1:$SSL_PORT/$PG_DB (sslmode=require|verify-ca|verify-full, root cert: $SSL_DIR/ca.crt)"
+}
+
+cmd_stop_ssl() {
+    docker stop "$SSL_CONTAINER" >/dev/null
+    echo "$SSL_CONTAINER stopped"
+}
+
 case "${1:-}" in
     start) cmd_start ;;
     seed) cmd_seed ;;
     reset) cmd_reset ;;
     stop) cmd_stop ;;
     psql) cmd_psql ;;
+    start-ssl) cmd_start_ssl ;;
+    stop-ssl) cmd_stop_ssl ;;
     *)
         usage
         exit 1
