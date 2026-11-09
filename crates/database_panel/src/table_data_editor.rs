@@ -129,8 +129,8 @@ pub(crate) struct EditorSource {
     pub(crate) meta: TableMeta,
 }
 
-/// Builds the SELECT an editor runs. The user's filter and order are wrapped, so they cannot
-/// change the shape of the statement.
+/// Builds the SELECT an editor runs. The filter is user SQL spliced into WHERE on purpose, so
+/// it can express any predicate; parentheses keep it from merging with the clause around it.
 pub(crate) fn select_sql(qualified_table: &str, filter: &str, order: &str) -> String {
     let mut clauses = vec![format!("SELECT * FROM {qualified_table}")];
     let filter = filter.trim();

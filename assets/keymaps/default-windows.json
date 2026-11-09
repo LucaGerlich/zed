@@ -628,6 +628,9 @@
     "bindings": {
       "ctrl-shift-o": "outline::Toggle",
       "ctrl-g": "go_to_line::Toggle",
+      "ctrl-alt-x": "database_panel::ExplainAnalyze",
+      "ctrl-space": "database_panel::SqlComplete",
+      "ctrl-shift-alt-enter": "database_panel::ExecuteScript",
     },
   },
   {
@@ -700,6 +703,7 @@
       "ctrl-shift-b": "outline_panel::ToggleFocus",
       "ctrl-shift-g": "git_panel::ToggleFocus",
       "ctrl-shift-d": "debug_panel::ToggleFocus",
+      "ctrl-alt-shift-o": "database_panel::SearchDatabaseObjects",
       "ctrl-shift-/": "agent::ToggleFocus",
       "ctrl-k s": "workspace::SaveAll",
       "ctrl-k n": "encoding_selector::Toggle",
