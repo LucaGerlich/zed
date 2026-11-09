@@ -2449,6 +2449,31 @@ fn count_rows(runtime: &Arc<Runtime>, table: &str) -> usize {
 }
 
 #[test]
+fn discard_all_runs_outside_the_implicit_transaction_in_manual_mode() {
+    let runtime = test_runtime();
+    if !require_test_db(&runtime) {
+        return;
+    }
+    let session = manual_session(&runtime);
+
+    runtime.block_on(async {
+        session
+            .execute_user("DISCARD ALL", 500)
+            .await
+            .expect("DISCARD ALL should not be refused by an implicit BEGIN");
+    });
+
+    assert!(!session.in_transaction());
+    assert!(!session.transaction_aborted());
+    runtime.block_on(async {
+        session
+            .execute_user("SELECT 1", 500)
+            .await
+            .expect("the session should accept statements after DISCARD ALL");
+    });
+}
+
+#[test]
 fn manual_mode_rollback_discards_statements_of_the_open_transaction() {
     let runtime = test_runtime();
     if !require_test_db(&runtime) {

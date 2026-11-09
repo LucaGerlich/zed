@@ -295,15 +295,87 @@ pub fn non_transactional_command(sql: &str) -> Option<String> {
     let word = |index: usize| words.get(index).map(String::as_str);
     match word(0)? {
         "VACUUM" => Some("VACUUM".to_string()),
-        "ALTER" if word(1) == Some("SYSTEM") => Some("ALTER SYSTEM".to_string()),
+        "DISCARD" if word(1) == Some("ALL") => Some("DISCARD ALL".to_string()),
+        verb @ ("COMMIT" | "ROLLBACK") if word(1) == Some("PREPARED") => {
+            Some(format!("{verb} PREPARED"))
+        }
+        "ALTER" => alter_command(word(1), &significant_tokens(sql)),
         verb @ ("CREATE" | "DROP") => match word(1) {
-            Some(object @ ("DATABASE" | "TABLESPACE")) => Some(format!("{verb} {object}")),
+            Some(object @ ("DATABASE" | "TABLESPACE" | "SUBSCRIPTION")) => {
+                Some(format!("{verb} {object}"))
+            }
             _ if index_is_concurrent(&words) => Some(format!("{verb} INDEX CONCURRENTLY")),
             _ => None,
         },
+        "CLUSTER" => cluster_without_table(&significant_tokens(sql)),
         "REINDEX" => reindex_command(&significant_tokens(sql)),
         _ => None,
     }
+}
+
+fn alter_command(object: Option<&str>, tokens: &[Token]) -> Option<String> {
+    match object {
+        Some("SYSTEM") => Some("ALTER SYSTEM".to_string()),
+        Some("SUBSCRIPTION") if refreshes_publication_with_copy(tokens) => {
+            Some("ALTER SUBSCRIPTION REFRESH PUBLICATION".to_string())
+        }
+        _ if detaches_partition_concurrently(tokens) => {
+            Some("DETACH PARTITION CONCURRENTLY".to_string())
+        }
+        _ => None,
+    }
+}
+
+/// Position of the first `first second` word pair in the statement.
+fn word_pair_position(tokens: &[Token], first: &str, second: &str) -> Option<usize> {
+    tokens.windows(2).position(|pair| {
+        token_word(&pair[0]).as_deref() == Some(first)
+            && token_word(&pair[1]).as_deref() == Some(second)
+    })
+}
+
+/// `REFRESH PUBLICATION` copies data by default, so only an explicit `copy_data = false`
+/// makes it safe inside a transaction block.
+fn refreshes_publication_with_copy(tokens: &[Token]) -> bool {
+    if word_pair_position(tokens, "REFRESH", "PUBLICATION").is_none() {
+        return false;
+    }
+    let copy_data_value = tokens
+        .iter()
+        .position(|token| token_word(token).as_deref() == Some("COPY_DATA"))
+        .and_then(|position| match tokens.get(position + 1) {
+            Some(Token::Eq) => tokens.get(position + 2),
+            _ => None,
+        });
+    !option_is_disabled(copy_data_value)
+}
+
+/// `ALTER TABLE ... DETACH PARTITION ... CONCURRENTLY`; `FINALIZE` runs in a transaction.
+fn detaches_partition_concurrently(tokens: &[Token]) -> bool {
+    word_pair_position(tokens, "DETACH", "PARTITION").is_some_and(|position| {
+        tokens
+            .iter()
+            .skip(position)
+            .any(|token| token_word(token).as_deref() == Some("CONCURRENTLY"))
+    })
+}
+
+/// `CLUSTER` without a table re-clusters every table, which Postgres refuses in a transaction.
+/// The optional option list and `VERBOSE` may precede the (absent) table name.
+fn cluster_without_table(tokens: &[Token]) -> Option<String> {
+    let mut rest = tokens.get(1..).unwrap_or_default();
+    if matches!(rest.first(), Some(Token::LParen)) {
+        let closing = rest
+            .iter()
+            .position(|token| matches!(token, Token::RParen))?;
+        rest = rest.get(closing + 1..).unwrap_or_default();
+    }
+    if rest.first().and_then(token_word).as_deref() == Some("VERBOSE") {
+        rest = rest.get(1..).unwrap_or_default();
+    }
+    rest.iter()
+        .all(|token| matches!(token, Token::SemiColon))
+        .then(|| "CLUSTER".to_string())
 }
 
 /// `CREATE [UNIQUE] INDEX CONCURRENTLY` and `DROP INDEX CONCURRENTLY`: CONCURRENTLY directly
@@ -862,6 +934,52 @@ mod tests {
             non_transactional_command("DROP TABLESPACE ts").as_deref(),
             Some("DROP TABLESPACE")
         );
+    }
+
+    #[test]
+    fn session_and_replication_statements_are_refused_in_a_transaction_block() {
+        let cases = [
+            ("DISCARD ALL", Some("DISCARD ALL")),
+            ("discard all;", Some("DISCARD ALL")),
+            ("DISCARD TEMP", None),
+            ("COMMIT PREPARED 'gid'", Some("COMMIT PREPARED")),
+            ("ROLLBACK PREPARED 'gid'", Some("ROLLBACK PREPARED")),
+            ("ROLLBACK TO SAVEPOINT s", None),
+            (
+                "CREATE SUBSCRIPTION s CONNECTION 'host=x' PUBLICATION p",
+                Some("CREATE SUBSCRIPTION"),
+            ),
+            ("DROP SUBSCRIPTION s", Some("DROP SUBSCRIPTION")),
+            (
+                "ALTER SUBSCRIPTION s REFRESH PUBLICATION",
+                Some("ALTER SUBSCRIPTION REFRESH PUBLICATION"),
+            ),
+            (
+                "ALTER SUBSCRIPTION s REFRESH PUBLICATION WITH (copy_data = true)",
+                Some("ALTER SUBSCRIPTION REFRESH PUBLICATION"),
+            ),
+            (
+                "ALTER SUBSCRIPTION s REFRESH PUBLICATION WITH (copy_data = false)",
+                None,
+            ),
+            ("ALTER SUBSCRIPTION s SET PUBLICATION p", None),
+            ("CLUSTER", Some("CLUSTER")),
+            ("CLUSTER (VERBOSE)", Some("CLUSTER")),
+            ("CLUSTER VERBOSE;", Some("CLUSTER")),
+            ("CLUSTER t", None),
+            (
+                "ALTER TABLE parent DETACH PARTITION child CONCURRENTLY",
+                Some("DETACH PARTITION CONCURRENTLY"),
+            ),
+            ("ALTER TABLE parent DETACH PARTITION child FINALIZE", None),
+        ];
+        for (sql, expected) in cases {
+            assert_eq!(
+                non_transactional_command(sql).as_deref(),
+                expected,
+                "classification of {sql:?}"
+            );
+        }
     }
 
     #[test]
