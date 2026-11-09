@@ -10,7 +10,8 @@ use tokio_postgres::types::ToSql;
 use tokio_postgres::{CancelToken, Client, NoTls, Statement};
 
 use pgblade_core::classifier::{TransactionEffect, is_cursor_eligible, transaction_effect};
-use pgblade_core::driver::DatabaseSession;
+use pgblade_core::data_edit::PlannedStatement;
+use pgblade_core::driver::{ApplyError, ApplyErrorKind, DatabaseSession};
 use pgblade_core::error::QueryError;
 use pgblade_core::result::{CellValue, ExecutionOutcome, METADATA_ROW_CAP, ResultSet};
 use pgblade_core::sql_split::{leading_keyword, split_statements};
@@ -20,6 +21,9 @@ use crate::row_convert::{convert_row, extract_columns};
 
 const STREAMED_MAX_ROWS: usize = 10_000;
 const CURSOR_NAME: &str = "pgblade_cursor";
+const APPLY_SAVEPOINT_OPEN: &str = "SAVEPOINT pgblade_apply";
+const APPLY_SAVEPOINT_ROLLBACK: &str = "ROLLBACK TO SAVEPOINT pgblade_apply";
+const APPLY_SAVEPOINT_RELEASE: &str = "RELEASE SAVEPOINT pgblade_apply";
 
 type NoParams = Vec<&'static (dyn ToSql + Sync)>;
 
@@ -339,6 +343,138 @@ impl UserConnection {
         })
     }
 
+    /// Applies the batch in its own transaction, or in a savepoint when the user is
+    /// already inside one. The caller holds the user state lock.
+    async fn apply_changes(&self, statements: &[PlannedStatement]) -> Result<Vec<u64>, ApplyError> {
+        if statements.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let mut state = self.user_state.lock().await;
+        self.close_cursor_locked(&mut state, false)
+            .await
+            .map_err(|error| apply_error(0, "CLOSE", ApplyErrorKind::Query(error)))?;
+
+        if self.in_transaction.load(Ordering::SeqCst) {
+            self.apply_in_savepoint(statements).await
+        } else {
+            self.apply_in_transaction(statements).await
+        }
+    }
+
+    async fn apply_in_transaction(
+        &self,
+        statements: &[PlannedStatement],
+    ) -> Result<Vec<u64>, ApplyError> {
+        self.batch("BEGIN")
+            .await
+            .map_err(|error| apply_error(0, "BEGIN", ApplyErrorKind::Query(error)))?;
+        self.in_transaction.store(true, Ordering::SeqCst);
+
+        let affected = match self.run_apply_statements(statements).await {
+            Ok(affected) => affected,
+            Err(error) => {
+                self.rollback_apply_transaction().await;
+                return Err(error);
+            }
+        };
+
+        match self.batch("COMMIT").await {
+            Ok(()) => {
+                self.in_transaction.store(false, Ordering::SeqCst);
+                Ok(affected)
+            }
+            Err(error) => {
+                self.rollback_apply_transaction().await;
+                Err(apply_error(
+                    statements.len().saturating_sub(1),
+                    "COMMIT",
+                    ApplyErrorKind::Query(error),
+                ))
+            }
+        }
+    }
+
+    /// The transaction flag stays set when ROLLBACK fails, because the server may still
+    /// hold the transaction open.
+    async fn rollback_apply_transaction(&self) {
+        match self.batch("ROLLBACK").await {
+            Ok(()) => self.in_transaction.store(false, Ordering::SeqCst),
+            Err(error) => tracing::warn!(%error, "failed to roll back data edit transaction"),
+        }
+    }
+
+    async fn apply_in_savepoint(
+        &self,
+        statements: &[PlannedStatement],
+    ) -> Result<Vec<u64>, ApplyError> {
+        self.batch(APPLY_SAVEPOINT_OPEN)
+            .await
+            .map_err(|error| apply_error(0, APPLY_SAVEPOINT_OPEN, ApplyErrorKind::Query(error)))?;
+
+        let affected = match self.run_apply_statements(statements).await {
+            Ok(affected) => affected,
+            Err(error) => {
+                self.rollback_apply_savepoint().await;
+                return Err(error);
+            }
+        };
+
+        match self.batch(APPLY_SAVEPOINT_RELEASE).await {
+            Ok(()) => Ok(affected),
+            Err(error) => {
+                self.rollback_apply_savepoint().await;
+                Err(apply_error(
+                    statements.len().saturating_sub(1),
+                    APPLY_SAVEPOINT_RELEASE,
+                    ApplyErrorKind::Query(error),
+                ))
+            }
+        }
+    }
+
+    /// Rolls back to the apply savepoint and releases it, leaving the user's
+    /// transaction open and usable.
+    async fn rollback_apply_savepoint(&self) {
+        if let Err(error) = self.batch(APPLY_SAVEPOINT_ROLLBACK).await {
+            tracing::warn!(%error, "failed to roll back to data edit savepoint");
+            return;
+        }
+        if let Err(error) = self.batch(APPLY_SAVEPOINT_RELEASE).await {
+            tracing::warn!(%error, "failed to release data edit savepoint");
+        }
+    }
+
+    /// Runs the statements over the extended protocol, which rejects stacked statements.
+    async fn run_apply_statements(
+        &self,
+        statements: &[PlannedStatement],
+    ) -> Result<Vec<u64>, ApplyError> {
+        let mut affected_rows = Vec::with_capacity(statements.len());
+        for (statement_index, planned) in statements.iter().enumerate() {
+            let actual = self
+                .user
+                .execute(planned.sql.as_str(), &[])
+                .await
+                .map_err(|error| {
+                    apply_error(
+                        statement_index,
+                        &planned.sql,
+                        ApplyErrorKind::Query(map_query_error(error)),
+                    )
+                })?;
+            if let Some(expected) = planned.expected_rows.filter(|expected| *expected != actual) {
+                return Err(apply_error(
+                    statement_index,
+                    &planned.sql,
+                    ApplyErrorKind::RowCountMismatch { expected, actual },
+                ));
+            }
+            affected_rows.push(actual);
+        }
+        Ok(affected_rows)
+    }
+
     fn apply_transaction_effect(&self, effect: TransactionEffect, succeeded: bool) {
         match effect {
             TransactionEffect::Begin if succeeded => {
@@ -417,6 +553,27 @@ impl DatabaseSession for PostgresSession {
         let user = self.user.clone();
         self.run_on_runtime(async move { user.close_cursor().await })
             .await
+    }
+
+    async fn apply_changes(
+        &self,
+        statements: Vec<PlannedStatement>,
+    ) -> Result<Vec<u64>, ApplyError> {
+        let user = self.user.clone();
+        // A runtime task failure (panic or runtime shutdown) happens before the
+        // statement index is known, so the error reports no statement.
+        self.runtime
+            .spawn(async move { user.apply_changes(&statements).await })
+            .await
+            .map_err(|error| {
+                apply_error(
+                    0,
+                    "",
+                    ApplyErrorKind::Query(QueryError::Other {
+                        message: format!("runtime error: {error}"),
+                    }),
+                )
+            })?
     }
 
     fn in_transaction(&self) -> bool {
@@ -523,5 +680,13 @@ impl DatabaseSession for PostgresSession {
 
     async fn load_schema_tree(&self) -> Result<pgblade_core::schema::SchemaTree, QueryError> {
         crate::introspection::fetch_schema_tree(&self.metadata).await
+    }
+}
+
+fn apply_error(statement_index: usize, statement: &str, kind: ApplyErrorKind) -> ApplyError {
+    ApplyError {
+        statement_index,
+        statement: statement.to_string(),
+        kind,
     }
 }

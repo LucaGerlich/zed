@@ -4,7 +4,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use async_trait::async_trait;
 use futures::channel::oneshot;
 use gpui::{AppContext as _, Entity, TestAppContext};
-use pgblade_core::driver::DatabaseSession;
+use pgblade_core::data_edit::PlannedStatement;
+use pgblade_core::driver::{ApplyError, ApplyErrorKind, DatabaseSession};
 use pgblade_core::error::{PostgresErrorDetails, QueryError};
 use pgblade_core::result::{CellValue, ColumnMeta, ExecutionOutcome, ResultSet};
 use pgblade_core::schema::{
@@ -92,6 +93,19 @@ impl DatabaseSession for FakeSession {
             rows: vec![row(7)],
             total_rows: 1,
             truncated: sql.contains("capped"),
+        })
+    }
+
+    async fn apply_changes(
+        &self,
+        _statements: Vec<PlannedStatement>,
+    ) -> Result<Vec<u64>, ApplyError> {
+        Err(ApplyError {
+            statement_index: 0,
+            statement: String::new(),
+            kind: ApplyErrorKind::Query(QueryError::Other {
+                message: "not used by result panel tests".to_string(),
+            }),
         })
     }
 

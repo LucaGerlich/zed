@@ -13,7 +13,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use pgblade_core::connection::{ConnectionId, ConnectionProfile, Environment, SshConfig, SslMode};
-use pgblade_core::driver::{DatabaseDriver, DatabaseSession};
+use pgblade_core::data_edit::PlannedStatement;
+use pgblade_core::driver::{ApplyErrorKind, DatabaseDriver, DatabaseSession};
 use pgblade_core::error::{ConnectionError, PostgresErrorDetails, QueryError};
 use pgblade_core::result::{CellValue, ExecutionOutcome, ResultSet};
 use pgblade_postgres::PostgresDriver;
@@ -1514,4 +1515,277 @@ fn schema_tree_leaves_out_other_sessions_temporary_objects() {
             .all(|table| table.info.name != "pgblade_temp_probe")
     }));
     drop(owner);
+}
+
+// --- Transactional apply ---
+
+fn planned(sql: &str, expected_rows: Option<u64>) -> PlannedStatement {
+    PlannedStatement {
+        sql: sql.to_string(),
+        expected_rows,
+    }
+}
+
+async fn create_apply_table(session: &dyn DatabaseSession, table: &str) {
+    session
+        .execute_user(
+            &format!(
+                "CREATE TABLE {table} (a int NOT NULL, b int NOT NULL, v text, PRIMARY KEY (a, b))"
+            ),
+            500,
+        )
+        .await
+        .expect("create table");
+    session
+        .execute_user(
+            &format!("INSERT INTO {table} VALUES (1, 1, 'x'), (1, 2, 'y'), (2, 1, 'z')"),
+            500,
+        )
+        .await
+        .expect("seed table");
+}
+
+async fn drop_apply_table(session: &dyn DatabaseSession, table: &str) {
+    session
+        .execute_user(&format!("DROP TABLE {table}"), 500)
+        .await
+        .expect("drop table");
+}
+
+async fn apply_snapshot(session: &dyn DatabaseSession, table: &str) -> String {
+    let sql = format!(
+        "SELECT COALESCE(string_agg(concat(a, ':', b, '=', v), ',' ORDER BY a, b), '') FROM {table}"
+    );
+    let outcome = session
+        .execute_user(&sql, 500)
+        .await
+        .expect("snapshot should query");
+    match rows_of(outcome).0.first().and_then(|row| row.first()) {
+        Some(CellValue::Text(text)) => text.clone(),
+        other => panic!("expected text snapshot, got: {other:?}"),
+    }
+}
+
+#[test]
+fn apply_changes_commits_update_insert_and_delete() {
+    let runtime = test_runtime();
+    if !require_test_db(&runtime) {
+        return;
+    }
+    let session = connect_with(&runtime, &test_profile());
+    let table = unique_table("t_apply_commit");
+
+    runtime.block_on(async {
+        create_apply_table(&*session, &table).await;
+
+        let affected = session
+            .apply_changes(vec![
+                planned(
+                    &format!("UPDATE {table} SET v = 'u' WHERE a = 1 AND b = 1"),
+                    Some(1),
+                ),
+                planned(
+                    &format!("INSERT INTO {table} (a, b, v) VALUES (3, 3, 'new')"),
+                    None,
+                ),
+                planned(
+                    &format!("DELETE FROM {table} WHERE a = 2 AND b = 1"),
+                    Some(1),
+                ),
+            ])
+            .await
+            .expect("batch should apply");
+
+        assert_eq!(affected, vec![1, 1, 1]);
+        assert!(!session.in_transaction());
+        assert_eq!(
+            apply_snapshot(&*session, &table).await,
+            "1:1=u,1:2=y,3:3=new"
+        );
+        drop_apply_table(&*session, &table).await;
+    });
+}
+
+#[test]
+fn apply_changes_rolls_back_on_row_count_mismatch() {
+    let runtime = test_runtime();
+    if !require_test_db(&runtime) {
+        return;
+    }
+    let session = connect_with(&runtime, &test_profile());
+    let table = unique_table("t_apply_mismatch");
+
+    runtime.block_on(async {
+        create_apply_table(&*session, &table).await;
+
+        let error = session
+            .apply_changes(vec![
+                planned(
+                    &format!("UPDATE {table} SET v = 'u' WHERE a = 1 AND b = 1"),
+                    Some(1),
+                ),
+                planned(
+                    &format!("UPDATE {table} SET v = 'm' WHERE a = 9 AND b = 9"),
+                    Some(1),
+                ),
+            ])
+            .await
+            .expect_err("a zero-row UPDATE should fail the batch");
+
+        assert_eq!(error.statement_index, 1);
+        assert!(
+            matches!(
+                error.kind,
+                ApplyErrorKind::RowCountMismatch {
+                    expected: 1,
+                    actual: 0
+                }
+            ),
+            "got: {error:?}"
+        );
+        assert!(!session.in_transaction());
+        assert_eq!(apply_snapshot(&*session, &table).await, "1:1=x,1:2=y,2:1=z");
+        drop_apply_table(&*session, &table).await;
+    });
+}
+
+#[test]
+fn apply_changes_rolls_back_on_failing_insert() {
+    let runtime = test_runtime();
+    if !require_test_db(&runtime) {
+        return;
+    }
+    let session = connect_with(&runtime, &test_profile());
+    let table = unique_table("t_apply_constraint");
+
+    runtime.block_on(async {
+        create_apply_table(&*session, &table).await;
+
+        let error = session
+            .apply_changes(vec![
+                planned(
+                    &format!("UPDATE {table} SET v = 'u' WHERE a = 1 AND b = 1"),
+                    Some(1),
+                ),
+                planned(
+                    &format!("INSERT INTO {table} (a, b, v) VALUES (1, 2, 'dup')"),
+                    None,
+                ),
+                planned(
+                    &format!("DELETE FROM {table} WHERE a = 2 AND b = 1"),
+                    Some(1),
+                ),
+            ])
+            .await
+            .expect_err("duplicate primary key should fail the batch");
+
+        assert_eq!(error.statement_index, 1);
+        match &error.kind {
+            ApplyErrorKind::Query(QueryError::Postgres(details)) => {
+                assert_eq!(details.code, "23505");
+            }
+            other => panic!("expected unique violation, got: {other:?}"),
+        }
+        assert!(!session.in_transaction());
+        assert_eq!(apply_snapshot(&*session, &table).await, "1:1=x,1:2=y,2:1=z");
+        drop_apply_table(&*session, &table).await;
+    });
+}
+
+#[test]
+fn apply_changes_inside_user_transaction_uses_savepoint() {
+    let runtime = test_runtime();
+    if !require_test_db(&runtime) {
+        return;
+    }
+    let session = connect_with(&runtime, &test_profile());
+    let table = unique_table("t_apply_savepoint");
+
+    runtime.block_on(async {
+        create_apply_table(&*session, &table).await;
+        session.execute_user("BEGIN", 500).await.unwrap();
+
+        let affected = session
+            .apply_changes(vec![
+                planned(
+                    &format!("UPDATE {table} SET v = 'u' WHERE a = 1 AND b = 1"),
+                    Some(1),
+                ),
+                planned(
+                    &format!("INSERT INTO {table} (a, b, v) VALUES (3, 3, 'new')"),
+                    None,
+                ),
+            ])
+            .await
+            .expect("batch should apply inside the user transaction");
+        assert_eq!(affected, vec![1, 1]);
+        assert!(session.in_transaction());
+
+        let failed = session
+            .apply_changes(vec![
+                planned(
+                    &format!("UPDATE {table} SET v = 'w' WHERE a = 1 AND b = 2"),
+                    Some(1),
+                ),
+                planned(
+                    &format!("UPDATE {table} SET v = 'm' WHERE a = 9 AND b = 9"),
+                    Some(1),
+                ),
+            ])
+            .await
+            .expect_err("zero-row UPDATE should fail the batch");
+        assert_eq!(failed.statement_index, 1);
+        assert!(session.in_transaction());
+        assert_eq!(
+            apply_snapshot(&*session, &table).await,
+            "1:1=u,1:2=y,2:1=z,3:3=new"
+        );
+
+        let next = session.execute_user("SELECT 1", 500).await.unwrap();
+        assert_eq!(integers(&rows_of(next).0), vec![1]);
+
+        session.execute_user("ROLLBACK", 500).await.unwrap();
+        assert!(!session.in_transaction());
+        assert_eq!(apply_snapshot(&*session, &table).await, "1:1=x,1:2=y,2:1=z");
+        drop_apply_table(&*session, &table).await;
+    });
+}
+
+#[test]
+fn apply_changes_cancel_applies_nothing() {
+    let runtime = test_runtime();
+    if !require_test_db(&runtime) {
+        return;
+    }
+    let session = connect_with(&runtime, &test_profile());
+    let table = unique_table("t_apply_cancel");
+
+    runtime.block_on(async {
+        create_apply_table(&*session, &table).await;
+
+        let running = session.clone();
+        let statements = vec![
+            planned(
+                &format!("UPDATE {table} SET v = 'u' WHERE a = 1 AND b = 1"),
+                Some(1),
+            ),
+            planned("SELECT pg_sleep(10)", None),
+        ];
+        let apply = tokio::spawn(async move { running.apply_changes(statements).await });
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        session.cancel().await.unwrap();
+
+        let result = tokio::time::timeout(std::time::Duration::from_secs(3), apply)
+            .await
+            .expect("cancel should finish the batch within 3s")
+            .unwrap();
+        let error = result.expect_err("batch should be cancelled");
+        assert!(
+            matches!(error.kind, ApplyErrorKind::Query(QueryError::Cancelled)),
+            "got: {error:?}"
+        );
+        assert!(!session.in_transaction());
+        assert_eq!(apply_snapshot(&*session, &table).await, "1:1=x,1:2=y,2:1=z");
+        drop_apply_table(&*session, &table).await;
+    });
 }

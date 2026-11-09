@@ -1,6 +1,7 @@
 use async_trait::async_trait;
 
 use crate::connection::ConnectionProfile;
+use crate::data_edit::PlannedStatement;
 use crate::error::{ConnectionError, QueryError};
 use crate::result::{ExecutionOutcome, ResultSet};
 use crate::schema::{
@@ -24,6 +25,26 @@ pub trait DatabaseDriver: Send + Sync + 'static {
     ) -> Result<Box<dyn DatabaseSession>, ConnectionError>;
 }
 
+/// A failed `apply_changes` batch. `statement_index` points at the statement that failed.
+/// Failures of the surrounding BEGIN/SAVEPOINT or COMMIT/RELEASE report that control
+/// statement in `statement` (index 0 for opening, the last index for committing).
+#[derive(Debug, Clone, thiserror::Error)]
+#[error("statement {} failed: {kind}", statement_index + 1)]
+pub struct ApplyError {
+    pub statement_index: usize,
+    pub statement: String,
+    pub kind: ApplyErrorKind,
+}
+
+#[derive(Debug, Clone, thiserror::Error)]
+pub enum ApplyErrorKind {
+    #[error("{0}")]
+    Query(QueryError),
+
+    #[error("expected {expected} affected row(s) but {actual} were affected")]
+    RowCountMismatch { expected: u64, actual: u64 },
+}
+
 /// A live session with a database.
 ///
 /// Owns the connection resources and provides query execution.
@@ -41,6 +62,18 @@ pub trait DatabaseSession: Send + Sync {
         sql: &str,
         page_size: usize,
     ) -> Result<ExecutionOutcome, QueryError>;
+
+    /// Apply planned edit statements on the user connection, in one transaction.
+    ///
+    /// Outside an explicit user transaction the statements run inside their own
+    /// `BEGIN`/`COMMIT`. Inside one, they run inside a savepoint so the user's
+    /// transaction stays open. Any failure, including an UPDATE or DELETE that does
+    /// not affect exactly `expected_rows`, undoes every statement of the batch.
+    /// Returns the affected row count of each statement.
+    async fn apply_changes(
+        &self,
+        statements: Vec<PlannedStatement>,
+    ) -> Result<Vec<u64>, ApplyError>;
 
     /// Fetch the next page of the open result cursor.
     async fn fetch_more(&self, page_size: usize) -> Result<ExecutionOutcome, QueryError>;
