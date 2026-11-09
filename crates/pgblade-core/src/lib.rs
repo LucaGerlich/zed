@@ -9,5 +9,6 @@ pub mod result;
 pub mod safety;
 pub mod schema;
 pub mod security;
+pub mod sql_split;
 pub mod ssh;
 pub mod storage;
