@@ -3227,7 +3227,7 @@ impl ConnectionPanel {
 
     /// Shows the source of one overload. The identity arguments select it, because overloads
     /// share a name.
-    fn show_function_source(
+    pub(crate) fn show_function_source(
         &self,
         connection_id: ConnectionId,
         func_name: &str,
@@ -3280,7 +3280,7 @@ impl ConnectionPanel {
 
     /// Sequence DDL is read from the connection's own catalog, so it works for any open
     /// connection, not only the active one.
-    fn show_sequence_ddl(
+    pub(crate) fn show_sequence_ddl(
         &self,
         connection_id: ConnectionId,
         schema: &str,

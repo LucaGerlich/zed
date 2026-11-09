@@ -1,12 +1,14 @@
+mod resolve;
 mod scope;
 #[cfg(test)]
 mod tests;
 
 use std::collections::HashSet;
 
+pub use resolve::{Resolution, resolve_object_at};
 pub use scope::{RelationRef, Scope, scope_at};
 
-use crate::schema::{FunctionInfo, SchemaEntry, SchemaTree, TableEntry};
+use crate::schema::{FunctionInfo, SchemaEntry, SchemaTree, SequenceInfo, TableEntry};
 use crate::sql_quote::identifier_for_insertion;
 use crate::sql_split::{LexKind, LexToken};
 use scope::{CLAUSE_WORDS, Statement, build_scope, clamp_offset, window_at};
@@ -276,6 +278,71 @@ impl<'a> Catalog<'a> {
                 .find_map(|entry| relation_in(entry, name)),
         }
     }
+}
+
+/// Finds a relation by name, using the same lookup order as completion.
+pub fn find_relation<'a>(
+    tree: &'a SchemaTree,
+    schema: Option<&str>,
+    name: &str,
+) -> Option<&'a TableEntry> {
+    Catalog {
+        schemas: &tree.schemas,
+    }
+    .find_relation(schema, name)
+}
+
+/// A named object of any kind that a lookup found in one schema.
+pub enum ObjectMatch<'a> {
+    Relation {
+        table: &'a TableEntry,
+    },
+    Functions {
+        schema: &'a str,
+        functions: Vec<&'a FunctionInfo>,
+    },
+    Sequence {
+        sequence: &'a SequenceInfo,
+    },
+}
+
+/// Finds the first schema, in completion's lookup order, that holds an object with this name.
+/// Within a schema a relation wins over a function, and a function over a sequence.
+pub fn find_object<'a>(
+    tree: &'a SchemaTree,
+    schema: Option<&str>,
+    name: &str,
+) -> Option<ObjectMatch<'a>> {
+    let catalog = Catalog {
+        schemas: &tree.schemas,
+    };
+    let entries = match schema {
+        Some(schema_name) => catalog.schema_named(schema_name).into_iter().collect(),
+        None => catalog.unqualified(),
+    };
+    entries.into_iter().find_map(|entry| object_in(entry, name))
+}
+
+fn object_in<'a>(entry: &'a SchemaEntry, name: &str) -> Option<ObjectMatch<'a>> {
+    if let Some(table) = relation_in(entry, name) {
+        return Some(ObjectMatch::Relation { table });
+    }
+    let functions: Vec<&FunctionInfo> = entry
+        .functions
+        .iter()
+        .filter(|function| function.name == name)
+        .collect();
+    if !functions.is_empty() {
+        return Some(ObjectMatch::Functions {
+            schema: &entry.info.name,
+            functions,
+        });
+    }
+    entry
+        .sequences
+        .iter()
+        .find(|sequence| sequence.name == name)
+        .map(|sequence| ObjectMatch::Sequence { sequence })
 }
 
 fn relation_in<'a>(entry: &'a SchemaEntry, name: &str) -> Option<&'a TableEntry> {

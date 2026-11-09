@@ -10,6 +10,7 @@ mod derived_connection;
 mod editor_binding;
 mod error_highlight;
 mod export;
+mod go_to_object;
 mod navigator_key;
 mod object_search;
 mod result_panel;
@@ -62,6 +63,7 @@ actions!(
         KillBackend,
         SearchObjects,
         SearchDatabaseObjects,
+        GoToDatabaseObject,
         DatabaseInfo,
         TableSizes,
         SlowQueries,
@@ -278,6 +280,10 @@ pub fn init(cx: &mut App) {
             // Register the SearchDatabaseObjects action on the workspace
             workspace.register_action(|workspace, _: &SearchDatabaseObjects, window, cx| {
                 object_search::open(workspace, window, cx);
+            });
+
+            workspace.register_action(|workspace, _: &GoToDatabaseObject, window, cx| {
+                go_to_object::go_to_object_action(workspace, window, cx);
             });
 
             // Register the DatabaseInfo action on the workspace
@@ -1159,6 +1165,7 @@ fn execute_query_action(
 
 /// What an action run from an editor executes against.
 struct EditorTarget {
+    connection_id: ConnectionId,
     session: Arc<dyn DatabaseSession>,
     runtime: Arc<Runtime>,
     environment: Environment,
@@ -1187,6 +1194,7 @@ fn resolve_editor_target(
         return Err("The bound connection is not open.".to_string());
     };
     Ok(EditorTarget {
+        connection_id,
         session,
         runtime: panel.runtime(),
         environment: panel
@@ -1508,8 +1516,25 @@ fn view_history_action(
     }
 }
 
-/// Execute a system query (not from user editor) and display results in the ResultPanel.
-/// `title` names the action in the result tab label.
+/// Which connection a system query runs on. An editor's query runs on the editor's binding;
+/// a navigator action runs on the navigator's active connection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SystemQueryRoute {
+    EditorBinding,
+    NavigatorActive,
+}
+
+fn system_query_route(active_item_is_editor: bool) -> SystemQueryRoute {
+    if active_item_is_editor {
+        SystemQueryRoute::EditorBinding
+    } else {
+        SystemQueryRoute::NavigatorActive
+    }
+}
+
+/// Runs a system query and displays the result in the ResultPanel. `title` names the action in
+/// the result tab label. When the workspace's active item is an editor, the query runs on that
+/// editor's connection, so an editor command never reaches a different database.
 fn execute_system_query(
     workspace: &mut Workspace,
     title: &str,
@@ -1517,6 +1542,15 @@ fn execute_system_query(
     window: &mut Window,
     cx: &mut Context<Workspace>,
 ) {
+    let editor = workspace
+        .active_item(cx)
+        .and_then(|item| item.act_as::<Editor>(cx));
+    if let (SystemQueryRoute::EditorBinding, Some(editor)) =
+        (system_query_route(editor.is_some()), editor)
+    {
+        run_system_query_on_editor(workspace, &editor, title, sql, window, cx);
+        return;
+    }
     let Some(conn_panel) = workspace.panel::<ConnectionPanel>(cx) else {
         return;
     };
@@ -1530,6 +1564,43 @@ fn execute_system_query(
         .active_connection_id()
         .map(|id| metadata_result_label(title, &panel.connection_name(id)));
     run_metadata_on(workspace, session, runtime, label, sql, window, cx);
+}
+
+/// Runs a system query on the connection bound to `editor`, connecting it first when needed.
+fn run_system_query_on_editor(
+    workspace: &mut Workspace,
+    editor: &Entity<Editor>,
+    title: &str,
+    sql: &str,
+    window: &mut Window,
+    cx: &mut Context<Workspace>,
+) {
+    let rerun_title = title.to_string();
+    let rerun_sql = sql.to_string();
+    let target = resolve_editor_target(
+        workspace,
+        Some(editor),
+        move |workspace, window, cx| {
+            execute_system_query(workspace, &rerun_title, &rerun_sql, window, cx)
+        },
+        window,
+        cx,
+    );
+    match target {
+        Ok(target) => {
+            let label = metadata_result_label(title, &target.connection_name);
+            run_metadata_on(
+                workspace,
+                target.session,
+                target.runtime,
+                Some(label),
+                sql,
+                window,
+                cx,
+            );
+        }
+        Err(message) => show_result_message(workspace, &message, window, cx),
+    }
 }
 
 /// Search database objects (tables, columns, functions) matching the selected text.
@@ -5372,6 +5443,12 @@ fn partition_template_action(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn editor_items_route_system_queries_to_their_binding() {
+        assert_eq!(system_query_route(true), SystemQueryRoute::EditorBinding);
+        assert_eq!(system_query_route(false), SystemQueryRoute::NavigatorActive);
+    }
 
     #[test]
     fn metadata_result_label_names_the_action_and_connection() {
