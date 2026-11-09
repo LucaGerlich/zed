@@ -349,11 +349,12 @@ impl UserConnection {
         if statements.is_empty() {
             return Ok(Vec::new());
         }
+        validate_apply_statements(statements)?;
 
         let mut state = self.user_state.lock().await;
-        self.close_cursor_locked(&mut state, false)
-            .await
-            .map_err(|error| apply_error(0, "CLOSE", ApplyErrorKind::Query(error)))?;
+        // Never fails: a non-strict close only logs. The server side of the cursor is
+        // cleaned up by the rollback paths below.
+        self.close_cursor_locked(&mut state, false).await.ok();
 
         if self.in_transaction.load(Ordering::SeqCst) {
             self.apply_in_savepoint(statements).await
@@ -368,15 +369,12 @@ impl UserConnection {
     ) -> Result<Vec<u64>, ApplyError> {
         self.batch("BEGIN")
             .await
-            .map_err(|error| apply_error(0, "BEGIN", ApplyErrorKind::Query(error)))?;
+            .map_err(|error| control_error("BEGIN", ApplyErrorKind::Query(error)))?;
         self.in_transaction.store(true, Ordering::SeqCst);
 
         let affected = match self.run_apply_statements(statements).await {
             Ok(affected) => affected,
-            Err(error) => {
-                self.rollback_apply_transaction().await;
-                return Err(error);
-            }
+            Err(error) => return Err(self.rollback_apply_transaction(error).await),
         };
 
         match self.batch("COMMIT").await {
@@ -384,23 +382,22 @@ impl UserConnection {
                 self.in_transaction.store(false, Ordering::SeqCst);
                 Ok(affected)
             }
-            Err(error) => {
-                self.rollback_apply_transaction().await;
-                Err(apply_error(
-                    statements.len().saturating_sub(1),
-                    "COMMIT",
-                    ApplyErrorKind::Query(error),
-                ))
-            }
+            Err(error) => Err(self
+                .rollback_apply_transaction(control_error("COMMIT", ApplyErrorKind::Query(error)))
+                .await),
         }
     }
 
-    /// The transaction flag stays set when ROLLBACK fails, because the server may still
-    /// hold the transaction open.
-    async fn rollback_apply_transaction(&self) {
+    /// Returns `error`, with the rollback failure attached when ROLLBACK fails. The
+    /// transaction flag stays set in that case, because the server may still hold the
+    /// transaction open.
+    async fn rollback_apply_transaction(&self, error: ApplyError) -> ApplyError {
         match self.batch("ROLLBACK").await {
-            Ok(()) => self.in_transaction.store(false, Ordering::SeqCst),
-            Err(error) => tracing::warn!(%error, "failed to roll back data edit transaction"),
+            Ok(()) => {
+                self.in_transaction.store(false, Ordering::SeqCst);
+                error
+            }
+            Err(rollback_error) => error.with_rollback_failure(rollback_error),
         }
     }
 
@@ -410,38 +407,35 @@ impl UserConnection {
     ) -> Result<Vec<u64>, ApplyError> {
         self.batch(APPLY_SAVEPOINT_OPEN)
             .await
-            .map_err(|error| apply_error(0, APPLY_SAVEPOINT_OPEN, ApplyErrorKind::Query(error)))?;
+            .map_err(|error| control_error(APPLY_SAVEPOINT_OPEN, ApplyErrorKind::Query(error)))?;
 
         let affected = match self.run_apply_statements(statements).await {
             Ok(affected) => affected,
-            Err(error) => {
-                self.rollback_apply_savepoint().await;
-                return Err(error);
-            }
+            Err(error) => return Err(self.rollback_apply_savepoint(error).await),
         };
 
         match self.batch(APPLY_SAVEPOINT_RELEASE).await {
             Ok(()) => Ok(affected),
-            Err(error) => {
-                self.rollback_apply_savepoint().await;
-                Err(apply_error(
-                    statements.len().saturating_sub(1),
+            Err(error) => Err(self
+                .rollback_apply_savepoint(control_error(
                     APPLY_SAVEPOINT_RELEASE,
                     ApplyErrorKind::Query(error),
                 ))
-            }
+                .await),
         }
     }
 
-    /// Rolls back to the apply savepoint and releases it, leaving the user's
-    /// transaction open and usable.
-    async fn rollback_apply_savepoint(&self) {
-        if let Err(error) = self.batch(APPLY_SAVEPOINT_ROLLBACK).await {
-            tracing::warn!(%error, "failed to roll back to data edit savepoint");
-            return;
-        }
-        if let Err(error) = self.batch(APPLY_SAVEPOINT_RELEASE).await {
-            tracing::warn!(%error, "failed to release data edit savepoint");
+    /// Rolls back to the apply savepoint and releases it, leaving the user's transaction
+    /// usable. If that fails, the user's transaction may stay aborted, which the
+    /// returned error reports.
+    async fn rollback_apply_savepoint(&self, error: ApplyError) -> ApplyError {
+        let rollback = match self.batch(APPLY_SAVEPOINT_ROLLBACK).await {
+            Ok(()) => self.batch(APPLY_SAVEPOINT_RELEASE).await,
+            Err(rollback_error) => Err(rollback_error),
+        };
+        match rollback {
+            Ok(()) => error,
+            Err(rollback_error) => error.with_rollback_failure(rollback_error),
         }
     }
 
@@ -457,14 +451,14 @@ impl UserConnection {
                 .execute(planned.sql.as_str(), &[])
                 .await
                 .map_err(|error| {
-                    apply_error(
+                    statement_error(
                         statement_index,
                         &planned.sql,
                         ApplyErrorKind::Query(map_query_error(error)),
                     )
                 })?;
             if let Some(expected) = planned.expected_rows.filter(|expected| *expected != actual) {
-                return Err(apply_error(
+                return Err(statement_error(
                     statement_index,
                     &planned.sql,
                     ApplyErrorKind::RowCountMismatch { expected, actual },
@@ -560,15 +554,14 @@ impl DatabaseSession for PostgresSession {
         statements: Vec<PlannedStatement>,
     ) -> Result<Vec<u64>, ApplyError> {
         let user = self.user.clone();
-        // A runtime task failure (panic or runtime shutdown) happens before the
-        // statement index is known, so the error reports no statement.
+        // A runtime task failure (panic or runtime shutdown) leaves the transaction state
+        // unknown, so it is reported as a transaction-level error.
         self.runtime
             .spawn(async move { user.apply_changes(&statements).await })
             .await
             .map_err(|error| {
-                apply_error(
-                    0,
-                    "",
+                control_error(
+                    "runtime task",
                     ApplyErrorKind::Query(QueryError::Other {
                         message: format!("runtime error: {error}"),
                     }),
@@ -683,10 +676,36 @@ impl DatabaseSession for PostgresSession {
     }
 }
 
-fn apply_error(statement_index: usize, statement: &str, kind: ApplyErrorKind) -> ApplyError {
+fn statement_error(statement_index: usize, statement: &str, kind: ApplyErrorKind) -> ApplyError {
     ApplyError {
-        statement_index,
+        statement_index: Some(statement_index),
         statement: statement.to_string(),
         kind,
     }
+}
+
+fn control_error(statement: &str, kind: ApplyErrorKind) -> ApplyError {
+    ApplyError {
+        statement_index: None,
+        statement: statement.to_string(),
+        kind,
+    }
+}
+
+/// Only edit statements may run through `apply_changes`; a planner bug must not reach
+/// the server in a transaction.
+fn validate_apply_statements(statements: &[PlannedStatement]) -> Result<(), ApplyError> {
+    for (statement_index, planned) in statements.iter().enumerate() {
+        match leading_keyword(&planned.sql).as_deref() {
+            Some("INSERT" | "UPDATE" | "DELETE") => {}
+            _ => {
+                return Err(statement_error(
+                    statement_index,
+                    &planned.sql,
+                    ApplyErrorKind::UnsupportedStatement,
+                ));
+            }
+        }
+    }
+    Ok(())
 }

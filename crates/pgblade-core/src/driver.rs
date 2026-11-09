@@ -25,16 +25,45 @@ pub trait DatabaseDriver: Send + Sync + 'static {
     ) -> Result<Box<dyn DatabaseSession>, ConnectionError>;
 }
 
-/// A failed `apply_changes` batch. `statement_index` points at the statement that failed.
-/// Failures of the surrounding BEGIN/SAVEPOINT or COMMIT/RELEASE report that control
-/// statement in `statement` (index 0 for opening, the last index for committing).
-#[derive(Debug, Clone, thiserror::Error)]
-#[error("statement {} failed: {kind}", statement_index + 1)]
+/// A failed `apply_changes` batch. `statement_index` points at the failing edit statement.
+/// `None` means a transaction control statement (BEGIN, SAVEPOINT, COMMIT, RELEASE or the
+/// rollback paths) failed, and `statement` holds that control SQL.
+#[derive(Debug, Clone)]
 pub struct ApplyError {
-    pub statement_index: usize,
+    pub statement_index: Option<usize>,
     pub statement: String,
     pub kind: ApplyErrorKind,
 }
+
+impl ApplyError {
+    /// Keeps the original failure and records that rolling it back also failed, so the
+    /// caller knows the transaction state is uncertain.
+    pub fn with_rollback_failure(self, rollback: QueryError) -> Self {
+        Self {
+            statement_index: self.statement_index,
+            statement: self.statement,
+            kind: ApplyErrorKind::RollbackFailed {
+                cause: Box::new(self.kind),
+                rollback,
+            },
+        }
+    }
+}
+
+impl std::fmt::Display for ApplyError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self.statement_index {
+            Some(index) => write!(formatter, "statement {} failed: {}", index + 1, self.kind),
+            None => write!(
+                formatter,
+                "starting or finishing the transaction failed ({}): {}",
+                self.statement, self.kind
+            ),
+        }
+    }
+}
+
+impl std::error::Error for ApplyError {}
 
 #[derive(Debug, Clone, thiserror::Error)]
 pub enum ApplyErrorKind {
@@ -43,6 +72,18 @@ pub enum ApplyErrorKind {
 
     #[error("expected {expected} affected row(s) but {actual} were affected")]
     RowCountMismatch { expected: u64, actual: u64 },
+
+    #[error("only INSERT, UPDATE and DELETE can be applied")]
+    UnsupportedStatement,
+
+    #[error(
+        "changes were not applied, and rolling back also failed ({rollback}); \
+         the transaction state is uncertain. Original error: {cause}"
+    )]
+    RollbackFailed {
+        cause: Box<ApplyErrorKind>,
+        rollback: QueryError,
+    },
 }
 
 /// A live session with a database.

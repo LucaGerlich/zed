@@ -1526,6 +1526,34 @@ fn planned(sql: &str, expected_rows: Option<u64>) -> PlannedStatement {
     }
 }
 
+/// Drops its table when the test ends, including when an assertion panics. It drops through
+/// a fresh connection, so a user transaction left open by the test cannot block the drop.
+struct ScratchTable {
+    runtime: Arc<Runtime>,
+    name: String,
+}
+
+impl Drop for ScratchTable {
+    fn drop(&mut self) {
+        let driver = PostgresDriver::new(self.runtime.clone());
+        let sql = format!("DROP TABLE IF EXISTS {}", self.name);
+        let result: Result<(), String> = self.runtime.block_on(async {
+            let session = driver
+                .connect(&test_profile(), test_password())
+                .await
+                .map_err(|error| format!("{error:?}"))?;
+            session
+                .execute_user(&sql, 500)
+                .await
+                .map(|_| ())
+                .map_err(|error| format!("{error:?}"))
+        });
+        if let Err(message) = result {
+            eprintln!("failed to drop scratch table {}: {message}", self.name);
+        }
+    }
+}
+
 async fn create_apply_table(session: &dyn DatabaseSession, table: &str) {
     session
         .execute_user(
@@ -1545,13 +1573,6 @@ async fn create_apply_table(session: &dyn DatabaseSession, table: &str) {
         .expect("seed table");
 }
 
-async fn drop_apply_table(session: &dyn DatabaseSession, table: &str) {
-    session
-        .execute_user(&format!("DROP TABLE {table}"), 500)
-        .await
-        .expect("drop table");
-}
-
 async fn apply_snapshot(session: &dyn DatabaseSession, table: &str) -> String {
     let sql = format!(
         "SELECT COALESCE(string_agg(concat(a, ':', b, '=', v), ',' ORDER BY a, b), '') FROM {table}"
@@ -1566,14 +1587,57 @@ async fn apply_snapshot(session: &dyn DatabaseSession, table: &str) -> String {
     }
 }
 
+/// Polls the observer until the sleeping UPDATE of `table` shows up, and returns its backend
+/// pid. Matches on the table name, because other tests run `pg_sleep` in parallel.
+async fn wait_for_sleeping_update(observer: &dyn DatabaseSession, table: &str) -> i32 {
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let result = observer
+            .execute(&format!(
+                "SELECT pid::text FROM pg_stat_activity \
+                     WHERE state = 'active' AND position('{table}' IN query) > 0 \
+                     AND pid <> pg_backend_pid()"
+            ))
+            .await
+            .expect("pg_stat_activity should query");
+        if let Some(CellValue::Text(pid)) = result.rows.first().and_then(|row| row.first()) {
+            return pid.parse().expect("pid should be an integer");
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "pg_sleep never became active"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+fn sleeping_and_updating_batch(table: &str) -> Vec<PlannedStatement> {
+    vec![
+        planned(
+            &format!("UPDATE {table} SET v = 'u' WHERE a = 1 AND b = 1"),
+            Some(1),
+        ),
+        planned(
+            &format!(
+                "UPDATE {table} SET v = 's' WHERE a = 2 AND b = 1 AND EXISTS (SELECT 1 FROM pg_sleep(10))"
+            ),
+            Some(1),
+        ),
+    ]
+}
+
 #[test]
 fn apply_changes_commits_update_insert_and_delete() {
     let runtime = test_runtime();
     if !require_test_db(&runtime) {
         return;
     }
-    let session = connect_with(&runtime, &test_profile());
     let table = unique_table("t_apply_commit");
+    let _scratch = ScratchTable {
+        runtime: runtime.clone(),
+        name: table.clone(),
+    };
+    let session = connect_with(&runtime, &test_profile());
 
     runtime.block_on(async {
         create_apply_table(&*session, &table).await;
@@ -1602,7 +1666,6 @@ fn apply_changes_commits_update_insert_and_delete() {
             apply_snapshot(&*session, &table).await,
             "1:1=u,1:2=y,3:3=new"
         );
-        drop_apply_table(&*session, &table).await;
     });
 }
 
@@ -1612,8 +1675,12 @@ fn apply_changes_rolls_back_on_row_count_mismatch() {
     if !require_test_db(&runtime) {
         return;
     }
-    let session = connect_with(&runtime, &test_profile());
     let table = unique_table("t_apply_mismatch");
+    let _scratch = ScratchTable {
+        runtime: runtime.clone(),
+        name: table.clone(),
+    };
+    let session = connect_with(&runtime, &test_profile());
 
     runtime.block_on(async {
         create_apply_table(&*session, &table).await;
@@ -1632,7 +1699,7 @@ fn apply_changes_rolls_back_on_row_count_mismatch() {
             .await
             .expect_err("a zero-row UPDATE should fail the batch");
 
-        assert_eq!(error.statement_index, 1);
+        assert_eq!(error.statement_index, Some(1));
         assert!(
             matches!(
                 error.kind,
@@ -1645,7 +1712,6 @@ fn apply_changes_rolls_back_on_row_count_mismatch() {
         );
         assert!(!session.in_transaction());
         assert_eq!(apply_snapshot(&*session, &table).await, "1:1=x,1:2=y,2:1=z");
-        drop_apply_table(&*session, &table).await;
     });
 }
 
@@ -1655,8 +1721,12 @@ fn apply_changes_rolls_back_on_failing_insert() {
     if !require_test_db(&runtime) {
         return;
     }
-    let session = connect_with(&runtime, &test_profile());
     let table = unique_table("t_apply_constraint");
+    let _scratch = ScratchTable {
+        runtime: runtime.clone(),
+        name: table.clone(),
+    };
+    let session = connect_with(&runtime, &test_profile());
 
     runtime.block_on(async {
         create_apply_table(&*session, &table).await;
@@ -1679,7 +1749,7 @@ fn apply_changes_rolls_back_on_failing_insert() {
             .await
             .expect_err("duplicate primary key should fail the batch");
 
-        assert_eq!(error.statement_index, 1);
+        assert_eq!(error.statement_index, Some(1));
         match &error.kind {
             ApplyErrorKind::Query(QueryError::Postgres(details)) => {
                 assert_eq!(details.code, "23505");
@@ -1688,7 +1758,43 @@ fn apply_changes_rolls_back_on_failing_insert() {
         }
         assert!(!session.in_transaction());
         assert_eq!(apply_snapshot(&*session, &table).await, "1:1=x,1:2=y,2:1=z");
-        drop_apply_table(&*session, &table).await;
+    });
+}
+
+#[test]
+fn apply_changes_rejects_non_edit_statements_before_starting() {
+    let runtime = test_runtime();
+    if !require_test_db(&runtime) {
+        return;
+    }
+    let table = unique_table("t_apply_guard");
+    let _scratch = ScratchTable {
+        runtime: runtime.clone(),
+        name: table.clone(),
+    };
+    let session = connect_with(&runtime, &test_profile());
+
+    runtime.block_on(async {
+        create_apply_table(&*session, &table).await;
+
+        let error = session
+            .apply_changes(vec![
+                planned(
+                    &format!("UPDATE {table} SET v = 'u' WHERE a = 1 AND b = 1"),
+                    Some(1),
+                ),
+                planned(&format!("DROP TABLE {table}"), None),
+            ])
+            .await
+            .expect_err("DDL must not be applied");
+
+        assert_eq!(error.statement_index, Some(1));
+        assert!(
+            matches!(error.kind, ApplyErrorKind::UnsupportedStatement),
+            "got: {error:?}"
+        );
+        assert!(!session.in_transaction());
+        assert_eq!(apply_snapshot(&*session, &table).await, "1:1=x,1:2=y,2:1=z");
     });
 }
 
@@ -1698,8 +1804,12 @@ fn apply_changes_inside_user_transaction_uses_savepoint() {
     if !require_test_db(&runtime) {
         return;
     }
-    let session = connect_with(&runtime, &test_profile());
     let table = unique_table("t_apply_savepoint");
+    let _scratch = ScratchTable {
+        runtime: runtime.clone(),
+        name: table.clone(),
+    };
+    let session = connect_with(&runtime, &test_profile());
 
     runtime.block_on(async {
         create_apply_table(&*session, &table).await;
@@ -1734,7 +1844,11 @@ fn apply_changes_inside_user_transaction_uses_savepoint() {
             ])
             .await
             .expect_err("zero-row UPDATE should fail the batch");
-        assert_eq!(failed.statement_index, 1);
+        assert_eq!(failed.statement_index, Some(1));
+        assert!(matches!(
+            failed.kind,
+            ApplyErrorKind::RowCountMismatch { .. }
+        ));
         assert!(session.in_transaction());
         assert_eq!(
             apply_snapshot(&*session, &table).await,
@@ -1747,7 +1861,6 @@ fn apply_changes_inside_user_transaction_uses_savepoint() {
         session.execute_user("ROLLBACK", 500).await.unwrap();
         assert!(!session.in_transaction());
         assert_eq!(apply_snapshot(&*session, &table).await, "1:1=x,1:2=y,2:1=z");
-        drop_apply_table(&*session, &table).await;
     });
 }
 
@@ -1757,35 +1870,121 @@ fn apply_changes_cancel_applies_nothing() {
     if !require_test_db(&runtime) {
         return;
     }
-    let session = connect_with(&runtime, &test_profile());
     let table = unique_table("t_apply_cancel");
+    let _scratch = ScratchTable {
+        runtime: runtime.clone(),
+        name: table.clone(),
+    };
+    let observer = connect_with(&runtime, &test_profile());
+    let session = connect_with(&runtime, &test_profile());
 
     runtime.block_on(async {
         create_apply_table(&*session, &table).await;
 
         let running = session.clone();
-        let statements = vec![
-            planned(
-                &format!("UPDATE {table} SET v = 'u' WHERE a = 1 AND b = 1"),
-                Some(1),
-            ),
-            planned("SELECT pg_sleep(10)", None),
-        ];
-        let apply = tokio::spawn(async move { running.apply_changes(statements).await });
-        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        let batch = sleeping_and_updating_batch(&table);
+        let apply = tokio::spawn(async move { running.apply_changes(batch).await });
+        wait_for_sleeping_update(&*observer, &table).await;
         session.cancel().await.unwrap();
 
-        let result = tokio::time::timeout(std::time::Duration::from_secs(3), apply)
+        let result = tokio::time::timeout(Duration::from_secs(3), apply)
             .await
             .expect("cancel should finish the batch within 3s")
             .unwrap();
         let error = result.expect_err("batch should be cancelled");
+        assert_eq!(error.statement_index, Some(1));
         assert!(
             matches!(error.kind, ApplyErrorKind::Query(QueryError::Cancelled)),
             "got: {error:?}"
         );
         assert!(!session.in_transaction());
         assert_eq!(apply_snapshot(&*session, &table).await, "1:1=x,1:2=y,2:1=z");
-        drop_apply_table(&*session, &table).await;
+    });
+}
+
+#[test]
+fn apply_changes_reports_failed_rollback_outside_user_transaction() {
+    let runtime = test_runtime();
+    if !require_test_db(&runtime) {
+        return;
+    }
+    let table = unique_table("t_apply_rollback");
+    let _scratch = ScratchTable {
+        runtime: runtime.clone(),
+        name: table.clone(),
+    };
+    let observer = connect_with(&runtime, &test_profile());
+    let session = connect_with(&runtime, &test_profile());
+
+    runtime.block_on(async {
+        create_apply_table(&*session, &table).await;
+
+        let running = session.clone();
+        let batch = sleeping_and_updating_batch(&table);
+        let apply = tokio::spawn(async move { running.apply_changes(batch).await });
+        let pid = wait_for_sleeping_update(&*observer, &table).await;
+        observer
+            .execute(&format!("SELECT pg_terminate_backend({pid})"))
+            .await
+            .expect("terminate should run");
+
+        let result = tokio::time::timeout(Duration::from_secs(3), apply)
+            .await
+            .expect("terminated batch should finish within 3s")
+            .unwrap();
+        let error = result.expect_err("batch should fail once its backend is gone");
+        assert_eq!(error.statement_index, Some(1));
+        assert!(
+            matches!(error.kind, ApplyErrorKind::RollbackFailed { .. }),
+            "got: {error:?}"
+        );
+        assert!(
+            session.in_transaction(),
+            "a failed ROLLBACK keeps the transaction flag set"
+        );
+    });
+}
+
+#[test]
+fn apply_changes_reports_failed_rollback_inside_user_transaction() {
+    let runtime = test_runtime();
+    if !require_test_db(&runtime) {
+        return;
+    }
+    let table = unique_table("t_apply_rollback_sp");
+    let _scratch = ScratchTable {
+        runtime: runtime.clone(),
+        name: table.clone(),
+    };
+    let observer = connect_with(&runtime, &test_profile());
+    let session = connect_with(&runtime, &test_profile());
+
+    runtime.block_on(async {
+        create_apply_table(&*session, &table).await;
+        session.execute_user("BEGIN", 500).await.unwrap();
+
+        let running = session.clone();
+        let batch = sleeping_and_updating_batch(&table);
+        let apply = tokio::spawn(async move { running.apply_changes(batch).await });
+        let pid = wait_for_sleeping_update(&*observer, &table).await;
+        observer
+            .execute(&format!("SELECT pg_terminate_backend({pid})"))
+            .await
+            .expect("terminate should run");
+
+        let result = tokio::time::timeout(Duration::from_secs(3), apply)
+            .await
+            .expect("terminated batch should finish within 3s")
+            .unwrap();
+        let error = result.expect_err("batch should fail once its backend is gone");
+        assert_eq!(error.statement_index, Some(1));
+        assert!(
+            matches!(error.kind, ApplyErrorKind::RollbackFailed { .. }),
+            "got: {error:?}"
+        );
+        assert!(
+            session.in_transaction(),
+            "a failed ROLLBACK TO SAVEPOINT keeps the user's transaction flag set"
+        );
     });
 }

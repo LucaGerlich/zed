@@ -101,7 +101,7 @@ impl DatabaseSession for FakeSession {
         _statements: Vec<PlannedStatement>,
     ) -> Result<Vec<u64>, ApplyError> {
         Err(ApplyError {
-            statement_index: 0,
+            statement_index: None,
             statement: String::new(),
             kind: ApplyErrorKind::Query(QueryError::Other {
                 message: "not used by result panel tests".to_string(),
