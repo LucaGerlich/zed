@@ -1,4 +1,5 @@
 pub mod connections;
+pub mod editor_bindings;
 pub mod history;
 
 use rusqlite::Connection;
@@ -112,6 +113,13 @@ impl StorageManager {
                 name TEXT NOT NULL,
                 sql_text TEXT NOT NULL,
                 created_at TEXT NOT NULL
+            )",
+        )?;
+
+        self.conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS editor_bindings (
+                path            TEXT PRIMARY KEY,
+                connection_id   TEXT NOT NULL
             )",
         )?;
 

@@ -1,17 +1,20 @@
+use editor::Editor;
 use gpui::{
-    App, Context, Empty, IntoElement, ParentElement, Render, Subscription, WeakEntity, Window,
+    App, Context, Empty, Entity, IntoElement, ParentElement, Render, Subscription, WeakEntity,
+    Window,
 };
+use picker::Picker;
 use ui::{ButtonLike, Color, Icon, IconName, IconSize, Label, LabelSize, Tooltip, prelude::*};
 use workspace::{HideStatusItem, StatusItemView, Workspace, item::ItemHandle};
 
 use pgblade_core::connection::Environment;
 
-use crate::ConnectionPanel;
+use crate::connection_panel::ConnectionPanel;
+use crate::connection_picker::ConnectionPickerDelegate;
+use crate::editor_binding::editor_key;
 
-/// A status bar item that displays the currently connected database.
-///
-/// Shows a small database icon with the `database@host` label when
-/// connected, and a muted "No DB" label when disconnected.
+/// Status bar item showing the connection bound to the active editor. Clicking it opens
+/// the connection picker, which binds the editor.
 pub struct DatabaseStatusItem {
     workspace: WeakEntity<Workspace>,
     _observe_connection_panel: Option<Subscription>,
@@ -29,48 +32,78 @@ impl DatabaseStatusItem {
             _observe_connection_panel: subscription,
         }
     }
+
+    fn connection_panel(&self, cx: &App) -> Option<Entity<ConnectionPanel>> {
+        self.workspace
+            .upgrade()?
+            .read(cx)
+            .panel::<ConnectionPanel>(cx)
+    }
+
+    fn open_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(workspace) = self.workspace.upgrade() else {
+            return;
+        };
+        let Some(panel) = self.connection_panel(cx) else {
+            return;
+        };
+        let (editor, choices) = {
+            let panel = panel.read(cx);
+            (panel.active_editor(), panel.connection_choices())
+        };
+        let Some(editor) = editor else {
+            return;
+        };
+        let weak_panel = panel.downgrade();
+        workspace.update(cx, |workspace, cx| {
+            workspace.toggle_modal(window, cx, |window, cx| {
+                let delegate = ConnectionPickerDelegate::new(choices, editor, weak_panel);
+                Picker::uniform_list(delegate, window, cx)
+            });
+        });
+    }
 }
 
 impl Render for DatabaseStatusItem {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let Some(workspace) = self.workspace.upgrade() else {
+        let Some(panel) = self.connection_panel(cx) else {
             return Empty.into_any_element();
         };
+        let binding = panel.read(cx).active_editor_binding();
 
-        let workspace = workspace.read(cx);
-        let Some(conn_panel) = workspace.panel::<ConnectionPanel>(cx) else {
-            return Empty.into_any_element();
-        };
-
-        let panel = conn_panel.read(cx);
-        let Some(status_text) = panel.status_bar_text() else {
-            // Not connected -- show a subtle disconnected indicator
-            return h_flex()
-                .gap_1()
-                .child(
-                    Icon::new(IconName::DatabaseZap)
-                        .size(IconSize::Small)
-                        .color(Color::Muted),
+        let (icon_color, text_color, label, tooltip) = match binding {
+            Some(choice) => {
+                let icon_color = match choice.environment {
+                    Environment::Production => Color::Error,
+                    Environment::Staging => Color::Warning,
+                    _ => Color::Success,
+                };
+                let state = if choice.connected {
+                    "Connected"
+                } else {
+                    "Not connected, running an action connects it"
+                };
+                let tooltip = format!(
+                    "{state}: {} on {} ({})",
+                    choice.name,
+                    choice.database,
+                    choice.environment.label()
+                );
+                (
+                    icon_color,
+                    Color::Default,
+                    format!("{} / {}", choice.name, choice.database),
+                    tooltip,
                 )
-                .child(
-                    Label::new("No DB")
-                        .size(LabelSize::Small)
-                        .color(Color::Muted),
-                )
-                .into_any_element();
+            }
+            None => (
+                Color::Muted,
+                Color::Muted,
+                "No connection".to_string(),
+                "This editor has no connection. Click to choose one.".to_string(),
+            ),
         };
 
-        // Determine icon color based on connection environment
-        let env = panel.active_environment();
-        let icon_color = match env {
-            Some(Environment::Production) => Color::Error,
-            Some(Environment::Staging) => Color::Warning,
-            _ => Color::Success,
-        };
-        let env_label = env.map(|e| e.label()).unwrap_or("Unknown");
-
-        // Connected: show database@host with an environment-colored icon and a tooltip
-        let tooltip_text: SharedString = format!("Connected: {status_text} ({env_label})").into();
         ButtonLike::new("database-status")
             .child(
                 h_flex()
@@ -80,13 +113,10 @@ impl Render for DatabaseStatusItem {
                             .size(IconSize::Small)
                             .color(icon_color),
                     )
-                    .child(
-                        Label::new(status_text)
-                            .size(LabelSize::Small)
-                            .color(Color::Default),
-                    ),
+                    .child(Label::new(label).size(LabelSize::Small).color(text_color)),
             )
-            .tooltip(Tooltip::text(tooltip_text))
+            .tooltip(Tooltip::text(tooltip))
+            .on_click(cx.listener(|this, _event, window, cx| this.open_picker(window, cx)))
             .into_any_element()
     }
 }
@@ -98,19 +128,22 @@ impl StatusItemView for DatabaseStatusItem {
 
     fn set_active_pane_item(
         &mut self,
-        _active_pane_item: Option<&dyn ItemHandle>,
+        active_pane_item: Option<&dyn ItemHandle>,
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         // Re-subscribe to the connection panel if it was not yet available
         // when this status item was first created (panels may initialize late).
         if self._observe_connection_panel.is_none()
-            && let Some(workspace) = self.workspace.upgrade()
+            && let Some(panel) = self.connection_panel(cx)
         {
-            let workspace = workspace.read(cx);
-            if let Some(panel) = workspace.panel::<ConnectionPanel>(cx) {
-                self._observe_connection_panel = Some(cx.observe(&panel, |_, _, cx| cx.notify()));
-            }
+            self._observe_connection_panel = Some(cx.observe(&panel, |_, _, cx| cx.notify()));
+        }
+
+        let editor = active_pane_item.and_then(|item| item.act_as::<Editor>(cx));
+        let key = editor.and_then(|editor| editor_key(editor.read(cx), cx));
+        if let Some(panel) = self.connection_panel(cx) {
+            panel.update(cx, |panel, cx| panel.set_active_editor(key, cx));
         }
         cx.notify();
     }

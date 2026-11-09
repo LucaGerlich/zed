@@ -1,4 +1,5 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -27,7 +28,9 @@ use pgblade_postgres::PostgresDriver;
 
 use crate::ResultPanel;
 use crate::SqlCompletionProvider;
+use crate::connection_picker::ConnectionChoice;
 use crate::connection_registry::ConnectionRegistry;
+use crate::editor_binding::{ActionConnection, EditorKey, resolve_editor_connection};
 use crate::navigator_key::{Category, NodeKey, Section};
 
 /// A complete string literal for `value`, valid under either setting of
@@ -365,6 +368,9 @@ pub fn register(workspace: &mut Workspace) {
     });
 }
 
+const NOT_CONNECTED_MESSAGE: &str =
+    "No connection for this editor. Connect one in the navigator, then pick it in the status bar.";
+
 /// One open connection, keyed by its profile id in `ConnectionPanel::connections`.
 struct ActiveConnection {
     profile: ConnectionProfile,
@@ -420,6 +426,10 @@ pub struct ConnectionPanel {
     // Connections whose keychain password was written by the user this session;
     // startup migration must not overwrite them with legacy values
     user_written_connection_ids: HashSet<pgblade_core::connection::ConnectionId>,
+    // Which connection each editor runs its actions on
+    editor_bindings: HashMap<EditorKey, ConnectionId>,
+    // The editor the workspace is showing, if any
+    active_editor: Option<EditorKey>,
 }
 
 impl ConnectionPanel {
@@ -522,8 +532,11 @@ impl ConnectionPanel {
             editing_connection_id: None,
             sql_completion_provider,
             user_written_connection_ids: HashSet::new(),
+            editor_bindings: HashMap::new(),
+            active_editor: None,
         };
         panel.reload_saved_connections(cx);
+        panel.load_editor_bindings(cx);
         panel.start_legacy_password_migration(cx);
         panel
     }
@@ -1165,15 +1178,187 @@ impl ConnectionPanel {
         self.report_error(message, cx);
     }
 
-    /// Points the shared SQL completion provider at the active connection's schema.
+    /// Points the shared SQL completion provider at the schema of the connection
+    /// the active editor runs on.
     fn sync_completion_items(&self) {
         let items = self
-            .connections
-            .active()
-            .and_then(|connection| connection.schema_tree.as_ref())
+            .completion_connection()
+            .and_then(|connection_id| self.schema_tree(connection_id))
             .map(crate::sql_completion::build_completion_items)
             .unwrap_or_default();
         self.sql_completion_provider.set_items(items);
+    }
+
+    /// The connection completions come from: the active editor's resolved connection,
+    /// or the navigator's when no editor is active.
+    fn completion_connection(&self) -> Option<ConnectionId> {
+        match &self.active_editor {
+            None => self.connections.active_id(),
+            Some(key) => match self.resolve_for_editor(key) {
+                ActionConnection::Open(connection_id) => Some(connection_id),
+                ActionConnection::Closed(_) | ActionConnection::Unresolved => None,
+            },
+        }
+    }
+
+    fn resolve_for_editor(&self, key: &EditorKey) -> ActionConnection {
+        let saved: Vec<ConnectionId> = self
+            .saved_connections
+            .iter()
+            .map(|profile| profile.id)
+            .collect();
+        resolve_editor_connection(
+            self.editor_bindings.get(key).copied(),
+            &saved,
+            &self.connections.connected_ids(),
+            self.connections.active_id(),
+        )
+    }
+
+    /// Records the editor the workspace is showing. Completions and the status bar follow it.
+    pub fn set_active_editor(&mut self, editor: Option<EditorKey>, cx: &mut Context<Self>) {
+        if self.active_editor == editor {
+            return;
+        }
+        self.active_editor = editor;
+        self.sync_completion_items();
+        cx.notify();
+    }
+
+    /// Binds an editor to a connection, or clears the binding with `None`. File
+    /// bindings are saved; untitled buffers keep theirs for the session.
+    pub fn bind_editor(
+        &mut self,
+        key: EditorKey,
+        connection_id: Option<ConnectionId>,
+        cx: &mut Context<Self>,
+    ) {
+        match connection_id {
+            Some(id) => {
+                self.editor_bindings.insert(key.clone(), id);
+            }
+            None => {
+                self.editor_bindings.remove(&key);
+            }
+        }
+        if let EditorKey::File(path) = &key {
+            let path = path.to_string_lossy();
+            let stored = match connection_id {
+                Some(id) => self.storage.save_editor_binding(&path, &id),
+                None => self.storage.delete_editor_binding(&path),
+            };
+            if let Err(error) = stored {
+                self.report_error(format!("Could not save the editor binding: {error}"), cx);
+            }
+        }
+        self.sync_completion_items();
+        cx.notify();
+    }
+
+    fn load_editor_bindings(&mut self, cx: &mut Context<Self>) {
+        match self.storage.load_editor_bindings() {
+            Ok(bindings) => {
+                self.editor_bindings = bindings
+                    .into_iter()
+                    .map(|(path, id)| (EditorKey::File(PathBuf::from(path)), id))
+                    .collect();
+            }
+            Err(error) => {
+                self.report_error(format!("Could not load editor bindings: {error}"), cx);
+            }
+        }
+    }
+
+    /// The connection bound to the active editor, when it still exists in storage.
+    pub fn active_editor_binding(&self) -> Option<ConnectionChoice> {
+        let key = self.active_editor.as_ref()?;
+        let connection_id = self.editor_bindings.get(key).copied()?;
+        self.choice_for(connection_id)
+    }
+
+    /// Every saved connection, for the connection picker.
+    pub fn connection_choices(&self) -> Vec<ConnectionChoice> {
+        self.saved_connections
+            .iter()
+            .map(|profile| self.choice(profile))
+            .collect()
+    }
+
+    fn choice_for(&self, connection_id: ConnectionId) -> Option<ConnectionChoice> {
+        self.saved_connections
+            .iter()
+            .find(|profile| profile.id == connection_id)
+            .map(|profile| self.choice(profile))
+    }
+
+    fn choice(&self, profile: &ConnectionProfile) -> ConnectionChoice {
+        ConnectionChoice {
+            id: profile.id,
+            name: profile.name.clone(),
+            database: profile.database.clone(),
+            environment: profile.environment,
+            connected: self.connections.get(profile.id).is_some(),
+        }
+    }
+
+    /// Resolves the connection for an action. Without an editor the navigator's
+    /// connection is used. A bound connection that is saved but closed is connected
+    /// now; the action then has to be run again.
+    pub fn connection_for_action(
+        &mut self,
+        editor: Option<EditorKey>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<ConnectionId, String> {
+        let Some(key) = editor else {
+            return self
+                .connections
+                .active_id()
+                .ok_or_else(|| NOT_CONNECTED_MESSAGE.to_string());
+        };
+        match self.resolve_for_editor(&key) {
+            ActionConnection::Open(connection_id) => {
+                if self.bound_connection(&key) != Some(connection_id) {
+                    self.bind_editor(key, Some(connection_id), cx);
+                }
+                Ok(connection_id)
+            }
+            ActionConnection::Closed(connection_id) => {
+                let name = self
+                    .choice_for(connection_id)
+                    .map(|choice| choice.name)
+                    .unwrap_or_default();
+                self.connect_saved_by_id(connection_id, window, cx);
+                Err(format!(
+                    "Connecting to {name}. Run the action again once it is connected."
+                ))
+            }
+            ActionConnection::Unresolved => {
+                if self.bound_connection(&key).is_some() {
+                    self.bind_editor(key, None, cx);
+                }
+                Err(NOT_CONNECTED_MESSAGE.to_string())
+            }
+        }
+    }
+
+    fn bound_connection(&self, key: &EditorKey) -> Option<ConnectionId> {
+        self.editor_bindings.get(key).copied()
+    }
+
+    fn connect_saved_by_id(
+        &mut self,
+        connection_id: ConnectionId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(index) = self
+            .saved_connections
+            .iter()
+            .position(|profile| profile.id == connection_id)
+        {
+            self.connect_saved(index, window, cx);
+        }
     }
 
     /// Start a background health check that pings one connection every 30 seconds.
@@ -1272,6 +1457,11 @@ impl ConnectionPanel {
     /// Returns true if there are saved connections in storage.
     pub fn has_saved_connections(&self) -> bool {
         !self.saved_connections.is_empty() || !self.unreadable_connections.is_empty()
+    }
+
+    /// The editor the workspace is showing, as a binding key.
+    pub fn active_editor(&self) -> Option<EditorKey> {
+        self.active_editor.clone()
     }
 
     pub fn active_connection_id(&self) -> Option<ConnectionId> {
@@ -1435,6 +1625,11 @@ impl ConnectionPanel {
             return;
         }
         self.reload_saved_connections(cx);
+        if let Err(error) = self.storage.delete_editor_bindings_for_connection(&id) {
+            tracing::error!("could not remove editor bindings of a deleted connection: {error}");
+        }
+        self.editor_bindings.retain(|_, bound| *bound != id);
+        self.sync_completion_items();
         Self::delete_stored_password(credentials_url, cx);
         cx.notify();
     }

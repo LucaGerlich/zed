@@ -1,6 +1,8 @@
 mod connection_panel;
+mod connection_picker;
 mod connection_registry;
 mod database_status;
+mod editor_binding;
 mod navigator_key;
 mod result_panel;
 mod sql_completion;
@@ -16,6 +18,7 @@ use picker::Picker;
 use tokio::runtime::Runtime;
 use workspace::Workspace;
 
+use crate::editor_binding::editor_key;
 use pgblade_core::classifier::classify_sql;
 use pgblade_core::connection::{ConnectionId, ConnectionProfile, Environment, SshConfig, SslMode};
 use pgblade_core::driver::DatabaseSession;
@@ -968,20 +971,19 @@ fn execute_query_action(
     let Some(conn_panel) = workspace.panel::<ConnectionPanel>(cx) else {
         return;
     };
-    let Some(session) = conn_panel.read(cx).active_session() else {
-        tracing::warn!("ExecuteQuery: no active database connection");
-        show_result_message(
-            workspace,
-            "Not connected to a database.\n\n\
-             Click the database icon in the sidebar to connect,\n\
-             or press Cmd+Shift+P and type 'Show Shortcuts' for help.",
-            window,
-            cx,
-        );
+    let connection_id = match editor_action_connection(&conn_panel, Some(&editor), window, cx) {
+        Ok(connection_id) => connection_id,
+        Err(message) => {
+            show_result_message(workspace, &message, window, cx);
+            return;
+        }
+    };
+    let Some(session) = conn_panel.read(cx).session(connection_id) else {
+        tracing::warn!("ExecuteQuery: the resolved connection is not open");
         return;
     };
     let runtime = conn_panel.read(cx).runtime();
-    let environment = active_environment(&conn_panel, cx);
+    let environment = connection_environment(&conn_panel, connection_id, cx);
     let from_non_sql_buffer = !is_sql_editor(editor.read(cx), cx);
 
     workspace.open_panel::<ResultPanel>(window, cx);
@@ -1007,12 +1009,28 @@ fn execute_query_action(
     );
 }
 
-/// The environment of the active connection. Falls back to Production so that an unknown
+/// The connection an editor action runs on, decided by the editor's binding. Without an
+/// editor the navigator's connection is used. The error is shown to the user by the caller.
+fn editor_action_connection(
+    conn_panel: &Entity<ConnectionPanel>,
+    editor: Option<&Entity<Editor>>,
+    window: &mut Window,
+    cx: &mut Context<Workspace>,
+) -> Result<ConnectionId, String> {
+    let key = editor.and_then(|editor| editor_key(editor.read(cx), cx));
+    conn_panel.update(cx, |panel, cx| panel.connection_for_action(key, window, cx))
+}
+
+/// The environment of a connection. Falls back to Production so that an unknown
 /// connection gets the strictest confirmation rules.
-fn active_environment(conn_panel: &Entity<ConnectionPanel>, cx: &App) -> Environment {
+fn connection_environment(
+    conn_panel: &Entity<ConnectionPanel>,
+    connection_id: ConnectionId,
+    cx: &App,
+) -> Environment {
     conn_panel
         .read(cx)
-        .active_environment()
+        .environment(connection_id)
         .unwrap_or(Environment::Production)
 }
 
@@ -1112,25 +1130,19 @@ fn explain_analyze_action(
     let Some(conn_panel) = workspace.panel::<ConnectionPanel>(cx) else {
         return;
     };
-    let Some(session) = conn_panel.read(cx).active_session() else {
-        tracing::warn!("ExplainAnalyze: no active database connection");
-        // Show "not connected" message in result panel
-        workspace.open_panel::<ResultPanel>(window, cx);
-        if let Some(result_panel) = workspace.panel::<ResultPanel>(cx) {
-            result_panel.update(cx, |panel, cx| {
-                panel.show_ddl(
-                    "Not connected to a database.\n\n\
-                     Click the database icon in the sidebar to connect,\n\
-                     or press Cmd+Shift+P and type 'Show Shortcuts' for help."
-                        .to_string(),
-                    cx,
-                );
-            });
+    let connection_id = match editor_action_connection(&conn_panel, Some(&editor), window, cx) {
+        Ok(connection_id) => connection_id,
+        Err(message) => {
+            show_result_message(workspace, &message, window, cx);
+            return;
         }
+    };
+    let Some(session) = conn_panel.read(cx).session(connection_id) else {
+        tracing::warn!("ExplainAnalyze: the resolved connection is not open");
         return;
     };
     let runtime = conn_panel.read(cx).runtime();
-    let environment = active_environment(&conn_panel, cx);
+    let environment = connection_environment(&conn_panel, connection_id, cx);
 
     // Open and update the result panel with explain view
     workspace.open_panel::<ResultPanel>(window, cx);
@@ -1611,10 +1623,19 @@ fn sql_complete_action(
     let Some(conn_panel) = workspace.panel::<ConnectionPanel>(cx) else {
         return;
     };
-    let Some(schema_tree) = conn_panel.read(cx).active_schema_tree() else {
-        tracing::warn!(
-            "SqlComplete: no schema tree available (not connected or schema not loaded)"
-        );
+    let active_editor = workspace
+        .active_item(cx)
+        .and_then(|item| item.act_as::<Editor>(cx));
+    let connection_id =
+        match editor_action_connection(&conn_panel, active_editor.as_ref(), window, cx) {
+            Ok(connection_id) => connection_id,
+            Err(message) => {
+                show_result_message(workspace, &message, window, cx);
+                return;
+            }
+        };
+    let Some(schema_tree) = conn_panel.read(cx).schema_tree(connection_id) else {
+        tracing::warn!("SqlComplete: no schema tree available (schema not loaded)");
         return;
     };
 
@@ -2963,12 +2984,23 @@ fn import_csv_execute_action(
     let Some(conn_panel) = workspace.panel::<ConnectionPanel>(cx) else {
         return;
     };
-    let Some(session) = conn_panel.read(cx).active_session() else {
-        tracing::warn!("ImportCsvExecute: no active database connection");
+    let active_editor = workspace
+        .active_item(cx)
+        .and_then(|item| item.act_as::<Editor>(cx));
+    let connection_id =
+        match editor_action_connection(&conn_panel, active_editor.as_ref(), window, cx) {
+            Ok(connection_id) => connection_id,
+            Err(message) => {
+                show_result_message(workspace, &message, window, cx);
+                return;
+            }
+        };
+    let Some(session) = conn_panel.read(cx).session(connection_id) else {
+        tracing::warn!("ImportCsvExecute: the resolved connection is not open");
         return;
     };
     let runtime = conn_panel.read(cx).runtime();
-    let environment = active_environment(&conn_panel, cx);
+    let environment = connection_environment(&conn_panel, connection_id, cx);
 
     workspace.open_panel::<ResultPanel>(window, cx);
     let Some(result_panel) = workspace.panel::<ResultPanel>(cx) else {
@@ -2991,10 +3023,21 @@ fn snippet_select_join_action(
     let Some(conn_panel) = workspace.panel::<ConnectionPanel>(cx) else {
         return;
     };
-    let Some(schema_tree) = conn_panel.read(cx).active_schema_tree() else {
+    let active_editor = workspace
+        .active_item(cx)
+        .and_then(|item| item.act_as::<Editor>(cx));
+    let connection_id =
+        match editor_action_connection(&conn_panel, active_editor.as_ref(), window, cx) {
+            Ok(connection_id) => connection_id,
+            Err(message) => {
+                insert_into_editor(workspace, &format!("-- {message}"), window, cx);
+                return;
+            }
+        };
+    let Some(schema_tree) = conn_panel.read(cx).schema_tree(connection_id) else {
         insert_into_editor(
             workspace,
-            "-- Connect to a database first to generate JOINs",
+            "-- The schema of this connection is not loaded yet",
             window,
             cx,
         );
@@ -3676,12 +3719,19 @@ fn compare_explain_action(
     let Some(conn_panel) = workspace.panel::<ConnectionPanel>(cx) else {
         return;
     };
-    let Some(session) = conn_panel.read(cx).active_session() else {
-        tracing::warn!("CompareExplain: no active database connection");
+    let connection_id = match editor_action_connection(&conn_panel, Some(&editor), window, cx) {
+        Ok(connection_id) => connection_id,
+        Err(message) => {
+            show_result_message(workspace, &message, window, cx);
+            return;
+        }
+    };
+    let Some(session) = conn_panel.read(cx).session(connection_id) else {
+        tracing::warn!("CompareExplain: the resolved connection is not open");
         return;
     };
     let runtime = conn_panel.read(cx).runtime();
-    let environment = active_environment(&conn_panel, cx);
+    let environment = connection_environment(&conn_panel, connection_id, cx);
     let from_non_sql_buffer = !is_sql_editor(editor.read(cx), cx);
 
     let explain1 = format!(
@@ -3801,8 +3851,18 @@ fn explain_query_ai_action(
         format!("Please explain and optimize this PostgreSQL query:\n\n```sql\n{sql}\n```\n\n");
 
     // Add schema context if available
-    if let Some(conn_panel) = workspace.panel::<ConnectionPanel>(cx)
-        && let Some(schema_tree) = conn_panel.read(cx).active_schema_tree()
+    let schema_connection =
+        workspace.panel::<ConnectionPanel>(cx).and_then(
+            |conn_panel| match editor_action_connection(&conn_panel, Some(&editor), window, cx) {
+                Ok(connection_id) => Some((conn_panel, connection_id)),
+                Err(reason) => {
+                    tracing::info!("ExplainQueryAi: schema context skipped: {reason}");
+                    None
+                }
+            },
+        );
+    if let Some((conn_panel, connection_id)) = schema_connection
+        && let Some(schema_tree) = conn_panel.read(cx).schema_tree(connection_id)
     {
         context.push_str("## Available Schema:\n\n");
         for schema in &schema_tree.schemas {
@@ -4029,8 +4089,15 @@ fn analyze_query_performance_action(
     let Some(conn_panel) = workspace.panel::<ConnectionPanel>(cx) else {
         return;
     };
-    let Some(session) = conn_panel.read(cx).active_session() else {
-        show_result_message(workspace, "Not connected to a database.", window, cx);
+    let connection_id = match editor_action_connection(&conn_panel, Some(&editor), window, cx) {
+        Ok(connection_id) => connection_id,
+        Err(message) => {
+            show_result_message(workspace, &message, window, cx);
+            return;
+        }
+    };
+    let Some(session) = conn_panel.read(cx).session(connection_id) else {
+        tracing::warn!("AnalyzePerformance: the resolved connection is not open");
         return;
     };
     let runtime = conn_panel.read(cx).runtime();

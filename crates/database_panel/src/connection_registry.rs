@@ -47,10 +47,6 @@ impl<Entry> ConnectionRegistry<Entry> {
         self.entries.remove(&id);
     }
 
-    pub fn active(&self) -> Option<&Entry> {
-        self.active_id().and_then(|id| self.entries.get(&id))
-    }
-
     pub fn get(&self, id: ConnectionId) -> Option<&Entry> {
         self.entries.get(&id)
     }
@@ -176,25 +172,5 @@ mod tests {
         registry.remove(unknown);
         assert_eq!(registry.selected(), Some(first));
         assert_eq!(registry.connected_ids(), vec![first]);
-    }
-}
-
-#[cfg(test)]
-mod active_entry_tests {
-    use super::*;
-
-    #[test]
-    fn active_entry_follows_the_selection_and_closures() {
-        let (first, second) = (ConnectionId::new(), ConnectionId::new());
-        let mut registry = ConnectionRegistry::default();
-        assert_eq!(registry.active(), None);
-        registry.insert(first, "a");
-        assert_eq!(registry.active(), Some(&"a"));
-        registry.insert(second, "b");
-        assert_eq!(registry.active(), Some(&"b"));
-        registry.remove(second);
-        assert_eq!(registry.active(), Some(&"a"));
-        registry.remove(first);
-        assert_eq!(registry.active(), None);
     }
 }
