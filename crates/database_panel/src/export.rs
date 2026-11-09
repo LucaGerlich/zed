@@ -256,8 +256,8 @@ pub(crate) async fn export_rows(
         has_more,
     };
     let mut open_cursor = cursor;
-    let (result, file_created) = match File::create(&request.path) {
-        Ok(file) => (
+    let (result, partial_path) = match create_partial_file(&request.path) {
+        Ok((partial_path, file)) => (
             write_chunks(
                 session.as_ref(),
                 &request,
@@ -268,30 +268,71 @@ pub(crate) async fn export_rows(
                 &mut open_cursor,
             )
             .await,
-            true,
+            Some(partial_path),
         ),
-        Err(error) => (
-            Err(anyhow::Error::from(error)
-                .context(format!("failed to create {}", request.path.display()))),
-            false,
-        ),
+        Err(error) => (Err(error), None),
     };
     if let Some(token) = open_cursor
         && let Err(error) = session.close_cursor(token).await
     {
         tracing::warn!(%error, "failed to close the export cursor");
     }
+    let Some(partial_path) = partial_path else {
+        return result;
+    };
     match result {
-        Ok(outcome @ ExportOutcome::Written { .. }) => Ok(outcome),
+        Ok(ExportOutcome::Written { rows }) => {
+            match publish_partial_file(&partial_path, &request.path) {
+                Ok(()) => Ok(ExportOutcome::Written { rows }),
+                Err(error) => Err(discard_partial_file(&partial_path, error)),
+            }
+        }
         Ok(ExportOutcome::Cancelled) => {
-            delete_partial_file(&request.path)?;
+            delete_partial_file(&partial_path)?;
             Ok(ExportOutcome::Cancelled)
         }
-        Err(error) if file_created => Err(match delete_partial_file(&request.path) {
-            Ok(()) => error,
-            Err(removal) => error.context(format!("the partial file was not deleted: {removal:#}")),
-        }),
-        Err(error) => Err(error),
+        Err(error) => Err(discard_partial_file(&partial_path, error)),
+    }
+}
+
+/// The export is written beside the chosen path and renamed onto it only on success, so a
+/// file the user chose to overwrite is never truncated by a failed or cancelled export. The
+/// name is unique, and `create_new` never reuses an existing file.
+fn create_partial_file(target: &Path) -> anyhow::Result<(PathBuf, File)> {
+    let directory = match target.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent,
+        _ => Path::new("."),
+    };
+    let file_name = target
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "export".to_string());
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_nanos())
+        .unwrap_or_default();
+    let partial_path = directory.join(format!(
+        ".{file_name}.{}-{stamp}.partial",
+        std::process::id()
+    ));
+    let file = File::create_new(&partial_path).with_context(|| {
+        format!(
+            "failed to create the export file in {}",
+            directory.display()
+        )
+    })?;
+    Ok((partial_path, file))
+}
+
+fn publish_partial_file(partial_path: &Path, target: &Path) -> anyhow::Result<()> {
+    std::fs::rename(partial_path, target)
+        .with_context(|| format!("failed to write {}", target.display()))
+}
+
+fn discard_partial_file(partial_path: &Path, error: anyhow::Error) -> anyhow::Error {
+    match delete_partial_file(partial_path) {
+        Ok(()) => error,
+        Err(removal) => error.context(format!("the partial file was not deleted: {removal:#}")),
     }
 }
 
@@ -768,5 +809,38 @@ mod tests {
         let kept = std::fs::read_to_string(&path).expect("existing file survives");
         std::fs::remove_file(&path).expect("remove seeded file");
         assert_eq!(kept, "keep me");
+    }
+
+    #[test]
+    fn cancel_after_first_chunk_keeps_a_file_the_user_chose_to_overwrite() {
+        let runtime = test_runtime();
+        let Some(session) = test_session(&runtime) else {
+            return;
+        };
+        let directory =
+            std::env::temp_dir().join(format!("pgblade-export-overwrite-{}", std::process::id()));
+        std::fs::create_dir_all(&directory).expect("create export directory");
+        let path = directory.join("chosen.csv");
+        std::fs::write(&path, "keep me").expect("seed chosen file");
+        let cancel = Arc::new(AtomicBool::new(false));
+        let outcome = run_export(
+            &runtime,
+            session,
+            big_table_request(path.clone()),
+            &cancel,
+            Some(EXPORT_CHUNK_ROWS as u64),
+        )
+        .expect("cancelled export is not an error");
+        assert_eq!(outcome, ExportOutcome::Cancelled);
+
+        let kept = std::fs::read_to_string(&path).expect("chosen file survives the cancel");
+        let leftovers: Vec<String> = std::fs::read_dir(&directory)
+            .expect("read export directory")
+            .filter_map(|entry| entry.ok())
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .collect();
+        std::fs::remove_dir_all(&directory).expect("remove export directory");
+        assert_eq!(kept, "keep me");
+        assert_eq!(leftovers, vec!["chosen.csv".to_string()]);
     }
 }
