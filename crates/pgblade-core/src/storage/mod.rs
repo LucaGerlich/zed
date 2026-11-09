@@ -2,6 +2,8 @@ pub mod connections;
 pub mod editor_bindings;
 pub mod history;
 
+use std::cell::Cell;
+
 use rusqlite::Connection;
 
 /// Errors originating from the local storage layer.
@@ -27,6 +29,8 @@ pub enum StorageError {
 /// profiles, query history, and application state.
 pub struct StorageManager {
     conn: Connection,
+    /// Legacy rows erased since the last `scrub_legacy_copies`.
+    legacy_rows_erased: Cell<usize>,
 }
 
 impl StorageManager {
@@ -42,7 +46,7 @@ impl StorageManager {
         }
 
         let conn = Connection::open(&path)?;
-        let manager = Self { conn };
+        let manager = Self::with_connection(conn);
         manager.run_migrations()?;
         Ok(manager)
     }
@@ -50,9 +54,16 @@ impl StorageManager {
     /// Creates an in-memory storage manager suitable for tests.
     pub fn in_memory() -> Result<Self, StorageError> {
         let conn = Connection::open_in_memory()?;
-        let manager = Self { conn };
+        let manager = Self::with_connection(conn);
         manager.run_migrations()?;
         Ok(manager)
+    }
+
+    fn with_connection(conn: Connection) -> Self {
+        Self {
+            conn,
+            legacy_rows_erased: Cell::new(0),
+        }
     }
 
     /// Returns a reference to the underlying SQLite connection.
@@ -239,9 +250,37 @@ impl StorageManager {
         sql: &str,
         params: P,
     ) -> Result<(), StorageError> {
-        self.conn.pragma_update(None, "secure_delete", true)?;
-        self.conn.execute(sql, params)?;
+        // The erase must happen even if the pragma is refused, so the pragma is best-effort.
+        if let Err(error) = self.conn.pragma_update(None, "secure_delete", true) {
+            tracing::warn!(%error, "could not enable secure_delete before erasing a legacy password");
+        }
+        let erased = self.conn.execute(sql, params)?;
+        self.legacy_rows_erased
+            .set(self.legacy_rows_erased.get() + erased);
         Ok(())
+    }
+
+    /// Removes older copies of erased passwords: earlier row versions in free pages and the
+    /// WAL, which `secure_delete` does not reach. Only runs when rows were erased since the last
+    /// call. Best-effort: a failure is logged and never blocks startup.
+    pub fn scrub_legacy_copies(&self) {
+        if self.legacy_rows_erased.replace(0) == 0 {
+            return;
+        }
+        if let Err(error) = self.checkpoint_and_vacuum() {
+            tracing::warn!(%error, "could not scrub erased legacy passwords from the database file");
+        }
+    }
+
+    fn checkpoint_and_vacuum(&self) -> rusqlite::Result<()> {
+        let journal_mode: String = self
+            .conn
+            .query_row("PRAGMA journal_mode", [], |row| row.get(0))?;
+        if journal_mode.eq_ignore_ascii_case("wal") {
+            self.conn
+                .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()))?;
+        }
+        self.conn.execute_batch("VACUUM")
     }
 }
 
@@ -454,9 +493,8 @@ mod tests {
             std::env::temp_dir().join(format!("pgblade-legacy-{}.db", ConnectionId::new().0));
         let profile = test_profile();
         {
-            let storage = StorageManager {
-                conn: rusqlite::Connection::open(&path).unwrap(),
-            };
+            let storage =
+                StorageManager::with_connection(rusqlite::Connection::open(&path).unwrap());
             storage.run_migrations().unwrap();
             storage.save_connection(&profile).unwrap();
             storage
@@ -467,17 +505,30 @@ mod tests {
                 )
                 .unwrap();
             storage.clear_legacy_password(&profile.id).unwrap();
+            storage.scrub_legacy_copies();
         }
 
-        let bytes = std::fs::read(&path).unwrap();
-        std::fs::remove_file(&path).unwrap();
-
-        assert!(
-            !bytes
-                .windows(encoded.len())
-                .any(|window| window == encoded.as_bytes()),
-            "the encoded legacy password must not survive in free pages"
-        );
+        let mut files = vec![path.clone()];
+        for suffix in ["-journal", "-wal"] {
+            files.push(std::path::PathBuf::from(format!(
+                "{}{suffix}",
+                path.display()
+            )));
+        }
+        for file in &files {
+            if let Ok(bytes) = std::fs::read(file) {
+                assert!(
+                    !bytes
+                        .windows(encoded.len())
+                        .any(|window| window == encoded.as_bytes()),
+                    "the encoded legacy password must not survive in {}",
+                    file.display()
+                );
+            }
+        }
+        for file in &files {
+            std::fs::remove_file(file).ok();
+        }
     }
 
     #[test]
