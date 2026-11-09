@@ -32,8 +32,11 @@ use crate::result_panel::{
 use editing::{CellFocus, InlineEdit, Overlay};
 use pending::new_pending;
 
+mod edit_view;
 mod editing;
+mod overlay;
 mod pending;
+mod save;
 
 const NO_PRIMARY_KEY: &str = "No primary key \u{2014} read-only";
 const VIEW_READ_ONLY: &str = "Views are read-only";

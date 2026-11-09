@@ -1,34 +1,18 @@
-//! Editing in the table data editor: inline cell edits, the pending changes they build, the SQL
-//! preview, and the transactional save. The tab owns the state; these methods change it.
+//! Cell editing for the table data editor: the selected row and focused cell, inline and
+//! viewer edits, and the pending changes they record.
 
 use std::collections::HashMap;
-use std::rc::Rc;
-use std::sync::Arc;
 
 use editor::Editor;
-use gpui::{AnyElement, App, Context, Entity, Focusable, KeyDownEvent, Window, div};
-use tokio::runtime::Runtime;
-use ui::prelude::*;
-use ui::{Button, ButtonStyle, Label, LabelSize};
+use gpui::{AppContext, Context, Entity, Focusable, Window};
 
-use pgblade_core::data_edit::{
-    CellEdit, CellTarget, DataEditError, PlannedStatement, TableRef, generate_statements, seed_text,
-};
-use pgblade_core::driver::{ApplyError, DatabaseSession};
+use pgblade_core::data_edit::{CellEdit, CellTarget, DataEditError, TableRef, seed_text};
 use pgblade_core::result::CellValue;
 
-use super::pending::{
-    OverlayView, cell_overrides, key_for_row, key_text, needs_viewer, new_pending,
-    primary_key_positions, save_error_message, sql_preview, statement_targets,
-};
-use super::{TableDataEditor, input_field};
-use crate::data_grid::CellOverrides;
-use crate::run_with_confirmation;
+use super::TableDataEditor;
+use super::pending::{key_for_row, key_text, needs_viewer, new_pending, primary_key_positions};
 
-const VIEWER_NOTE: &str =
-    "Long or multi-line values are edited here. The full cell viewer arrives in M4.";
 const ROW_NOT_LOADED: &str = "The selected row is no longer loaded \u{2014} select it again";
-const DISCONNECTED_SAVE: &str = "Disconnected \u{2014} reconnect before saving";
 
 /// A single-line input open over the active cell. `prefill` is the text it opened with. Committing
 /// that same text changes nothing. `original` is the stored value's text, or None for an insert.
@@ -62,51 +46,13 @@ pub(super) enum Overlay {
     },
 }
 
-type SaveCallback = Box<dyn FnOnce(&mut App)>;
-
-/// Runs the apply on the runtime that owns the user connection. A join failure becomes an
-/// `ApplyError`, so the caller keeps the pending changes like any other failed save.
-#[cfg(not(test))]
-async fn apply_on_runtime(
-    runtime: &Runtime,
-    session: Arc<dyn DatabaseSession>,
-    statements: Vec<PlannedStatement>,
-) -> Result<Vec<u64>, ApplyError> {
-    match runtime
-        .spawn(async move { session.apply_changes(statements).await })
-        .await
-    {
-        Ok(result) => result,
-        Err(join_error) => Err(ApplyError {
-            statement_index: None,
-            statement: String::new(),
-            kind: pgblade_core::driver::ApplyErrorKind::Query(
-                pgblade_core::error::QueryError::Other {
-                    message: format!("runtime error: {join_error}"),
-                },
-            ),
-        }),
-    }
-}
-
-/// The gpui test scheduler rejects activity on tokio worker threads, so tests await the fake
-/// session inline, as `run_on_runtime` does for queries.
-#[cfg(test)]
-async fn apply_on_runtime(
-    _runtime: &Runtime,
-    session: Arc<dyn DatabaseSession>,
-    statements: Vec<PlannedStatement>,
-) -> Result<Vec<u64>, ApplyError> {
-    session.apply_changes(statements).await
-}
-
 impl TableDataEditor {
     /// Whether the table accepts edits right now.
     pub(super) fn editable(&self) -> bool {
         self.meta.read_only_reason.is_none() && self.can_load() && self.grid.is_some()
     }
 
-    fn table_ref(&self) -> TableRef {
+    pub(super) fn table_ref(&self) -> TableRef {
         TableRef {
             schema: self.target.schema.clone(),
             name: self.target.table.clone(),
@@ -115,7 +61,7 @@ impl TableDataEditor {
 
     /// The target of a grid row: its key for a table row, its insert id for an added row.
     /// Tables without a key have no targets, because every row would share the empty key.
-    fn row_target(&self, row_index: usize) -> Option<CellTarget> {
+    pub(super) fn row_target(&self, row_index: usize) -> Option<CellTarget> {
         let grid = self.grid.as_ref()?;
         if row_index < self.base_row_count {
             if self.meta.primary_key.is_empty() {
@@ -144,14 +90,14 @@ impl TableDataEditor {
         }
     }
 
-    fn selected_row(&self) -> Option<usize> {
+    pub(super) fn selected_row(&self) -> Option<usize> {
         self.selected
             .as_ref()
             .and_then(|target| self.resolve_row(target))
     }
 
     /// The focused cell and its current grid row. Errors say why no action can run.
-    fn focused_cell(&self) -> Result<(CellFocus, usize), String> {
+    pub(super) fn focused_cell(&self) -> Result<(CellFocus, usize), String> {
         let focus = self
             .active_cell
             .clone()
@@ -163,7 +109,12 @@ impl TableDataEditor {
     }
 
     /// Makes `target` the selected row and `column` of it the focused cell.
-    fn focus_cell(&mut self, target: Option<CellTarget>, column: usize, cx: &mut Context<Self>) {
+    pub(super) fn focus_cell(
+        &mut self,
+        target: Option<CellTarget>,
+        column: usize,
+        cx: &mut Context<Self>,
+    ) {
         let unchanged = self
             .active_cell
             .as_ref()
@@ -177,7 +128,7 @@ impl TableDataEditor {
         cx.notify();
     }
 
-    fn column_name(&self, column: usize) -> Option<String> {
+    pub(super) fn column_name(&self, column: usize) -> Option<String> {
         self.grid
             .as_ref()?
             .columns()
@@ -201,7 +152,7 @@ impl TableDataEditor {
         self.sync_selection_highlight();
     }
 
-    fn build_key_index(&self) -> HashMap<String, usize> {
+    pub(super) fn build_key_index(&self) -> HashMap<String, usize> {
         let Some(grid) = self.grid.as_ref() else {
             return HashMap::new();
         };
@@ -219,7 +170,7 @@ impl TableDataEditor {
             .collect()
     }
 
-    fn sync_selection_highlight(&mut self) {
+    pub(super) fn sync_selection_highlight(&mut self) {
         let selected = self.selected_row();
         if let Some(grid) = self.grid.as_mut() {
             grid.clear_selection();
@@ -287,7 +238,7 @@ impl TableDataEditor {
         cx.notify();
     }
 
-    fn open_inline_edit(
+    pub(super) fn open_inline_edit(
         &mut self,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -363,7 +314,7 @@ impl TableDataEditor {
     /// Records committed text for a cell. Text the editor opened with changes nothing. Text equal
     /// to the stored value's original text removes the edit, so nothing is written for a value
     /// the user put back.
-    fn commit_text(
+    pub(super) fn commit_text(
         &mut self,
         target: CellTarget,
         column: usize,
@@ -381,7 +332,7 @@ impl TableDataEditor {
     }
 
     /// Drops the pending edit of one cell, if it has one.
-    fn restore_cell(&mut self, target: CellTarget, column: usize) -> Result<(), String> {
+    pub(super) fn restore_cell(&mut self, target: CellTarget, column: usize) -> Result<(), String> {
         let column_name = self
             .column_name(column)
             .ok_or_else(|| "the column no longer exists".to_string())?;
@@ -399,7 +350,7 @@ impl TableDataEditor {
         cx.notify();
     }
 
-    fn apply_edit(
+    pub(super) fn apply_edit(
         &mut self,
         target: CellTarget,
         column: usize,
@@ -482,7 +433,7 @@ impl TableDataEditor {
     }
 
     /// The selected row's target, or the reason no row action can run.
-    fn selected_target(&mut self, cx: &mut Context<Self>) -> Option<CellTarget> {
+    pub(super) fn selected_target(&mut self, cx: &mut Context<Self>) -> Option<CellTarget> {
         let Some(target) = self.selected.clone() else {
             self.edit_message = Some("Select a row first".to_string());
             cx.notify();
@@ -520,7 +471,7 @@ impl TableDataEditor {
         self.record_outcome(outcome, None, cx);
     }
 
-    fn edited_column_names(&self, target: &CellTarget) -> Vec<String> {
+    pub(super) fn edited_column_names(&self, target: &CellTarget) -> Vec<String> {
         let Some(grid) = self.grid.as_ref() else {
             return Vec::new();
         };
@@ -541,7 +492,7 @@ impl TableDataEditor {
         cx.notify();
     }
 
-    fn record_outcome(
+    pub(super) fn record_outcome(
         &mut self,
         outcome: Result<(), DataEditError>,
         notice: Option<String>,
@@ -552,370 +503,5 @@ impl TableDataEditor {
             Err(error) => Some(error.to_string()),
         };
         cx.notify();
-    }
-
-    pub(super) fn preview_sql(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        match generate_statements(&self.table_ref(), &self.pending) {
-            Ok(statements) => {
-                let text = sql_preview(&statements);
-                let editor = cx.new(|cx| Editor::multi_line(window, cx));
-                editor.update(cx, |editor, cx| {
-                    editor.set_text(text.as_str(), window, cx);
-                    editor.set_read_only(true);
-                });
-                self.overlay = Some(Overlay::Preview { editor });
-                self.edit_message = None;
-            }
-            Err(error) => self.edit_message = Some(error.to_string()),
-        }
-        cx.notify();
-    }
-
-    #[cfg(test)]
-    pub(super) fn preview_text(&self, cx: &App) -> Option<String> {
-        match &self.overlay {
-            Some(Overlay::Preview { editor }) => Some(editor.read(cx).text(cx)),
-            _ => None,
-        }
-    }
-
-    fn open_viewer(
-        &mut self,
-        target: CellTarget,
-        column: usize,
-        prefill: String,
-        original: Option<String>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let editor = cx.new(|cx| Editor::multi_line(window, cx));
-        editor.update(cx, |editor, cx| {
-            editor.set_text(prefill.as_str(), window, cx)
-        });
-        self.overlay = Some(Overlay::Viewer {
-            editor,
-            target,
-            column,
-            prefill,
-            original,
-        });
-        self.edit_message = Some(VIEWER_NOTE.to_string());
-        cx.notify();
-    }
-
-    pub(super) fn commit_viewer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let (editor, target, column, prefill, original) = match self.overlay.as_ref() {
-            Some(Overlay::Viewer {
-                editor,
-                target,
-                column,
-                prefill,
-                original,
-            }) => (
-                editor.clone(),
-                target.clone(),
-                *column,
-                prefill.clone(),
-                original.clone(),
-            ),
-            _ => return,
-        };
-        let text = editor.read(cx).text(cx);
-        match self.commit_text(target, column, &prefill, original.as_deref(), text) {
-            Ok(()) => {
-                self.overlay = None;
-                self.edit_message = None;
-            }
-            Err(message) => self.edit_message = Some(message),
-        }
-        window.focus(&self.focus_handle, cx);
-        cx.notify();
-    }
-
-    pub(super) fn close_overlay(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.overlay = None;
-        window.focus(&self.focus_handle, cx);
-        cx.notify();
-    }
-
-    pub(super) fn save(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.start_save(window, cx, Box::new(|_: &mut App| {}));
-    }
-
-    /// Confirms and runs the pending changes. `on_applied` runs once they are committed. It is
-    /// dropped when the save fails or is cancelled, so a waiter sees that as a failure.
-    pub(super) fn start_save(
-        &mut self,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-        on_applied: SaveCallback,
-    ) {
-        if self.pending.is_empty() {
-            on_applied(cx);
-            return;
-        }
-        if !self.can_load() {
-            self.save_error = Some(DISCONNECTED_SAVE.to_string());
-            cx.notify();
-            return;
-        }
-        let statements = match generate_statements(&self.table_ref(), &self.pending) {
-            Ok(statements) => statements,
-            Err(error) => {
-                self.save_error = Some(error.to_string());
-                cx.notify();
-                return;
-            }
-        };
-        let targets = statement_targets(&self.pending);
-        if targets.len() != statements.len() {
-            self.save_error = Some("the statements do not match the pending changes".to_string());
-            cx.notify();
-            return;
-        }
-        self.save_error = None;
-        self.edit_message = None;
-        cx.notify();
-        let texts: Vec<String> = statements
-            .iter()
-            .map(|statement| statement.sql.clone())
-            .collect();
-        let weak = cx.entity().downgrade();
-        run_with_confirmation(
-            &texts,
-            self.environment,
-            false,
-            window,
-            cx,
-            move |cx: &mut App| {
-                // Confirmation can run synchronously while this editor is already being
-                // updated, so the save starts once that update has finished.
-                cx.defer(move |cx| {
-                    weak.update(cx, |editor, cx| {
-                        editor.run_save(statements, targets, on_applied, cx);
-                    })
-                    .ok();
-                });
-            },
-        );
-    }
-
-    fn run_save(
-        &mut self,
-        statements: Vec<PlannedStatement>,
-        targets: Vec<CellTarget>,
-        on_applied: SaveCallback,
-        cx: &mut Context<Self>,
-    ) {
-        if self.busy || !self.can_load() {
-            self.save_error = Some(DISCONNECTED_SAVE.to_string());
-            cx.notify();
-            return;
-        }
-        self.busy = true;
-        // Applying closes any cursor this editor left open on the connection.
-        self.cursor.set(None);
-        self.save_error = None;
-        cx.notify();
-
-        let session = Arc::clone(&self.session);
-        let runtime = Arc::clone(&self.runtime);
-        cx.spawn(async move |this, cx| {
-            let outcome = apply_on_runtime(&runtime, session, statements).await;
-            this.update(cx, |editor, cx| {
-                editor.finish_save(outcome, &targets, on_applied, cx);
-            })
-            .ok();
-        })
-        .detach();
-    }
-
-    fn finish_save(
-        &mut self,
-        outcome: Result<Vec<u64>, ApplyError>,
-        targets: &[CellTarget],
-        on_applied: SaveCallback,
-        cx: &mut Context<Self>,
-    ) {
-        self.busy = false;
-        match outcome {
-            Ok(_) => {
-                self.pending = new_pending(&self.meta);
-                self.inline_edit = None;
-                self.failed_target = None;
-                self.save_error = None;
-                self.edit_message = None;
-                self.apply_inputs(cx);
-                on_applied(cx);
-            }
-            Err(error) => {
-                self.failed_target = error
-                    .statement_index
-                    .and_then(|index| targets.get(index))
-                    .cloned();
-                self.save_error = Some(save_error_message(&error));
-            }
-        }
-        cx.notify();
-    }
-
-    /// The row and column editing state drawn as a strip above the grid.
-    pub(super) fn render_edit_strip(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
-        if let Some(edit) = self.inline_edit.as_ref() {
-            let column_name = self.column_name(edit.column).unwrap_or_default();
-            return Some(
-                h_flex()
-                    .px_2()
-                    .py_1()
-                    .gap_1()
-                    .items_center()
-                    .child(
-                        Label::new(format!("Editing {column_name}"))
-                            .size(LabelSize::XSmall)
-                            .color(Color::Muted),
-                    )
-                    .child(input_field(
-                        &edit.input,
-                        cx.listener(|this, event: &KeyDownEvent, window, cx| {
-                            // The grid body handles Enter to start an edit; keep it from
-                            // starting a new one right after this input commits.
-                            cx.stop_propagation();
-                            match event.keystroke.key.as_str() {
-                                "enter" => this.commit_inline_edit(window, cx),
-                                "escape" => this.cancel_inline_edit(cx),
-                                _ => {}
-                            }
-                        }),
-                        cx,
-                    ))
-                    .child(
-                        Label::new("Enter commits \u{b7} Esc cancels")
-                            .size(LabelSize::XSmall)
-                            .color(Color::Muted),
-                    )
-                    .into_any_element(),
-            );
-        }
-        let is_insert = matches!(self.active_cell.as_ref()?.target, CellTarget::Inserted(_));
-        Some(
-            h_flex()
-                .px_2()
-                .py_1()
-                .gap_1()
-                .items_center()
-                .child(
-                    Button::new("data-editor-cell-edit", "Edit cell")
-                        .style(ButtonStyle::Subtle)
-                        .label_size(LabelSize::XSmall)
-                        .disabled(!self.editable())
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            this.begin_inline_edit(window, cx);
-                        })),
-                )
-                .child(
-                    Button::new("data-editor-cell-null", "Set NULL")
-                        .style(ButtonStyle::Subtle)
-                        .label_size(LabelSize::XSmall)
-                        .disabled(!self.editable())
-                        .on_click(cx.listener(|this, _, _window, cx| {
-                            this.edit_active_cell(CellEdit::Null, cx);
-                        })),
-                )
-                .when(is_insert, |row| {
-                    row.child(
-                        Button::new("data-editor-cell-default", "Set DEFAULT")
-                            .style(ButtonStyle::Subtle)
-                            .label_size(LabelSize::XSmall)
-                            .disabled(!self.editable())
-                            .on_click(cx.listener(|this, _, _window, cx| {
-                                this.edit_active_cell(CellEdit::Default, cx);
-                            })),
-                    )
-                })
-                .child(
-                    Button::new("data-editor-cell-revert", "Revert cell")
-                        .style(ButtonStyle::Subtle)
-                        .label_size(LabelSize::XSmall)
-                        .on_click(cx.listener(|this, _, _window, cx| this.revert_active_cell(cx))),
-                )
-                .child(div().flex_1())
-                .child(
-                    Label::new(if is_insert { "Added row" } else { "Table row" })
-                        .size(LabelSize::XSmall)
-                        .color(Color::Muted),
-                )
-                .into_any_element(),
-        )
-    }
-
-    /// The preview or viewer panel that replaces the grid, if one is open.
-    pub(super) fn render_overlay(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
-        let (editor, title) = match self.overlay.as_ref()? {
-            Overlay::Preview { editor } => (editor.clone(), "SQL that Save would run"),
-            Overlay::Viewer { editor, .. } => (editor.clone(), "Edit value"),
-        };
-        let is_viewer = matches!(self.overlay, Some(Overlay::Viewer { .. }));
-        let mut panel = v_flex()
-            .size_full()
-            .child(
-                h_flex()
-                    .px_2()
-                    .py_1()
-                    .gap_1()
-                    .items_center()
-                    .child(
-                        Label::new(title)
-                            .size(LabelSize::XSmall)
-                            .color(Color::Muted),
-                    )
-                    .child(div().flex_1())
-                    .when(is_viewer, |row| {
-                        row.child(
-                            Button::new("data-editor-viewer-apply", "Apply")
-                                .style(ButtonStyle::Subtle)
-                                .label_size(LabelSize::XSmall)
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.commit_viewer(window, cx);
-                                })),
-                        )
-                    })
-                    .child(
-                        Button::new("data-editor-overlay-close", "Close")
-                            .style(ButtonStyle::Subtle)
-                            .label_size(LabelSize::XSmall)
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.close_overlay(window, cx);
-                            })),
-                    ),
-            )
-            .child(div().flex_1().overflow_hidden().child(editor));
-        if is_viewer {
-            panel = panel.child(
-                div().px_2().py_1().child(
-                    Label::new("Edits here are staged, like inline edits. Apply to keep them.")
-                        .size(LabelSize::XSmall)
-                        .color(Color::Muted),
-                ),
-            );
-        }
-        Some(panel.into_any_element())
-    }
-
-    /// Cell overrides that draw the pending changes over the grid rows.
-    pub(super) fn grid_overrides(&self) -> Option<CellOverrides> {
-        let grid = self.grid.as_ref()?;
-        let positions = primary_key_positions(grid.columns(), &self.meta.primary_key);
-        let overrides = cell_overrides(&OverlayView {
-            pending: &self.pending,
-            rows: grid.rows(),
-            columns: grid.columns(),
-            base_row_count: self.base_row_count,
-            primary_key_positions: &positions,
-            failed: self.failed_target.as_ref(),
-        });
-        let lookup: CellOverrides = Rc::new(move |row_index, column_index| {
-            overrides.get(&(row_index, column_index)).cloned()
-        });
-        Some(lookup)
     }
 }
