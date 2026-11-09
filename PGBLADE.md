@@ -186,6 +186,10 @@ All generators use actual column names/types when connected:
 | Ctrl+Shift+D | Toggle database panel |
 | Cmd+Shift+P | Command palette (all 102 actions searchable) |
 
+## Requirements
+
+- PostgreSQL 12 or newer. Older servers are refused at connect time, because the schema browser reads generated-column metadata that only exists from PostgreSQL 12.
+
 ## Building
 
 ```bash

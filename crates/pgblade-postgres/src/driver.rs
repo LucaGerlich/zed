@@ -196,6 +196,24 @@ impl PostgresDriver {
     }
 }
 
+/// PostgreSQL 12 added `pg_attribute.attgenerated`, which the schema loader reads.
+const MINIMUM_SERVER_VERSION_NUM: u32 = 120_000;
+
+fn check_minimum_server_version(version_num: &str, release: &str) -> Result<(), ConnectionError> {
+    let number: u32 = version_num
+        .trim()
+        .parse()
+        .map_err(|_| ConnectionError::Other {
+            message: format!("could not read the PostgreSQL server version '{version_num}'"),
+        })?;
+    if number < MINIMUM_SERVER_VERSION_NUM {
+        return Err(ConnectionError::Other {
+            message: format!("PgBlade requires PostgreSQL 12 or newer (server is {release})"),
+        });
+    }
+    Ok(())
+}
+
 #[async_trait]
 impl DatabaseDriver for PostgresDriver {
     async fn connect(
@@ -213,11 +231,19 @@ impl DatabaseDriver for PostgresDriver {
             Self::open_connection(&runtime, config, tls, profile),
         )?;
 
-        let server_version = metadata
-            .query_one("SELECT version()", &[])
+        let version_row = metadata
+            .query_one(
+                "SELECT version(), current_setting('server_version_num'), current_setting('server_version')",
+                &[],
+            )
             .await
-            .map(|row| row.get::<_, String>(0))
-            .unwrap_or_else(|_| "unknown".to_string());
+            .map_err(|e| ConnectionError::Other {
+                message: format!("failed to read the server version: {e}"),
+            })?;
+        let server_version: String = version_row.get(0);
+        let server_version_num: String = version_row.get(1);
+        let server_release: String = version_row.get(2);
+        check_minimum_server_version(&server_version_num, &server_release)?;
 
         if read_only {
             for client in [&metadata, &user] {
@@ -322,6 +348,30 @@ mod tests {
         let profile = test_profile(SslMode::Disable);
         let connector = PostgresDriver::build_tls_connector(&profile).unwrap();
         assert!(connector.is_none());
+    }
+
+    #[test]
+    fn server_twelve_and_newer_is_accepted() {
+        assert!(check_minimum_server_version("120000", "12.0").is_ok());
+        assert!(check_minimum_server_version("160004", "16.4").is_ok());
+    }
+
+    #[test]
+    fn server_older_than_twelve_is_refused_with_its_release() {
+        let error = check_minimum_server_version("119999", "11.23").unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "PgBlade requires PostgreSQL 12 or newer (server is 11.23)"
+        );
+    }
+
+    #[test]
+    fn unreadable_server_version_is_refused() {
+        let error = check_minimum_server_version("", "").unwrap_err();
+        assert!(
+            error.to_string().contains("could not read"),
+            "message was: {error}"
+        );
     }
 
     fn test_profile(ssl_mode: SslMode) -> ConnectionProfile {

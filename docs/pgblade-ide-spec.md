@@ -25,6 +25,7 @@ A full PostgreSQL IDE inside the Zed fork that can replace DBeaver and DataGrip 
 - All database I/O is async and off the UI thread; the UI never blocks on the network.
 - Every user-visible statement execution goes through the shared execution path (splitter → safety check → session) — no ad-hoc string rewriting of user SQL (no injected `LIMIT`).
 - Introspection, health checks and canned admin queries run on a separate metadata connection, never inside the user's transaction.
+- Minimum server version is PostgreSQL 12. The driver refuses older servers at connect time, before the schema tree loads (the loader reads `pg_attribute.attgenerated`).
 - Result rendering is virtualized and must not clone the full result set per frame.
 - Credentials never stored in plaintext or reversible encoding in SQLite once M6 lands; until then keep the existing behavior but do not spread it.
 - New crates/dependencies only when no installed workspace dependency covers the need.
