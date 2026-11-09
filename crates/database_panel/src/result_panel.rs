@@ -2296,12 +2296,11 @@ where
 /// The gpui test scheduler rejects activity on tokio worker threads, so tests await the
 /// session future inline. The fake sessions in the tests never block.
 #[cfg(test)]
-async fn run_on_runtime<T, Fut>(runtime: &Runtime, future: Fut) -> Result<T, QueryError>
+async fn run_on_runtime<T, Fut>(_runtime: &Runtime, future: Fut) -> Result<T, QueryError>
 where
     T: Send + 'static,
     Fut: Future<Output = Result<T, QueryError>> + Send + 'static,
 {
-    let _ = runtime;
     future.await
 }
 
