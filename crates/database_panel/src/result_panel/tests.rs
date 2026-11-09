@@ -86,11 +86,12 @@ fn unsupported<T>() -> Result<T, QueryError> {
 
 #[async_trait]
 impl DatabaseSession for FakeSession {
-    async fn execute(&self, _sql: &str) -> Result<ResultSet, QueryError> {
+    async fn execute(&self, sql: &str) -> Result<ResultSet, QueryError> {
         Ok(ResultSet {
             columns: column(),
             rows: vec![row(7)],
             total_rows: 1,
+            truncated: sql.contains("capped"),
         })
     }
 
@@ -797,6 +798,37 @@ async fn refresh_of_write_statement_executes_nothing(cx: &mut TestAppContext) {
             _ => panic!("expected the re-run notice"),
         }
     });
+}
+
+#[gpui::test]
+async fn metadata_tab_marks_capped_results_as_truncated(cx: &mut TestAppContext) {
+    let runtime = new_runtime();
+    let session = Arc::new(FakeSession::default());
+    let panel = cx.new(ResultPanel::new);
+
+    panel.update(cx, |panel, cx| {
+        panel.run_metadata_query(
+            "SELECT capped".to_string(),
+            None,
+            session.clone(),
+            runtime.clone(),
+            cx,
+        );
+    });
+    wait_until(cx, &panel, idle);
+    panel.read_with(cx, |panel, _| assert!(panel.tabs[0].grid_truncated));
+
+    panel.update(cx, |panel, cx| {
+        panel.run_metadata_query(
+            "SELECT small".to_string(),
+            None,
+            session.clone(),
+            runtime.clone(),
+            cx,
+        );
+    });
+    wait_until(cx, &panel, idle);
+    panel.read_with(cx, |panel, _| assert!(!panel.tabs[1].grid_truncated));
 }
 
 #[gpui::test]

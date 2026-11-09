@@ -70,12 +70,19 @@ pub struct ResultPage {
     pub has_more: bool,
 }
 
+/// Rows a metadata query keeps for display. Later rows are counted but not kept.
+pub const METADATA_ROW_CAP: usize = 5_000;
+
 /// A complete result set (may span multiple pages for display).
 #[derive(Debug, Clone)]
 pub struct ResultSet {
     pub columns: Vec<ColumnMeta>,
+    /// At most `METADATA_ROW_CAP` rows.
     pub rows: Vec<Vec<CellValue>>,
+    /// Every row the statement returned, including those dropped from `rows`.
     pub total_rows: u64,
+    /// Rows were dropped because `rows` reached the cap.
+    pub truncated: bool,
 }
 
 /// Outcome of executing a statement on the user connection.

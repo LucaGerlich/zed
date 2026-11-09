@@ -720,6 +720,29 @@ fn streamed_statement_truncates_at_row_cap() {
 }
 
 #[test]
+fn metadata_query_keeps_capped_rows_and_counts_every_row() {
+    let runtime = test_runtime();
+    if !require_test_db(&runtime) {
+        return;
+    }
+    let session = connect_with(&runtime, &test_profile());
+
+    let capped = runtime
+        .block_on(session.execute("SELECT generate_series(1, 5001)"))
+        .unwrap();
+    assert_eq!(capped.rows.len(), 5_000);
+    assert_eq!(capped.total_rows, 5_001);
+    assert!(capped.truncated);
+
+    let small = runtime
+        .block_on(session.execute("SELECT generate_series(1, 3)"))
+        .unwrap();
+    assert_eq!(small.rows.len(), 3);
+    assert_eq!(small.total_rows, 3);
+    assert!(!small.truncated);
+}
+
+#[test]
 fn vacuum_runs_as_command() {
     let runtime = test_runtime();
     if !require_test_db(&runtime) {

@@ -848,6 +848,10 @@ impl ResultPanel {
         cx: &mut Context<Self>,
     ) {
         self.end_operation(cx);
+        let truncated = result.as_ref().is_ok_and(|result_set| result_set.truncated);
+        if let Some(tab) = self.tab_mut(tab_id) {
+            tab.grid_truncated = truncated;
+        }
         let state = match result {
             Ok(result_set) => ResultState::Success {
                 columns: result_set.columns,
@@ -2104,7 +2108,10 @@ impl ResultPanel {
         let is_filtered = !self.filter_text.is_empty();
 
         // Left: row count + timing (indicate truncation when has_more)
-        let left_info = if grid_truncated {
+        let is_metadata = active.is_some_and(|t| t.origin == QueryOrigin::Metadata);
+        let left_info = if grid_truncated && is_metadata {
+            format!("showing first 5,000 rows in {duration_ms}ms")
+        } else if grid_truncated {
             format!("{total_row_count}+ rows (truncated at {MAX_GRID_ROWS}) in {duration_ms}ms")
         } else if has_more && is_filtered {
             format!(

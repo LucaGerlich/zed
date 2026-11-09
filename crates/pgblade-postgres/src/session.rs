@@ -12,14 +12,12 @@ use tokio_postgres::{CancelToken, Client, NoTls, Statement};
 use pgblade_core::classifier::{TransactionEffect, is_cursor_eligible, transaction_effect};
 use pgblade_core::driver::DatabaseSession;
 use pgblade_core::error::QueryError;
-use pgblade_core::result::{CellValue, ExecutionOutcome, ResultSet};
+use pgblade_core::result::{CellValue, ExecutionOutcome, METADATA_ROW_CAP, ResultSet};
 use pgblade_core::sql_split::{leading_keyword, split_statements};
 
 use crate::error_map::map_query_error;
 use crate::row_convert::{convert_row, extract_columns};
 
-const DEFAULT_PAGE_SIZE: usize = 500;
-const METADATA_MAX_ROWS: usize = DEFAULT_PAGE_SIZE * 10;
 const STREAMED_MAX_ROWS: usize = 10_000;
 const CURSOR_NAME: &str = "pgblade_cursor";
 
@@ -370,27 +368,31 @@ impl DatabaseSession for PostgresSession {
             .map_err(map_query_error)?;
         let mut stream = pin!(stream);
 
+        // Rows past the cap are still counted, so `total_rows` is the real total.
         let mut rows = Vec::new();
+        let mut total_rows: u64 = 0;
         while let Some(result) = stream.next().await {
             let row = result.map_err(map_query_error)?;
-            rows.push(convert_row(&row));
-
-            if rows.len() >= METADATA_MAX_ROWS {
-                tracing::warn!(
-                    max_rows = METADATA_MAX_ROWS,
-                    "result set truncated at {} rows",
-                    rows.len()
-                );
-                break;
+            total_rows += 1;
+            if rows.len() < METADATA_ROW_CAP {
+                rows.push(convert_row(&row));
             }
         }
 
-        let total_rows = rows.len() as u64;
+        let truncated = total_rows > rows.len() as u64;
+        if truncated {
+            tracing::warn!(
+                max_rows = METADATA_ROW_CAP,
+                total_rows,
+                "metadata result truncated for display"
+            );
+        }
 
         Ok(ResultSet {
             columns,
             rows,
             total_rows,
+            truncated,
         })
     }
 
