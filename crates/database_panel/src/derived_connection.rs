@@ -49,6 +49,55 @@ pub fn connections_to_close(target: ConnectionId, open: &[OpenConnection]) -> Ve
     closing
 }
 
+/// Where a file binding is written. Only a saved connection persists; a derived one is
+/// session-only, so the stored binding of the file is left alone.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FileBindingWrite {
+    Persist,
+    SessionOnly,
+    Refuse,
+}
+
+/// Decides how binding a file to `target` is stored. A target that is neither saved nor
+/// open is refused, so a dangling id is never persisted.
+pub fn file_binding_write(
+    target: ConnectionId,
+    saved: &[ConnectionId],
+    open_derived: &[ConnectionId],
+) -> FileBindingWrite {
+    if saved.contains(&target) {
+        FileBindingWrite::Persist
+    } else if open_derived.contains(&target) {
+        FileBindingWrite::SessionOnly
+    } else {
+        FileBindingWrite::Refuse
+    }
+}
+
+/// What to do with a connect that finished. `parent_open` is whether the parent is still
+/// saved and connected; `existing` is an open derived connection to the same database.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LateConnect {
+    Insert,
+    Existing(ConnectionId),
+    ParentClosed,
+}
+
+pub fn late_connect(
+    parent: Option<ConnectionId>,
+    parent_open: bool,
+    existing: Option<ConnectionId>,
+) -> LateConnect {
+    match parent {
+        None => LateConnect::Insert,
+        Some(_) if !parent_open => LateConnect::ParentClosed,
+        Some(_) => match existing {
+            Some(existing) => LateConnect::Existing(existing),
+            None => LateConnect::Insert,
+        },
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use pgblade_core::connection::{Environment, SshAuth, SshConfig, SslMode};
@@ -203,5 +252,64 @@ mod tests {
             },
         ];
         assert_eq!(connections_to_close(derived, &open), vec![derived]);
+    }
+
+    #[test]
+    fn saved_connection_binding_is_persisted() {
+        let saved = ConnectionId::new();
+        assert_eq!(
+            file_binding_write(saved, &[saved], &[]),
+            FileBindingWrite::Persist
+        );
+    }
+
+    #[test]
+    fn derived_connection_binding_is_session_only() {
+        let (root, derived) = (ConnectionId::new(), ConnectionId::new());
+        assert_eq!(
+            file_binding_write(derived, &[root], &[derived]),
+            FileBindingWrite::SessionOnly
+        );
+    }
+
+    #[test]
+    fn unknown_connection_binding_is_refused() {
+        let (root, derived, unknown) = (
+            ConnectionId::new(),
+            ConnectionId::new(),
+            ConnectionId::new(),
+        );
+        assert_eq!(
+            file_binding_write(unknown, &[root], &[derived]),
+            FileBindingWrite::Refuse
+        );
+    }
+
+    #[test]
+    fn late_connect_for_a_closed_parent_is_dropped() {
+        let parent = ConnectionId::new();
+        assert_eq!(
+            late_connect(Some(parent), false, None),
+            LateConnect::ParentClosed
+        );
+        assert_eq!(
+            late_connect(Some(parent), false, Some(ConnectionId::new())),
+            LateConnect::ParentClosed
+        );
+    }
+
+    #[test]
+    fn late_connect_with_an_open_parent_inserts_or_focuses_existing() {
+        let (parent, existing) = (ConnectionId::new(), ConnectionId::new());
+        assert_eq!(late_connect(Some(parent), true, None), LateConnect::Insert);
+        assert_eq!(
+            late_connect(Some(parent), true, Some(existing)),
+            LateConnect::Existing(existing)
+        );
+    }
+
+    #[test]
+    fn late_saved_connect_always_inserts() {
+        assert_eq!(late_connect(None, false, None), LateConnect::Insert);
     }
 }

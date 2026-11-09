@@ -35,7 +35,8 @@ use crate::connection_form::{
 use crate::connection_picker::ConnectionChoice;
 use crate::connection_registry::ConnectionRegistry;
 use crate::derived_connection::{
-    OpenConnection, connections_to_close, derive_profile, existing_derived,
+    FileBindingWrite, LateConnect, OpenConnection, connections_to_close, derive_profile,
+    existing_derived, file_binding_write, late_connect,
 };
 use crate::editor_binding::{
     ActionConnection, ActionTarget, EditorKey, action_target, completion_target,
@@ -1234,6 +1235,8 @@ impl ConnectionPanel {
         cx: &mut Context<Self>,
     ) {
         self.error_message = None;
+        // A result that arrives later must not steal a selection the user made meanwhile
+        let selected_when_requested = self.connections.selected();
 
         let tunnel_task = profile.ssh.enabled.then(|| {
             let ssh_config = profile.ssh.clone();
@@ -1288,20 +1291,38 @@ impl ConnectionPanel {
                         .update(cx, |panel, cx| {
                             // A second open of the same derived database can finish while the
                             // first is in flight; keep the existing node and drop this session.
-                            if let Some(parent_id) = parent {
-                                let open = panel.open_connections();
-                                let database = connect_profile.database.clone();
-                                if let Some(existing) =
-                                    existing_derived(&open, parent_id, &database)
-                                {
-                                    panel.connections.select(existing);
+                            let open = panel.open_connections();
+                            let existing = parent.and_then(|parent_id| {
+                                existing_derived(&open, parent_id, &connect_profile.database)
+                            });
+                            let parent_open = parent.is_some_and(|parent_id| {
+                                panel
+                                    .saved_connections
+                                    .iter()
+                                    .any(|profile| profile.id == parent_id)
+                                    && panel.connections.get(parent_id).is_some()
+                            });
+                            match late_connect(parent, parent_open, existing) {
+                                LateConnect::ParentClosed => {
+                                    // Dropping the session and tunnel here closes them
+                                    panel.pending_actions.remove(&connection_id);
+                                    panel.error_message =
+                                        Some("Parent connection was closed".to_string());
+                                    cx.notify();
+                                    return None;
+                                }
+                                LateConnect::Existing(existing) => {
+                                    panel
+                                        .connections
+                                        .select_for_request(existing, selected_when_requested);
                                     panel.sync_completion_items();
                                     cx.notify();
                                     return None;
                                 }
+                                LateConnect::Insert => {}
                             }
                             // Replacing an entry drops its old session, tunnel and tasks.
-                            panel.connections.insert(
+                            panel.connections.insert_for_request(
                                 connection_id,
                                 ActiveConnection {
                                     profile: connect_profile,
@@ -1317,6 +1338,7 @@ impl ConnectionPanel {
                                     database_error: None,
                                     parent,
                                 },
+                                selected_when_requested,
                             );
                             tracing::info!("database connection established");
                             panel.sync_completion_items();
@@ -1488,6 +1510,8 @@ impl ConnectionPanel {
             return;
         }
 
+        // A derived connection snapshots the parent profile at open time. Edits to the saved
+        // parent reach it only when it is opened again; its password is read from the parent.
         let derived = derive_profile(&root_profile, database);
         let provider = zed_credentials_provider::global(cx);
         let credentials_url = root_profile.credentials_url();
@@ -1700,6 +1724,23 @@ impl ConnectionPanel {
         connection_id: Option<ConnectionId>,
         cx: &mut Context<Self>,
     ) {
+        if let Some(id) = connection_id {
+            let saved: Vec<ConnectionId> = self.saved_connections.iter().map(|p| p.id).collect();
+            let open_derived: Vec<ConnectionId> = self
+                .open_connections()
+                .into_iter()
+                .filter(|open| open.parent.is_some())
+                .map(|open| open.id)
+                .collect();
+            if file_binding_write(id, &saved, &open_derived) == FileBindingWrite::Refuse {
+                self.report_error(
+                    "That connection is no longer open, so the editor was not bound to it."
+                        .to_string(),
+                    cx,
+                );
+                return;
+            }
+        }
         match connection_id {
             Some(id) => {
                 self.editor_bindings.insert(key.clone(), id);
@@ -1711,13 +1752,19 @@ impl ConnectionPanel {
         if let EditorKey::File(path) = &key {
             match path.to_str() {
                 Some(path_text) => {
-                    // A derived connection is session-only. A stored binding is removed rather
-                    // than left pointing at a connection the file was not bound to.
+                    // Only saved connections persist; a derived one leaves the stored binding alone
                     let stored = match connection_id {
-                        Some(id) if !self.is_derived(id) => {
-                            self.storage.save_editor_binding(path_text, &id)
+                        None => self.storage.delete_editor_binding(path_text),
+                        Some(id) => {
+                            let saved: Vec<ConnectionId> =
+                                self.saved_connections.iter().map(|p| p.id).collect();
+                            match file_binding_write(id, &saved, &[]) {
+                                FileBindingWrite::Persist => {
+                                    self.storage.save_editor_binding(path_text, &id)
+                                }
+                                FileBindingWrite::SessionOnly | FileBindingWrite::Refuse => Ok(()),
+                            }
                         }
-                        Some(_) | None => self.storage.delete_editor_binding(path_text),
                     };
                     if let Err(error) = stored {
                         self.report_error(
@@ -2195,6 +2242,7 @@ impl ConnectionPanel {
             if self.is_derived(id) {
                 self.editor_bindings.retain(|_, bound| *bound != id);
             }
+            self.pending_actions.remove(&id);
             self.connections.remove(id);
             self.expanded_nodes.retain(|key| key.connection() != id);
         }
@@ -2250,6 +2298,7 @@ impl ConnectionPanel {
             tracing::error!("could not remove editor bindings of a deleted connection: {error}");
         }
         self.editor_bindings.retain(|_, bound| *bound != id);
+        self.pending_actions.remove(&id);
         self.close_connections(id);
         self.sync_completion_items();
         Self::delete_stored_password(id.credentials_url(), cx);
@@ -3792,9 +3841,6 @@ impl ConnectionPanel {
         rows
     }
 
-    /// Render a compact toolbar with quick action icon buttons for common database tasks.
-    /// Shown when connected, between the connection info bar and the schema tree.
-    /// Row 1: Query/performance tools. Row 2: Server admin tools.
     /// The rows of the "Databases" group. The current database and databases the role
     /// cannot connect to are shown without an open action.
     fn render_database_rows(
@@ -3881,6 +3927,9 @@ impl ConnectionPanel {
             .collect()
     }
 
+    /// Render a compact toolbar with quick action icon buttons for common database tasks.
+    /// Shown when connected, between the connection info bar and the schema tree.
+    /// Row 1: Query/performance tools. Row 2: Server admin tools.
     fn render_toolbar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         v_flex()
             .border_b_1()

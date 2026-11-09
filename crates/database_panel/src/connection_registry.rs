@@ -22,11 +22,35 @@ impl<Entry> Default for ConnectionRegistry<Entry> {
 }
 
 impl<Entry> ConnectionRegistry<Entry> {
-    /// Adds or replaces the entry for `id` and selects it. A replaced entry is
-    /// dropped here, which tears down its session, tunnel and tasks.
-    pub fn insert(&mut self, id: ConnectionId, entry: Entry) {
-        self.selected = Some(id);
+    /// Adds or replaces the entry for `id`, and selects it only when the selection still
+    /// matches `selected_when_requested`. A connect that finishes after the user selected
+    /// something else keeps that selection.
+    pub fn insert_for_request(
+        &mut self,
+        id: ConnectionId,
+        entry: Entry,
+        selected_when_requested: Option<ConnectionId>,
+    ) {
+        if self.selected == selected_when_requested {
+            self.selected = Some(id);
+        }
         self.entries.insert(id, entry);
+    }
+
+    /// Selects an open connection only when the selection still matches
+    /// `selected_when_requested`. Returns false when no entry exists for `id`.
+    pub fn select_for_request(
+        &mut self,
+        id: ConnectionId,
+        selected_when_requested: Option<ConnectionId>,
+    ) -> bool {
+        if !self.entries.contains_key(&id) {
+            return false;
+        }
+        if self.selected == selected_when_requested {
+            self.selected = Some(id);
+        }
+        true
     }
 
     /// Selects an open connection. Returns false, and changes nothing, when no
@@ -83,12 +107,19 @@ impl<Entry> ConnectionRegistry<Entry> {
 mod tests {
     use super::*;
 
+    /// Adds or replaces the entry for `id` and selects it. Production code goes through
+    /// `insert_for_request`; a replaced entry is dropped here, tearing down its session.
+    fn insert<Entry>(registry: &mut ConnectionRegistry<Entry>, id: ConnectionId, entry: Entry) {
+        let selected = registry.selected();
+        registry.insert_for_request(id, entry, selected);
+    }
+
     #[test]
     fn connecting_two_connections_selects_the_latest() {
         let (first, second) = (ConnectionId::new(), ConnectionId::new());
         let mut registry = ConnectionRegistry::default();
-        registry.insert(first, "a");
-        registry.insert(second, "b");
+        insert(&mut registry, first, "a");
+        insert(&mut registry, second, "b");
         assert_eq!(registry.selected(), Some(second));
         assert_eq!(registry.active_id(), Some(second));
         assert_eq!(registry.connected_ids().len(), 2);
@@ -98,8 +129,8 @@ mod tests {
     fn disconnecting_one_keeps_the_other() {
         let (first, second) = (ConnectionId::new(), ConnectionId::new());
         let mut registry = ConnectionRegistry::default();
-        registry.insert(first, "a");
-        registry.insert(second, "b");
+        insert(&mut registry, first, "a");
+        insert(&mut registry, second, "b");
         registry.remove(first);
         assert_eq!(registry.get(first), None);
         assert_eq!(registry.connected_ids(), vec![second]);
@@ -111,9 +142,9 @@ mod tests {
     fn reconnecting_replaces_only_that_entry() {
         let (first, second) = (ConnectionId::new(), ConnectionId::new());
         let mut registry = ConnectionRegistry::default();
-        registry.insert(first, "a1");
-        registry.insert(second, "b");
-        registry.insert(first, "a2");
+        insert(&mut registry, first, "a1");
+        insert(&mut registry, second, "b");
+        insert(&mut registry, first, "a2");
         assert_eq!(registry.get(first), Some(&"a2"));
         assert_eq!(registry.get(second), Some(&"b"));
         assert_eq!(registry.connected_ids().len(), 2);
@@ -123,9 +154,9 @@ mod tests {
     fn only_connection_is_active_without_a_selection() {
         let (first, second) = (ConnectionId::new(), ConnectionId::new());
         let mut registry = ConnectionRegistry::default();
-        registry.insert(first, "a");
+        insert(&mut registry, first, "a");
         registry.remove(first);
-        registry.insert(second, "b");
+        insert(&mut registry, second, "b");
         registry.selected = None;
         assert_eq!(registry.active_id(), Some(second));
     }
@@ -134,8 +165,8 @@ mod tests {
     fn several_connections_without_selection_have_no_active_one() {
         let (first, second) = (ConnectionId::new(), ConnectionId::new());
         let mut registry = ConnectionRegistry::default();
-        registry.insert(first, "a");
-        registry.insert(second, "b");
+        insert(&mut registry, first, "a");
+        insert(&mut registry, second, "b");
         registry.selected = None;
         assert_eq!(registry.active_id(), None);
     }
@@ -144,8 +175,8 @@ mod tests {
     fn removing_the_selected_connection_clears_the_selection() {
         let (first, second) = (ConnectionId::new(), ConnectionId::new());
         let mut registry = ConnectionRegistry::default();
-        registry.insert(first, "a");
-        registry.insert(second, "b");
+        insert(&mut registry, first, "a");
+        insert(&mut registry, second, "b");
         registry.remove(second);
         assert_eq!(registry.selected(), None);
         assert_eq!(registry.active_id(), Some(first));
@@ -155,8 +186,8 @@ mod tests {
     fn select_only_accepts_open_connections() {
         let (open, unknown) = (ConnectionId::new(), ConnectionId::new());
         let mut registry = ConnectionRegistry::default();
-        registry.insert(open, "a");
-        registry.insert(unknown, "b");
+        insert(&mut registry, open, "a");
+        insert(&mut registry, unknown, "b");
         registry.remove(unknown);
         assert!(!registry.select(unknown));
         assert_eq!(registry.selected(), None);
@@ -168,9 +199,50 @@ mod tests {
     fn removing_an_unknown_connection_changes_nothing() {
         let (first, unknown) = (ConnectionId::new(), ConnectionId::new());
         let mut registry = ConnectionRegistry::default();
-        registry.insert(first, "a");
+        insert(&mut registry, first, "a");
         registry.remove(unknown);
         assert_eq!(registry.selected(), Some(first));
         assert_eq!(registry.connected_ids(), vec![first]);
+    }
+
+    #[test]
+    fn late_result_keeps_a_selection_the_user_made_meanwhile() {
+        let (requested, other, late) = (
+            ConnectionId::new(),
+            ConnectionId::new(),
+            ConnectionId::new(),
+        );
+        let mut registry = ConnectionRegistry::default();
+        insert(&mut registry, requested, "a");
+        insert(&mut registry, other, "b");
+        let selected_when_requested = registry.selected();
+        registry.select(requested);
+        registry.insert_for_request(late, "c", selected_when_requested);
+        assert_eq!(registry.get(late), Some(&"c"));
+        assert_eq!(registry.selected(), Some(requested));
+    }
+
+    #[test]
+    fn late_result_is_selected_when_the_selection_did_not_change() {
+        let (first, late) = (ConnectionId::new(), ConnectionId::new());
+        let mut registry = ConnectionRegistry::default();
+        insert(&mut registry, first, "a");
+        let selected_when_requested = registry.selected();
+        registry.insert_for_request(late, "b", selected_when_requested);
+        assert_eq!(registry.selected(), Some(late));
+    }
+
+    #[test]
+    fn select_for_request_respects_a_changed_selection() {
+        let (existing, other) = (ConnectionId::new(), ConnectionId::new());
+        let mut registry = ConnectionRegistry::default();
+        insert(&mut registry, existing, "a");
+        insert(&mut registry, other, "b");
+        registry.select(existing);
+        let selected_when_requested = registry.selected();
+        registry.select(other);
+        assert!(registry.select_for_request(existing, selected_when_requested));
+        assert_eq!(registry.selected(), Some(other));
+        assert!(!registry.select_for_request(ConnectionId::new(), selected_when_requested));
     }
 }
