@@ -1340,7 +1340,7 @@ fn table_sizes_action(workspace: &mut Workspace, window: &mut Window, cx: &mut C
         pg_size_pretty(pg_total_relation_size(schemaname || '.' || tablename)) AS total_size, \
         pg_size_pretty(pg_relation_size(schemaname || '.' || tablename)) AS data_size, \
         pg_size_pretty(pg_total_relation_size(schemaname || '.' || tablename) - pg_relation_size(schemaname || '.' || tablename)) AS index_size, \
-        (SELECT reltuples::bigint FROM pg_class WHERE relname = tablename) AS estimated_rows \
+        (SELECT c.reltuples::bigint FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = pg_tables.schemaname AND c.relname = pg_tables.tablename) AS estimated_rows \
     FROM pg_tables \
     WHERE schemaname NOT IN ('pg_catalog', 'information_schema') \
     ORDER BY pg_total_relation_size(schemaname || '.' || tablename) DESC \
@@ -1815,13 +1815,20 @@ fn view_definition_action(
     let Some(selected) = get_sql_from_editor(&editor, cx) else {
         return;
     };
-    let view_name = selected.trim();
-    let safe_name = connection_panel::sql_string_literal(view_name);
+    let Some((schema, view)) = connection_panel::schema_and_table_literals(selected.trim()) else {
+        show_result_message(
+            workspace,
+            "Select a view name on one line to show its definition",
+            window,
+            cx,
+        );
+        return;
+    };
 
     let sql = format!(
-        "SELECT definition FROM pg_views WHERE viewname = {safe_name} \
+        "SELECT definition FROM pg_views WHERE schemaname = {schema} AND viewname = {view} \
          UNION ALL \
-         SELECT definition FROM pg_matviews WHERE matviewname = {safe_name}"
+         SELECT definition FROM pg_matviews WHERE schemaname = {schema} AND matviewname = {view}"
     );
     execute_system_query(workspace, &sql, window, cx);
 }
@@ -1842,7 +1849,15 @@ fn column_stats_action(
     let Some(selected) = get_sql_from_editor(&editor, cx) else {
         return;
     };
-    let table_name = connection_panel::sql_string_literal(selected.trim());
+    let Some((schema, table)) = connection_panel::schema_and_table_literals(selected.trim()) else {
+        show_result_message(
+            workspace,
+            "Select a table name on one line to show column statistics",
+            window,
+            cx,
+        );
+        return;
+    };
 
     let sql = format!(
         "SELECT \
@@ -1853,7 +1868,7 @@ fn column_stats_action(
             null_frac AS null_fraction, \
             avg_width \
         FROM pg_stats \
-        WHERE tablename = {table_name} \
+        WHERE schemaname = {schema} AND tablename = {table} \
         ORDER BY attname"
     );
     execute_system_query(workspace, &sql, window, cx);
@@ -1965,7 +1980,15 @@ fn view_dependencies_action(
     let Some(selected) = get_sql_from_editor(&editor, cx) else {
         return;
     };
-    let table_name = connection_panel::sql_string_literal(selected.trim());
+    let Some((schema, table)) = connection_panel::schema_and_table_literals(selected.trim()) else {
+        show_result_message(
+            workspace,
+            "Select a table name on one line to show its dependencies",
+            window,
+            cx,
+        );
+        return;
+    };
 
     let sql = format!(
         "SELECT DISTINCT \
@@ -1974,7 +1997,8 @@ fn view_dependencies_action(
             d.deptype AS dependency_type \
         FROM pg_depend d \
         JOIN pg_class c ON c.oid = d.refobjid \
-        WHERE c.relname = {table_name} \
+        JOIN pg_namespace n ON n.oid = c.relnamespace \
+        WHERE n.nspname = {schema} AND c.relname = {table} \
             AND d.deptype IN ('n', 'a') \
             AND d.classid = 'pg_class'::regclass \
         UNION \
@@ -1983,7 +2007,11 @@ fn view_dependencies_action(
             conrelid::regclass AS dependent_object, \
             'fk: ' || conname AS dependency_type \
         FROM pg_constraint \
-        WHERE confrelid = (SELECT oid FROM pg_class WHERE relname = {table_name}) \
+        WHERE confrelid = ( \
+            SELECT c.oid FROM pg_class c \
+            JOIN pg_namespace n ON n.oid = c.relnamespace \
+            WHERE n.nspname = {schema} AND c.relname = {table} \
+        ) \
         ORDER BY dependent_object"
     );
     execute_system_query(workspace, &sql, window, cx);
@@ -2582,7 +2610,15 @@ fn table_structure_action(
     let Some(selected) = get_sql_from_editor(&editor, cx) else {
         return;
     };
-    let table_name = connection_panel::sql_string_literal(selected.trim());
+    let Some((schema, table)) = connection_panel::schema_and_table_literals(selected.trim()) else {
+        show_result_message(
+            workspace,
+            "Select a table name on one line to show its columns",
+            window,
+            cx,
+        );
+        return;
+    };
 
     let sql = format!(
         "SELECT \
@@ -2597,10 +2633,12 @@ fn table_structure_action(
         LEFT JOIN ( \
             SELECT kcu.column_name \
             FROM information_schema.table_constraints tc \
-            JOIN information_schema.key_column_usage kcu ON tc.constraint_name = kcu.constraint_name \
-            WHERE tc.constraint_type = 'PRIMARY KEY' AND tc.table_name = {table_name} \
+            JOIN information_schema.key_column_usage kcu \
+                ON tc.constraint_name = kcu.constraint_name AND kcu.table_schema = tc.table_schema \
+            WHERE tc.constraint_type = 'PRIMARY KEY' \
+                AND tc.table_schema = {schema} AND tc.table_name = {table} \
         ) pk ON pk.column_name = c.column_name \
-        WHERE c.table_name = {table_name} \
+        WHERE c.table_schema = {schema} AND c.table_name = {table} \
         ORDER BY c.ordinal_position"
     );
     execute_system_query(workspace, &sql, window, cx);

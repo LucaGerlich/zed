@@ -100,6 +100,17 @@ pub(crate) fn qualified_name_sql(input: &str) -> Option<String> {
     Some(join_quoted_parts(&parts))
 }
 
+/// Schema and table as SQL string literals for catalog filters. An unqualified name resolves in
+/// `current_schema()`, the schema PostgreSQL itself would pick for it.
+pub(crate) fn schema_and_table_literals(input: &str) -> Option<(String, String)> {
+    let parts = qualified_name_parts(input)?;
+    match parts.as_slice() {
+        [table] => Some(("current_schema()".to_string(), sql_string_literal(table))),
+        [schema, table] => Some((sql_string_literal(schema), sql_string_literal(table))),
+        _ => None,
+    }
+}
+
 /// Each part quoted and joined with dots.
 pub(crate) fn join_quoted_parts(parts: &[String]) -> String {
     parts
@@ -1482,12 +1493,19 @@ impl ConnectionPanel {
     }
 
     /// Show the SQL definition of a view or materialized view.
-    fn show_view_definition(&self, view_name: &str, window: &mut Window, cx: &mut Context<Self>) {
+    fn show_view_definition(
+        &self,
+        schema: &str,
+        view_name: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let safe_schema = sql_string_literal(schema);
         let safe_name = sql_string_literal(view_name);
         let sql = format!(
-            "SELECT definition FROM pg_views WHERE viewname = {safe_name} \
+            "SELECT definition FROM pg_views WHERE schemaname = {safe_schema} AND viewname = {safe_name} \
              UNION ALL \
-             SELECT definition FROM pg_matviews WHERE matviewname = {safe_name}"
+             SELECT definition FROM pg_matviews WHERE schemaname = {safe_schema} AND matviewname = {safe_name}"
         );
         self.execute_metadata_in_result_panel(&sql, window, cx);
     }
@@ -1933,6 +1951,7 @@ impl ConnectionPanel {
         let table_for_trunc = table_name.to_string();
         let schema_for_vac = schema_name.to_string();
         let table_for_vac = table_name.to_string();
+        let schema_for_def = schema_name.to_string();
         let table_for_def = table_name.to_string();
         let schema_for_ref = schema_name.to_string();
         let table_for_ref = table_name.to_string();
@@ -2012,7 +2031,7 @@ impl ConnectionPanel {
                     .style(ButtonStyle::Subtle)
                     .label_size(LabelSize::XSmall)
                     .on_click(cx.listener(move |this, _, window, cx| {
-                        this.show_view_definition(&table_for_def, window, cx);
+                        this.show_view_definition(&schema_for_def, &table_for_def, window, cx);
                     })),
             );
         }
@@ -2623,7 +2642,7 @@ impl ConnectionPanel {
                                 this.execute_metadata_in_result_panel(
                                     "SELECT schemaname || '.' || tablename AS table_name, \
                                      pg_size_pretty(pg_total_relation_size(schemaname || '.' || tablename)) AS total_size, \
-                                     (SELECT reltuples::bigint FROM pg_class WHERE relname = tablename) AS est_rows \
+                                     (SELECT c.reltuples::bigint FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = pg_tables.schemaname AND c.relname = pg_tables.tablename) AS est_rows \
                                      FROM pg_tables WHERE schemaname NOT IN ('pg_catalog', 'information_schema') \
                                      ORDER BY pg_total_relation_size(schemaname || '.' || tablename) DESC LIMIT 20",
                                     window,
@@ -3446,7 +3465,8 @@ impl Panel for ConnectionPanel {
 #[cfg(test)]
 mod tests {
     use super::{
-        LegacyPasswordMigration, legacy_password_migrations, qualified_name_sql, sql_string_literal,
+        LegacyPasswordMigration, legacy_password_migrations, qualified_name_sql,
+        schema_and_table_literals, sql_string_literal,
     };
     use pgblade_core::connection::{
         ConnectionId, ConnectionProfile, Environment, SshConfig, SslMode,
@@ -3495,6 +3515,27 @@ mod tests {
     #[test]
     fn sql_string_literal_quotes_plain_text() {
         assert_eq!(sql_string_literal("users"), "'users'");
+    }
+
+    #[test]
+    fn schema_and_table_literals_default_an_unqualified_name_to_current_schema() {
+        assert_eq!(
+            schema_and_table_literals("users"),
+            Some(("current_schema()".to_string(), "'users'".to_string()))
+        );
+    }
+
+    #[test]
+    fn schema_and_table_literals_take_both_parts_of_a_qualified_name() {
+        assert_eq!(
+            schema_and_table_literals("\"Sales\".o'brien"),
+            Some(("'Sales'".to_string(), "'o''brien'".to_string()))
+        );
+    }
+
+    #[test]
+    fn schema_and_table_literals_refuse_three_parts() {
+        assert_eq!(schema_and_table_literals("db.public.users"), None);
     }
 
     #[test]
