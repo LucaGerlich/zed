@@ -6,13 +6,24 @@ use std::cmp::Ordering;
 use std::rc::Rc;
 use std::sync::Arc;
 
+mod column_widths;
 mod menus;
 
-use gpui::{AnyElement, App, Entity, FontWeight, SharedString, Window, div};
+use gpui::{
+    AbsoluteLength, AnyElement, App, DefiniteLength, Empty, Entity, FontWeight, Pixels,
+    SharedString, Window, div, px,
+};
 use ui::prelude::*;
-use ui::{Label, LabelCommon, LabelSize, Table, TableInteractionState, right_click_menu};
+use ui::table_row::IntoTableRow;
+use ui::{
+    ColumnWidthConfig, Label, LabelCommon, LabelSize, StaticColumnWidths, Table,
+    TableInteractionState, right_click_menu,
+};
 
 use crate::copy_formats::{CopyFormat, CopyInput, cell_text, format_rows};
+use column_widths::{
+    CELL_CHAR_WIDTH, ROW_NUMBER_COLUMN_WIDTH, auto_fit_width, width_from_drag, widths_for,
+};
 use menus::build_cell_menu;
 
 pub(crate) use menus::copy_as_popover;
@@ -45,6 +56,17 @@ pub(crate) type CellCallback = Rc<dyn Fn(usize, usize, CellClick, &mut Window, &
 /// Invoked from a header click with the column index, or from a row click with the row's index
 /// into `rows`.
 pub(crate) type GridCallback = Rc<dyn Fn(usize, &mut Window, &mut App)>;
+
+/// Invoked while a column border is dragged, with the column index and the pointer's x measured
+/// from the table's left edge.
+pub(crate) type ColumnResizeCallback = Rc<dyn Fn(usize, Pixels, &mut Window, &mut App)>;
+
+/// The payload of a column border drag. It is read back by the table's drag-move listener.
+#[derive(Clone)]
+struct DraggedGridColumn(usize);
+
+/// Width of the strip at a header's right edge that starts a drag or a double-click fit.
+const RESIZE_HANDLE_WIDTH: f32 = 6.0;
 
 /// A choice in a cell's context menu, with the cell's row index and column index.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -81,6 +103,8 @@ pub(crate) struct DataGrid {
     /// Indices into `rows`, so the selection follows its rows through sorting and filtering.
     selection: Option<GridSelection>,
     visible: Option<VisibleRows>,
+    /// One width per data column, in pixels. Survives appended pages, sorts and filters.
+    column_widths: Vec<Pixels>,
 }
 
 /// The visible row order for one sort and filter. Valid until the rows change.
@@ -93,12 +117,59 @@ struct VisibleRows {
 
 impl DataGrid {
     pub(crate) fn new(columns: Vec<ColumnMeta>, rows: Vec<Vec<CellValue>>) -> Self {
+        let column_widths = fitted_widths(&columns, &rows);
         Self {
             columns,
             rows: Arc::new(rows),
             sort: None,
             selection: None,
             visible: None,
+            column_widths,
+        }
+    }
+
+    /// Takes the widths of `previous` when both grids have the same columns, so a re-run keeps
+    /// the layout the user set. See `widths_for`.
+    pub(crate) fn keep_widths_from(&mut self, previous: &DataGrid) {
+        let fitted = std::mem::take(&mut self.column_widths);
+        self.column_widths = widths_for(
+            &self.columns,
+            Some((&previous.columns, &previous.column_widths)),
+            move || fitted,
+        );
+    }
+
+    pub(crate) fn column_widths(&self) -> &[Pixels] {
+        &self.column_widths
+    }
+
+    /// Sets a column's width from a dragged border. `pointer_x` is measured from the table's left
+    /// edge.
+    pub(crate) fn drag_column(&mut self, column: usize, pointer_x: Pixels) {
+        let width = width_from_drag(&self.column_widths, column, pointer_x);
+        if let Some(slot) = self.column_widths.get_mut(column) {
+            *slot = width;
+        }
+    }
+
+    /// Fits a column to its header and the rows visible under `filter`.
+    pub(crate) fn fit_column(&mut self, column: usize, filter: &str) {
+        let Some(column_meta) = self.columns.get(column) else {
+            return;
+        };
+        let visible = self.visible_indices(filter);
+        let cells = visible
+            .iter()
+            .filter_map(|&row| self.rows.get(row))
+            .filter_map(|cells| cells.get(column));
+        let texts = display_texts(column_meta, cells);
+        let fitted = auto_fit_width(
+            &column_meta.name,
+            texts.iter().map(String::as_str),
+            px(CELL_CHAR_WIDTH),
+        );
+        if let Some(slot) = self.column_widths.get_mut(column) {
+            *slot = fitted;
         }
     }
 
@@ -429,12 +500,43 @@ fn type_color(type_name: &str) -> Color {
     }
 }
 
+/// Each column fitted to its header and the given rows. Masking is ignored here: a masked value is
+/// shorter than its text, so the fit errs on the wide side for sensitive columns.
+fn fitted_widths(columns: &[ColumnMeta], rows: &[Vec<CellValue>]) -> Vec<Pixels> {
+    columns
+        .iter()
+        .enumerate()
+        .map(|(index, column)| {
+            let cells = rows.iter().filter_map(|row| row.get(index));
+            let texts = display_texts(column, cells);
+            auto_fit_width(
+                &column.name,
+                texts.iter().map(String::as_str),
+                px(CELL_CHAR_WIDTH),
+            )
+        })
+        .collect()
+}
+
+fn display_texts<'a>(
+    column: &ColumnMeta,
+    cells: impl Iterator<Item = &'a CellValue>,
+) -> Vec<String> {
+    cells
+        .map(|cell| cell_view(cell, Some(column), false).0)
+        .collect()
+}
+
 /// What `render_table` needs beyond the grid itself.
 pub(crate) struct TableOptions {
     pub(crate) interaction: Entity<TableInteractionState>,
     pub(crate) masking_enabled: bool,
     pub(crate) overrides: Option<CellOverrides>,
     pub(crate) on_sort: GridCallback,
+    /// Called while a header border is dragged.
+    pub(crate) on_resize_column: ColumnResizeCallback,
+    /// Called when a header border is double-clicked, to fit that column to the visible rows.
+    pub(crate) on_fit_column: GridCallback,
     pub(crate) on_select: GridCallback,
     /// When set, cells are clickable and a click on a cell does not select its row.
     pub(crate) on_cell_click: Option<CellCallback>,
@@ -455,6 +557,8 @@ pub(crate) fn render_table(
         masking_enabled,
         overrides,
         on_sort,
+        on_resize_column,
+        on_fit_column,
         on_select,
         on_cell_click,
         on_cell_menu,
@@ -482,26 +586,21 @@ pub(crate) fn render_table(
             }
             _ => "",
         };
-        let on_sort = Rc::clone(&on_sort);
-        header_cells.push(
-            div()
-                .id(SharedString::from(format!("col-h-{column_index}")))
-                .cursor_pointer()
-                .on_click(move |_, window, cx| on_sort(column_index, window, cx))
-                .child(
-                    Label::new(format!("{}{sort_indicator}", column.name))
-                        .size(LabelSize::XSmall)
-                        .weight(FontWeight::SEMIBOLD),
-                )
-                .into_any_element(),
-        );
+        header_cells.push(header_cell(
+            column_index,
+            format!("{}{sort_indicator}", column.name),
+            Rc::clone(&on_sort),
+            Rc::clone(&on_fit_column),
+        ));
     }
 
     let row_count = visible.len();
     let col_count = columns.len() + 1; // +1 for row number column
     let visible_for_clicks = Arc::clone(&visible);
+    let width_config = table_width_config(grid.column_widths());
 
-    Table::new(col_count)
+    let table = Table::new(col_count)
+        .width_config(width_config)
         .header(header_cells)
         .striped()
         .uniform_list("result-data", row_count, {
@@ -611,7 +710,75 @@ pub(crate) fn render_table(
                     .on_click(move |_, window, cx| on_select(row_index, window, cx))
                     .into_any_element()
             }
+        });
+
+    div()
+        .id("grid-body")
+        .size_full()
+        .on_drag_move::<DraggedGridColumn>(move |event, window, cx| {
+            let column = event.drag(cx).0;
+            let pointer_x = event.event.position.x - event.bounds.left();
+            on_resize_column(column, pointer_x, window, cx);
         })
+        .child(table)
+}
+
+/// One header cell: a click sorts, and a strip at its right edge drags the column's width. A
+/// double-click on that strip fits the column to the visible rows.
+fn header_cell(
+    column_index: usize,
+    label: String,
+    on_sort: GridCallback,
+    on_fit: GridCallback,
+) -> AnyElement {
+    let resize_handle = div()
+        .id(SharedString::from(format!("col-resize-{column_index}")))
+        .absolute()
+        .top_0()
+        .right_0()
+        .h_full()
+        .w(px(RESIZE_HANDLE_WIDTH))
+        .cursor_col_resize()
+        .on_click(move |event, window, cx| {
+            if event.click_count() >= 2 {
+                on_fit(column_index, window, cx);
+            }
+            // Keeps a border click from also sorting the column.
+            cx.stop_propagation();
+        })
+        .on_drag(DraggedGridColumn(column_index), |_, _, _, cx| {
+            cx.new(|_| Empty)
+        });
+    div()
+        .id(SharedString::from(format!("col-h-{column_index}")))
+        .relative()
+        .cursor_pointer()
+        .on_click(move |_, window, cx| on_sort(column_index, window, cx))
+        .child(
+            Label::new(label)
+                .size(LabelSize::XSmall)
+                .weight(FontWeight::SEMIBOLD),
+        )
+        .child(resize_handle)
+        .into_any_element()
+}
+
+/// Fixes every column at its width, with the row-number column first. The table's width is the
+/// sum, so the grid scrolls sideways when the columns are wider than the panel.
+fn table_width_config(column_widths: &[Pixels]) -> ColumnWidthConfig {
+    let widths: Vec<Pixels> = std::iter::once(px(ROW_NUMBER_COLUMN_WIDTH))
+        .chain(column_widths.iter().copied())
+        .collect();
+    let total: Pixels = widths.iter().copied().sum();
+    let column_count = widths.len();
+    let definite = widths
+        .into_iter()
+        .map(|width| DefiniteLength::Absolute(AbsoluteLength::Pixels(width)))
+        .collect::<Vec<_>>();
+    ColumnWidthConfig::Static {
+        widths: StaticColumnWidths::Explicit(definite.into_table_row(column_count)),
+        table_width: Some(DefiniteLength::Absolute(AbsoluteLength::Pixels(total))),
+    }
 }
 
 /// Mask a cell's display value when data masking is enabled.

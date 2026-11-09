@@ -1,3 +1,4 @@
+use super::column_widths::{MAX_COLUMN_WIDTH, MIN_COLUMN_WIDTH};
 use super::*;
 
 fn sort_by(column: usize, ascending: bool) -> Option<SortSpec> {
@@ -455,4 +456,69 @@ fn copy_as_falls_back_to_visible_rows_when_the_selection_is_filtered_out() {
             .as_deref(),
         Some("name\r\nbeta\r\n")
     );
+}
+
+fn text_cell(value: &str) -> CellValue {
+    CellValue::Text(value.to_string())
+}
+
+#[test]
+fn new_grid_fits_each_column_to_its_first_page() {
+    let rows = vec![vec![text_cell("1"), text_cell("abcdefghij")]];
+    let grid = DataGrid::new(vec![text_column("id"), text_column("name")], rows);
+    assert_eq!(
+        grid.column_widths().to_vec(),
+        vec![px(MIN_COLUMN_WIDTH), px(81.0)]
+    );
+}
+
+#[test]
+fn appended_pages_keep_the_widths() {
+    let mut grid = DataGrid::new(vec![text_column("name")], vec![vec![text_cell("ab")]]);
+    let before = grid.column_widths().to_vec();
+    grid.append_rows(vec![vec![text_cell(&"x".repeat(400))]]);
+    assert_eq!(grid.column_widths().to_vec(), before);
+}
+
+#[test]
+fn rerun_with_the_same_columns_keeps_dragged_widths() {
+    let mut previous = DataGrid::new(vec![text_column("name")], Vec::new());
+    previous.drag_column(0, px(ROW_NUMBER_COLUMN_WIDTH + 300.0));
+    let mut next = DataGrid::new(vec![text_column("name")], vec![vec![text_cell("ab")]]);
+    next.keep_widths_from(&previous);
+    assert_eq!(next.column_widths().to_vec(), vec![px(300.0)]);
+}
+
+#[test]
+fn rerun_with_different_column_types_refits_the_widths() {
+    let mut previous = DataGrid::new(vec![text_column("name")], Vec::new());
+    previous.drag_column(0, px(ROW_NUMBER_COLUMN_WIDTH + 300.0));
+    let mut next = DataGrid::new(vec![integer_column("name")], Vec::new());
+    next.keep_widths_from(&previous);
+    // Header "name" plus the sort indicator is six characters: 6 * 6.5 + 16.
+    assert_eq!(next.column_widths().to_vec(), vec![px(55.0)]);
+}
+
+#[test]
+fn fitting_a_column_uses_only_the_visible_rows() {
+    let rows = vec![vec![text_cell("short")], vec![text_cell(&"y".repeat(300))]];
+    let mut grid = DataGrid::new(vec![text_column("c")], rows);
+    grid.fit_column(0, "short");
+    // Five characters at 6.5px plus 16px of padding, just above the minimum. The 300-character
+    // row is hidden by the filter, so it must not widen the column.
+    assert_eq!(grid.column_widths().to_vec(), vec![px(48.5)]);
+    grid.fit_column(0, "");
+    assert_eq!(grid.column_widths().to_vec(), vec![px(MAX_COLUMN_WIDTH)]);
+}
+
+#[test]
+fn sorting_and_filtering_keep_the_widths() {
+    let mut grid = DataGrid::new(
+        vec![text_column("name")],
+        vec![vec![text_cell("b")], vec![text_cell("a")]],
+    );
+    grid.drag_column(0, px(ROW_NUMBER_COLUMN_WIDTH + 200.0));
+    grid.toggle_sort(0);
+    let _ = grid.visible_indices("a");
+    assert_eq!(grid.column_widths().to_vec(), vec![px(200.0)]);
 }

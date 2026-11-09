@@ -19,8 +19,8 @@ use workspace::dock::{DockPosition, Panel, PanelEvent};
 use crate::cell_viewer::{CellViewerRequest, grid_cell_request};
 use crate::copy_formats::{CopyFormat, sql_literal};
 use crate::data_grid::{
-    CellCallback, CellClick, CellMenuAction, CellMenuCallback, DataGrid, GridCallback, SortSpec,
-    TableOptions, copy_as_popover, render_table,
+    CellCallback, CellClick, CellMenuAction, CellMenuCallback, ColumnResizeCallback, DataGrid,
+    GridCallback, SortSpec, TableOptions, copy_as_popover, render_table,
 };
 use crate::export::{
     ExportFormat, ExportOutcome, ExportRequest, default_export_directory, export_popover,
@@ -664,9 +664,36 @@ impl ResultPanel {
         self.tabs.iter_mut().find(|tab| tab.id == tab_id)
     }
 
-    fn set_tab_state(&mut self, tab_id: u64, state: ResultState) {
+    fn set_tab_state(&mut self, tab_id: u64, mut state: ResultState) {
+        let previous = self
+            .tabs
+            .iter()
+            .find(|tab| tab.id == tab_id)
+            .map(|tab| &tab.state);
+        if let (
+            ResultState::Success { grid, .. },
+            Some(ResultState::Success { grid: previous, .. }),
+        ) = (&mut state, previous)
+        {
+            grid.keep_widths_from(previous);
+        }
         if let Some(tab) = self.tab_mut(tab_id) {
             tab.state = state;
+        }
+    }
+
+    fn resize_column(&mut self, column: usize, pointer_x: Pixels, cx: &mut Context<Self>) {
+        if let Some(grid) = self.active_grid_mut() {
+            grid.drag_column(column, pointer_x);
+            cx.notify();
+        }
+    }
+
+    fn fit_column(&mut self, column: usize, cx: &mut Context<Self>) {
+        let filter = self.filter_text.clone();
+        if let Some(grid) = self.active_grid_mut() {
+            grid.fit_column(column, &filter);
+            cx.notify();
         }
     }
 
@@ -2134,6 +2161,22 @@ impl ResultPanel {
                     .ok();
             })
         };
+        let on_resize_column: ColumnResizeCallback = {
+            let this = this.clone();
+            Rc::new(
+                move |column: usize, pointer_x: Pixels, _window: &mut Window, cx: &mut App| {
+                    this.update(cx, |panel, cx| panel.resize_column(column, pointer_x, cx))
+                        .ok();
+                },
+            )
+        };
+        let on_fit_column: GridCallback = {
+            let this = this.clone();
+            Rc::new(move |column: usize, _window: &mut Window, cx: &mut App| {
+                this.update(cx, |panel, cx| panel.fit_column(column, cx))
+                    .ok();
+            })
+        };
         let on_cell_click: CellCallback = {
             let this = this.clone();
             Rc::new(
@@ -2177,6 +2220,8 @@ impl ResultPanel {
                 masking_enabled: self.data_masking_enabled,
                 overrides: None,
                 on_sort,
+                on_resize_column,
+                on_fit_column,
                 on_select,
                 on_cell_click: Some(on_cell_click),
                 on_cell_menu: Some(on_cell_menu),

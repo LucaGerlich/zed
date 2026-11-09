@@ -10,8 +10,8 @@ use ui::{Button, ButtonStyle, Label, LabelSize};
 use crate::CopySelection;
 use crate::copy_formats::CopyFormat;
 use crate::data_grid::{
-    CellCallback, CellClick, CellMenuAction, CellMenuCallback, DataGrid, GridCallback,
-    TableOptions, copy_as_popover, render_table,
+    CellCallback, CellClick, CellMenuAction, CellMenuCallback, ColumnResizeCallback, DataGrid,
+    GridCallback, TableOptions, copy_as_popover, render_table,
 };
 
 use super::TableDataEditor;
@@ -186,6 +186,26 @@ impl TableDataEditor {
                 }
             })
         };
+        let on_resize_column: ColumnResizeCallback = {
+            let weak = weak.clone();
+            Rc::new(
+                move |column: usize, pointer_x: Pixels, _window: &mut Window, cx: &mut App| {
+                    if let Err(error) =
+                        weak.update(cx, |editor, cx| editor.resize_column(column, pointer_x, cx))
+                    {
+                        tracing::warn!(%error, "table editor closed before a column resize");
+                    }
+                },
+            )
+        };
+        let on_fit_column: GridCallback = {
+            let weak = weak.clone();
+            Rc::new(move |column: usize, _window: &mut Window, cx: &mut App| {
+                if let Err(error) = weak.update(cx, |editor, cx| editor.fit_column(column, cx)) {
+                    tracing::warn!(%error, "table editor closed before a column fit");
+                }
+            })
+        };
         let on_select: GridCallback = Rc::new(
             move |row_index: usize, _window: &mut Window, cx: &mut App| {
                 if let Err(error) = weak.update(cx, |editor, cx| editor.select_row(row_index, cx)) {
@@ -232,6 +252,8 @@ impl TableDataEditor {
                 masking_enabled: false,
                 overrides: self.grid_overrides(),
                 on_sort,
+                on_resize_column,
+                on_fit_column,
                 on_select,
                 on_cell_click: Some(on_cell_click),
                 on_cell_menu: Some(on_cell_menu),

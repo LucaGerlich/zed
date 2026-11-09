@@ -434,7 +434,11 @@ impl TableDataEditor {
                             .and_then(DataGrid::sort_spec)
                             .filter(|spec| spec.column < columns.len());
                         self.base_row_count = rows.len();
-                        self.grid = Some(DataGrid::new(columns, rows).with_sort(sort));
+                        let mut grid = DataGrid::new(columns, rows).with_sort(sort);
+                        if let Some(previous) = self.grid.as_ref() {
+                            grid.keep_widths_from(previous);
+                        }
+                        self.grid = Some(grid);
                         self.sync_insert_rows();
                     }
                     PageKind::Append => self.append_table_rows(rows),
@@ -465,6 +469,20 @@ impl TableDataEditor {
         if let Some(grid) = self.grid.as_mut() {
             grid.toggle_sort(column);
             grid.refresh_visible_indices("");
+        }
+        cx.notify();
+    }
+
+    fn resize_column(&mut self, column: usize, pointer_x: Pixels, cx: &mut Context<Self>) {
+        if let Some(grid) = self.grid.as_mut() {
+            grid.drag_column(column, pointer_x);
+        }
+        cx.notify();
+    }
+
+    fn fit_column(&mut self, column: usize, cx: &mut Context<Self>) {
+        if let Some(grid) = self.grid.as_mut() {
+            grid.fit_column(column, "");
         }
         cx.notify();
     }
