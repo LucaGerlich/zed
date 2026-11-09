@@ -994,6 +994,49 @@ fn failed_statement_leaves_session_usable() {
 }
 
 #[test]
+fn error_position_is_relative_to_user_text_on_cursor_path() {
+    let runtime = test_runtime();
+    if !require_test_db(&runtime) {
+        return;
+    }
+    let session = connect_with(&runtime, &test_profile());
+
+    runtime.block_on(async {
+        let sql = "SELECT nope FROM users";
+        let err = session
+            .execute_user(sql, 500)
+            .await
+            .expect_err("unknown column should fail");
+        assert!(
+            matches!(&err, QueryError::Postgres(details) if details.position == Some(8)),
+            "cursor path should report the position in the user's text, got: {err:?}"
+        );
+    });
+}
+
+#[test]
+fn error_position_is_relative_to_user_text_on_direct_path() {
+    let runtime = test_runtime();
+    if !require_test_db(&runtime) {
+        return;
+    }
+    let session = connect_with(&runtime, &test_profile());
+
+    runtime.block_on(async {
+        let sql = "UPDATE users SET nope = 1 WHERE id = 1";
+        let expected = sql.find("nope").map(|byte| sql[..byte].chars().count() + 1);
+        let err = session
+            .execute_user(sql, 500)
+            .await
+            .expect_err("unknown column should fail");
+        assert!(
+            matches!(&err, QueryError::Postgres(details) if details.position == expected.map(|p| p as u32)),
+            "direct path should report its own position, got: {err:?}"
+        );
+    });
+}
+
+#[test]
 fn with_queries_use_cursor_unless_data_modifying() {
     let runtime = test_runtime();
     if !require_test_db(&runtime) {

@@ -103,3 +103,64 @@ fn error_chain_message(error: &tokio_postgres::Error) -> String {
     }
     message
 }
+
+/// Rebases a server position from wrapped SQL onto the caller's text. The server counts from
+/// the start of the wrapped statement, so a position inside the wrapper has no meaning for
+/// the user and is dropped.
+pub fn position_within_user_text(error: QueryError, wrapper_chars: u32) -> QueryError {
+    match error {
+        QueryError::Postgres(mut details) => {
+            details.position = details
+                .position
+                .and_then(|position| position.checked_sub(wrapper_chars))
+                .filter(|position| *position >= 1);
+            QueryError::Postgres(details)
+        }
+        other => other,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn postgres_error(position: Option<u32>) -> QueryError {
+        QueryError::Postgres(Box::new(PostgresErrorDetails {
+            code: "42703".to_string(),
+            severity: "ERROR".to_string(),
+            message: "column does not exist".to_string(),
+            detail: None,
+            hint: None,
+            position,
+        }))
+    }
+
+    fn position_of(error: &QueryError) -> Option<u32> {
+        match error {
+            QueryError::Postgres(details) => details.position,
+            _ => None,
+        }
+    }
+
+    #[test]
+    fn rebases_position_past_the_wrapper() {
+        let rebased = position_within_user_text(postgres_error(Some(51)), 43);
+        assert_eq!(position_of(&rebased), Some(8));
+    }
+
+    #[test]
+    fn drops_position_that_falls_inside_the_wrapper() {
+        let inside = position_within_user_text(postgres_error(Some(10)), 43);
+        assert_eq!(position_of(&inside), None);
+        let at_wrapper_end = position_within_user_text(postgres_error(Some(43)), 43);
+        assert_eq!(position_of(&at_wrapper_end), None);
+    }
+
+    #[test]
+    fn keeps_errors_without_position() {
+        let rebased = position_within_user_text(postgres_error(None), 43);
+        assert_eq!(position_of(&rebased), None);
+        let other = position_within_user_text(QueryError::NotConnected, 43);
+        assert!(matches!(other, QueryError::NotConnected));
+    }
+}

@@ -19,7 +19,7 @@ use pgblade_core::error::QueryError;
 use pgblade_core::result::{CellValue, CursorToken, ExecutionOutcome, METADATA_ROW_CAP, ResultSet};
 use pgblade_core::sql_split::{leading_keyword, split_statements};
 
-use crate::error_map::map_query_error;
+use crate::error_map::{map_query_error, position_within_user_text};
 use crate::row_convert::{convert_row, extract_columns};
 
 const STREAMED_MAX_ROWS: usize = 10_000;
@@ -417,15 +417,14 @@ impl UserConnection {
         page_size: usize,
     ) -> Result<ExecutionOutcome, QueryError> {
         let statement = sql.trim_end_matches(|c: char| c.is_whitespace() || c == ';');
+        let wrapper = format!("DECLARE {CURSOR_NAME} NO SCROLL CURSOR FOR ");
+        let wrapper_chars = u32::try_from(wrapper.chars().count()).unwrap_or(u32::MAX);
         // Extended protocol: unlike a simple query it rejects stacked statements
         // such as `SELECT 1; COMMIT`.
         self.user
-            .execute(
-                &format!("DECLARE {CURSOR_NAME} NO SCROLL CURSOR FOR {statement}"),
-                &[],
-            )
+            .execute(&format!("{wrapper}{statement}"), &[])
             .await
-            .map_err(map_query_error)?;
+            .map_err(|error| position_within_user_text(map_query_error(error), wrapper_chars))?;
         if let Some(cursor) = state.cursor.as_mut() {
             cursor.declared = true;
         }
