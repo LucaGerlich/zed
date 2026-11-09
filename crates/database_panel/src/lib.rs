@@ -690,6 +690,7 @@ pub fn init(cx: &mut App) {
 }
 
 fn get_sql_from_editor(editor: &Entity<Editor>, cx: &mut Context<Workspace>) -> Option<String> {
+    let is_sql = is_sql_editor(editor.read(cx), cx);
     let sql = editor.update(cx, |editor, cx| {
         let snapshot = editor.display_snapshot(cx);
         let selections = editor.selections.all::<language::Point>(&snapshot);
@@ -710,15 +711,19 @@ fn get_sql_from_editor(editor: &Entity<Editor>, cx: &mut Context<Workspace>) -> 
         }
     });
 
-    let trimmed = sql.trim();
-    if trimmed.is_empty() {
+    sql_text_for_buffer(sql, is_sql)
+}
+
+/// SQL buffers are used verbatim. Other files may hold SQL inside string literals, so
+/// their delimiters and concatenation artifacts are removed.
+fn sql_text_for_buffer(text: String, is_sql_buffer: bool) -> Option<String> {
+    if text.trim().is_empty() {
         return None;
     }
-
-    // Strip common string delimiters from code files
-    let cleaned = strip_string_delimiters(trimmed);
-
-    Some(cleaned)
+    if is_sql_buffer {
+        return Some(text);
+    }
+    Some(strip_string_delimiters(text.trim()))
 }
 
 /// Strip common string delimiters so SQL selected inside Python, JS, Rust, Go,
@@ -777,8 +782,9 @@ pub(crate) enum RunMode {
 /// Resolves the statements a run command should execute.
 ///
 /// `selection` is a byte range into `text`; an empty range is treated as no selection.
-/// Non-SQL buffers (Python, JS, ...) may hold SQL inside string literals, so their text
-/// is unquoted before splitting. SQL buffers are never altered.
+/// Non-SQL buffers (Python, JS, ...) only run an explicit selection, which is unquoted
+/// before splitting, because surrounding source code is not SQL. SQL buffers are never
+/// altered.
 pub(crate) fn statements_to_run(
     text: &str,
     selection: Option<std::ops::Range<usize>>,
@@ -794,11 +800,12 @@ pub(crate) fn statements_to_run(
         }
     };
 
-    if let Some(selected) = selection
-        .filter(|range| !range.is_empty())
-        .and_then(|range| text.get(range))
-    {
+    let selection = selection.filter(|range| !range.is_empty());
+    if let Some(selected) = selection.and_then(|range| text.get(range)) {
         return split_to_strings(&prepare(selected));
+    }
+    if !is_sql_buffer {
+        return Vec::new();
     }
 
     match mode {
@@ -829,6 +836,29 @@ fn is_sql_buffer(language_name: Option<&str>, extension: Option<&str>, has_file:
     sql_language || sql_extension || scratch
 }
 
+fn is_sql_editor(editor: &Editor, cx: &App) -> bool {
+    let Some(buffer) = editor.buffer().read(cx).as_singleton() else {
+        return false;
+    };
+    let buffer = buffer.read(cx);
+    let language_name = buffer.language().map(|language| language.name());
+    let extension = buffer.file().and_then(|file| file.path().extension());
+    is_sql_buffer(
+        language_name.as_ref().map(|name| name.as_ref()),
+        extension,
+        buffer.file().is_some(),
+    )
+}
+
+/// The message shown when a run command resolves to no statements.
+fn empty_run_message(is_sql_buffer: bool, has_selection: bool) -> &'static str {
+    if !is_sql_buffer && !has_selection {
+        "Select the SQL to run (non-SQL file)"
+    } else {
+        "No SQL statement at cursor"
+    }
+}
+
 /// Reads the editor text, the newest selection and cursor, and whether the buffer is SQL.
 /// The cursor is the head of the newest selection.
 fn statement_source_from_editor(
@@ -854,31 +884,25 @@ fn statement_source_from_editor(
         };
         let cursor = buffer_snapshot.point_to_offset(newest.head()).0;
 
-        let is_sql = match editor.buffer().read(cx).as_singleton() {
-            Some(buffer) => {
-                let buffer = buffer.read(cx);
-                let language_name = buffer.language().map(|language| language.name());
-                let extension = buffer.file().and_then(|file| file.path().extension());
-                is_sql_buffer(
-                    language_name.as_ref().map(|name| name.as_ref()),
-                    extension,
-                    buffer.file().is_some(),
-                )
-            }
-            None => false,
-        };
+        let is_sql = is_sql_editor(editor, cx);
 
         (text, selection, cursor, is_sql)
     })
 }
 
-fn resolve_editor_statements(
+fn resolve_run_statements(
     editor: &Entity<Editor>,
     mode: RunMode,
     cx: &mut Context<Workspace>,
-) -> Vec<String> {
+) -> Result<Vec<String>, &'static str> {
     let (text, selection, cursor, is_sql) = statement_source_from_editor(editor, cx);
-    statements_to_run(&text, selection, cursor, mode, is_sql)
+    let has_selection = selection.is_some();
+    let statements = statements_to_run(&text, selection, cursor, mode, is_sql);
+    if statements.is_empty() {
+        Err(empty_run_message(is_sql, has_selection))
+    } else {
+        Ok(statements)
+    }
 }
 
 fn show_result_message(
@@ -907,11 +931,13 @@ fn execute_query_action(
     let Some(editor) = active_item.act_as::<Editor>(cx) else {
         return;
     };
-    let statements = resolve_editor_statements(&editor, mode, cx);
-    if statements.is_empty() {
-        show_result_message(workspace, "No SQL statement at cursor", window, cx);
-        return;
-    }
+    let statements = match resolve_run_statements(&editor, mode, cx) {
+        Ok(statements) => statements,
+        Err(message) => {
+            show_result_message(workspace, message, window, cx);
+            return;
+        }
+    };
 
     let Some(conn_panel) = workspace.panel::<ConnectionPanel>(cx) else {
         return;
@@ -971,11 +997,14 @@ fn explain_analyze_action(
     let Some(editor) = active_item.act_as::<Editor>(cx) else {
         return;
     };
-    let Some(sql) = resolve_editor_statements(&editor, RunMode::Current, cx)
-        .into_iter()
-        .next()
-    else {
-        show_result_message(workspace, "No SQL statement at cursor", window, cx);
+    let statements = match resolve_run_statements(&editor, RunMode::Current, cx) {
+        Ok(statements) => statements,
+        Err(message) => {
+            show_result_message(workspace, message, window, cx);
+            return;
+        }
+    };
+    let Some(sql) = statements.into_iter().next() else {
         return;
     };
 
@@ -4670,5 +4699,46 @@ mod tests {
         assert!(!is_sql_buffer(Some("Python"), Some("py"), true));
         assert!(!is_sql_buffer(None, None, true));
         assert!(!is_sql_buffer(Some("Python"), None, false));
+    }
+
+    #[test]
+    fn sql_buffer_text_is_never_altered() {
+        let source = "SELECT 'a\\nb' || \" +\" || 'c\\td';";
+        assert_eq!(
+            sql_text_for_buffer(source.to_string(), true),
+            Some(source.to_string())
+        );
+    }
+
+    #[test]
+    fn non_sql_selection_is_unwrapped_for_get_sql() {
+        assert_eq!(
+            sql_text_for_buffer("\"\"\"SELECT 1;\"\"\"".to_string(), false),
+            Some("SELECT 1;".to_string())
+        );
+    }
+
+    #[test]
+    fn whitespace_only_text_yields_no_sql() {
+        assert_eq!(sql_text_for_buffer("  \n ".to_string(), true), None);
+        assert_eq!(sql_text_for_buffer("  \n ".to_string(), false), None);
+    }
+
+    #[test]
+    fn non_sql_buffer_without_selection_yields_nothing() {
+        let source = "cur.execute(\"\"\"SELECT id FROM users;\"\"\")";
+        let cursor = source.find("SELECT").unwrap() + 2;
+        assert!(statements_to_run(source, None, cursor, RunMode::Current, false).is_empty());
+        assert!(statements_to_run(source, None, cursor, RunMode::Script, false).is_empty());
+    }
+
+    #[test]
+    fn empty_run_message_asks_for_selection_in_non_sql_files() {
+        assert_eq!(
+            empty_run_message(false, false),
+            "Select the SQL to run (non-SQL file)"
+        );
+        assert_eq!(empty_run_message(false, true), "No SQL statement at cursor");
+        assert_eq!(empty_run_message(true, false), "No SQL statement at cursor");
     }
 }
