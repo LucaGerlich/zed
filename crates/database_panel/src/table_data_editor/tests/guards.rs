@@ -158,6 +158,59 @@ async fn deleting_a_row_with_cell_edits_says_they_were_dropped(cx: &mut TestAppC
 }
 
 #[gpui::test]
+async fn an_uncertain_outcome_that_lands_while_the_prompt_is_open_blocks_the_confirmed_save(
+    cx: &mut TestAppContext,
+) {
+    let session = FakeSession::new(false);
+    let (editor, cx) =
+        loaded_editor(cx, session.clone(), &keyed_tree(), Environment::Production).await;
+    editor.update_in(cx, |editor, window, cx| {
+        editor.select_cell(0, 1, cx);
+        editor.begin_inline_edit(window, cx);
+        type_into_inline_edit(editor, "closed", window, cx);
+        editor.commit_inline_edit(window, cx);
+        editor.save(window, cx);
+    });
+    editor.update(cx, |editor, _| editor.save_uncertain = true);
+    cx.simulate_prompt_answer("Execute");
+    cx.run_until_parked();
+
+    assert!(
+        session.applied().is_empty(),
+        "an uncertain editor must not apply a save confirmed after the uncertainty"
+    );
+    editor.read_with(cx, |editor, _| {
+        let message = editor.save_error.as_deref().expect("a save error");
+        assert!(message.contains("uncertain"), "{message}");
+        assert_eq!(editor.pending.change_count(), 1);
+    });
+}
+
+#[gpui::test]
+async fn a_save_that_started_while_the_prompt_was_open_is_refused_when_confirmed(
+    cx: &mut TestAppContext,
+) {
+    let session = FakeSession::new(false);
+    let (editor, cx) =
+        loaded_editor(cx, session.clone(), &keyed_tree(), Environment::Production).await;
+    editor.update_in(cx, |editor, window, cx| {
+        editor.select_cell(0, 1, cx);
+        editor.begin_inline_edit(window, cx);
+        type_into_inline_edit(editor, "closed", window, cx);
+        editor.commit_inline_edit(window, cx);
+        editor.save(window, cx);
+    });
+    editor.update(cx, |editor, _| editor.busy = true);
+    cx.simulate_prompt_answer("Execute");
+    cx.run_until_parked();
+
+    assert!(session.applied().is_empty(), "a busy editor must not apply");
+    editor.read_with(cx, |editor, _| {
+        assert!(editor.save_error.is_some(), "the refusal is shown");
+    });
+}
+
+#[gpui::test]
 async fn discarding_after_an_uncertain_save_reloads_and_clears_the_block(cx: &mut TestAppContext) {
     let session = FakeSession::new(false);
     session.fail_apply_with(ApplyErrorKind::RollbackFailed {

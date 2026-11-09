@@ -138,8 +138,15 @@ impl TableDataEditor {
         on_applied: SaveCallback,
         cx: &mut Context<Self>,
     ) {
+        // Both states can change while the confirmation prompt is open, so they are checked here
+        // again rather than trusted from `start_save`.
         if self.busy {
             self.save_error = Some(BUSY_SAVE.to_string());
+            cx.notify();
+            return;
+        }
+        if self.save_uncertain {
+            self.save_error = Some(OUTCOME_UNCERTAIN.to_string());
             cx.notify();
             return;
         }
