@@ -326,6 +326,13 @@ async fn inserts_leave_always_identity_columns_out(cx: &mut TestAppContext) {
         editor.edit_active_cell(CellEdit::Value("7".to_string()), cx);
         editor.select_cell(2, 1, cx);
         editor.edit_active_cell(CellEdit::Value("new".to_string()), cx);
+        editor.select_cell(2, 2, cx);
+        editor.edit_active_cell(CellEdit::Value("5".to_string()), cx);
+        let message = editor.edit_message.clone().expect("an inline message");
+        assert!(
+            message.contains("is generated and cannot be edited"),
+            "{message}"
+        );
         editor.save(window, cx);
     });
     cx.run_until_parked();
