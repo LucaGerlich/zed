@@ -191,3 +191,14 @@ Plan: `docs/pgblade-plans/m4-transactions-results.md`.
 - [x] Resizable columns: drag header borders (up to 2,000 px), double-click to fit the visible rows, auto-fit on load (masked columns fit to the mask), widths kept across paging, sort, filter and same-column re-runs
 - [x] Safety: `SELECT … INTO` and row-locking reads (`FOR UPDATE` / `FOR SHARE`) are treated as writes
 - [x] Navigator row actions always run on the connection of the clicked object
+
+## Phase 12: PgBlade IDE — M5 Intelligence (2026-11-09) -- COMPLETED
+Plan: `docs/pgblade-plans/m5-intelligence.md`.
+- [x] Context-aware completion engine (`pgblade-core::completion`): relations after FROM/JOIN/UPDATE/INTO and comma joins, columns after `alias.` (aliases defined later in the statement too), schema members after `schema.`, CTEs, functions, keywords; nothing inside strings, `$$` bodies, quoted identifiers or comments; names quoted only when needed (incl. PostgreSQL's reserved and function-like words); bounded to the current statement
+- [x] Completion in SQL editors uses the schema of the file's own bound connection, read live on every keystroke; language-server completions still merged for other files
+- [x] Server errors highlighted at the reported position (cursor and EXPLAIN wrappers accounted for), cleared on the next edit or run; "Go to error" in the result panel
+- [x] Search Database Objects (Cmd+Alt+Shift+O): fuzzy search over tables, views, materialized views, functions (with argument lists) and sequences of all connected connections; open data, source or DDL on the object's connection, or reveal it in the navigator
+- [x] Go to Database Object: DDL/source of the object under the cursor (aliases, schema-qualified and quoted names, columns → their table); CTEs and unknown names explained instead of guessed
+- [x] Editor commands run on the focused SQL editor's connection; navigator and panel commands on the navigator's; reruns after connecting a saved binding target the editor that started them
+- [x] Function source and navigator DDL always use the clicked object's connection and exact function overload
+- [x] Format SQL formats the selection or current statement only and refuses when it would change a literal, body, quoted identifier, comment or the statement count
