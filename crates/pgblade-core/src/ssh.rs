@@ -8,7 +8,7 @@ use crate::connection::{SshAuth, SshConfig};
 ///
 /// The tunnel process is killed when this struct is dropped.
 pub struct SshTunnel {
-    child: Child,
+    child: Option<Child>,
     local_port: u16,
 }
 
@@ -66,22 +66,45 @@ impl SshTunnel {
         // Wait for the tunnel to establish by polling the local port.
         wait_for_port(local_port, Duration::from_secs(10))?;
 
-        Ok(Self { child, local_port })
+        Ok(Self {
+            child: Some(child),
+            local_port,
+        })
     }
 
     /// Returns the local port that forwards to the remote database.
     pub fn local_port(&self) -> u16 {
         self.local_port
     }
+
+    #[cfg(test)]
+    fn from_child(child: Child, local_port: u16) -> Self {
+        Self {
+            child: Some(child),
+            local_port,
+        }
+    }
 }
 
+/// Dropping runs on the UI thread when a connection is replaced or disconnected, so it
+/// never waits for the process. Reaping happens on a detached thread instead.
 impl Drop for SshTunnel {
     fn drop(&mut self) {
-        if let Err(error) = self.child.kill() {
+        let Some(mut child) = self.child.take() else {
+            return;
+        };
+        if let Err(error) = child.kill() {
             tracing::warn!("failed to stop SSH tunnel process: {error}");
         }
-        if let Err(error) = self.child.wait() {
-            tracing::warn!("failed to reap SSH tunnel process: {error}");
+        let reaper = std::thread::Builder::new()
+            .name("ssh-tunnel-reaper".to_string())
+            .spawn(move || {
+                if let Err(error) = child.wait() {
+                    tracing::warn!("failed to reap SSH tunnel process: {error}");
+                }
+            });
+        if let Err(error) = reaper {
+            tracing::warn!("failed to start SSH tunnel reaper thread: {error}");
         }
     }
 }
@@ -126,5 +149,25 @@ fn wait_for_port(port: u16, timeout: Duration) -> Result<(), SshTunnelError> {
             return Err(SshTunnelError::Timeout);
         }
         std::thread::sleep(interval);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::process::Command;
+    use std::time::{Duration, Instant};
+
+    use super::SshTunnel;
+
+    #[test]
+    #[allow(clippy::disallowed_methods)]
+    fn dropping_tunnel_does_not_wait_for_its_process() {
+        let child = Command::new("sleep").arg("5").spawn().unwrap();
+        let tunnel = SshTunnel::from_child(child, 0);
+
+        let started = Instant::now();
+        drop(tunnel);
+
+        assert!(started.elapsed() < Duration::from_secs(1));
     }
 }
