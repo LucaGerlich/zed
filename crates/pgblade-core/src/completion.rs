@@ -1,0 +1,587 @@
+mod scope;
+#[cfg(test)]
+mod tests;
+
+use std::collections::HashSet;
+
+pub use scope::{RelationRef, Scope, scope_at};
+
+use crate::schema::{SchemaEntry, SchemaTree, TableEntry};
+use crate::sql_quote::identifier_for_insertion;
+use crate::sql_split::{LexKind, LexToken, lex};
+use scope::{Statement, build_scope, clamp_offset, region_tokens};
+
+const MAX_ITEMS: usize = 100;
+const PUBLIC_SCHEMA: &str = "public";
+const CATALOG_SCHEMA: &str = "pg_catalog";
+
+const RELATION_WORDS: &[&str] = &["FROM", "JOIN", "INTO", "TABLE", "USING", "UPDATE"];
+
+const KEYWORDS: &[&str] = &[
+    "SELECT",
+    "FROM",
+    "WHERE",
+    "JOIN",
+    "LEFT JOIN",
+    "INNER JOIN",
+    "ON",
+    "GROUP BY",
+    "ORDER BY",
+    "HAVING",
+    "LIMIT",
+    "OFFSET",
+    "INSERT INTO",
+    "VALUES",
+    "UPDATE",
+    "SET",
+    "DELETE FROM",
+    "RETURNING",
+    "WITH",
+    "AS",
+    "AND",
+    "OR",
+    "NOT",
+    "IN",
+    "IS NULL",
+    "IS NOT NULL",
+    "LIKE",
+    "ILIKE",
+    "BETWEEN",
+    "CASE",
+    "WHEN",
+    "THEN",
+    "ELSE",
+    "END",
+    "DISTINCT",
+    "UNION",
+    "EXISTS",
+    "CREATE TABLE",
+    "ALTER TABLE",
+    "DROP TABLE",
+    "CREATE INDEX",
+    "BEGIN",
+    "COMMIT",
+    "ROLLBACK",
+    "EXPLAIN",
+    "ANALYZE",
+];
+
+const KEYWORD_ORDER: &[CompletionKind] = &[CompletionKind::Keyword];
+const COLUMN_ORDER: &[CompletionKind] = &[CompletionKind::Column];
+const EXPRESSION_ORDER: &[CompletionKind] = &[
+    CompletionKind::Column,
+    CompletionKind::Alias,
+    CompletionKind::Function,
+    CompletionKind::Keyword,
+];
+const RELATION_ORDER: &[CompletionKind] = &[
+    CompletionKind::Cte,
+    CompletionKind::Table,
+    CompletionKind::View,
+    CompletionKind::MaterializedView,
+    CompletionKind::ForeignTable,
+    CompletionKind::Schema,
+];
+const QUALIFIED_SCHEMA_ORDER: &[CompletionKind] = &[
+    CompletionKind::Table,
+    CompletionKind::View,
+    CompletionKind::MaterializedView,
+    CompletionKind::ForeignTable,
+    CompletionKind::Function,
+    CompletionKind::Sequence,
+    CompletionKind::Type,
+];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum CompletionKind {
+    Keyword,
+    Schema,
+    Table,
+    View,
+    MaterializedView,
+    ForeignTable,
+    Column,
+    Function,
+    Sequence,
+    Type,
+    Alias,
+    Cte,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CompletionCandidate {
+    pub label: String,
+    pub insert_text: String,
+    pub kind: CompletionKind,
+    pub detail: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CompletionResult {
+    pub replace_start: usize,
+    pub items: Vec<CompletionCandidate>,
+}
+
+pub fn complete(source: &str, offset: usize, schema: &SchemaTree) -> CompletionResult {
+    let offset = clamp_offset(source, offset);
+    let tokens = lex(source);
+    if tokens.iter().any(|token| blocks_completion(token, offset)) {
+        return CompletionResult {
+            replace_start: offset,
+            items: Vec::new(),
+        };
+    }
+    let statement = Statement::new(source, region_tokens(source, offset, &tokens));
+    let (prefix_start, prefix) = statement.typed_prefix(offset);
+    let context = classify(&statement.head(prefix_start));
+    let scope = build_scope(&statement, statement.count_ending_by(offset));
+    let catalog = Catalog {
+        schemas: &schema.schemas,
+    };
+    let gathered = gather(&context, &scope, &catalog);
+    CompletionResult {
+        replace_start: prefix_start,
+        items: rank(gathered.items, prefix, gathered.order),
+    }
+}
+
+/// A literal, quoted identifier or comment that the cursor is inside or touches
+/// offers nothing to complete. Words and punctuation never block.
+fn blocks_completion(token: &LexToken, offset: usize) -> bool {
+    if !(token.range.start < offset && offset <= token.range.end) {
+        return false;
+    }
+    match token.kind {
+        LexKind::Word | LexKind::Punctuation => false,
+        LexKind::Comment => !token.closed || offset < token.range.end,
+        LexKind::QuotedIdentifier
+        | LexKind::StringLiteral
+        | LexKind::DollarQuoted
+        | LexKind::Number => true,
+    }
+}
+
+enum Context {
+    Statement,
+    Relation,
+    Expression,
+    Qualified(Vec<String>),
+    Nothing,
+}
+
+fn classify(before: &Statement) -> Context {
+    let count = before.token_count();
+    let Some(last) = count.checked_sub(1) else {
+        return Context::Statement;
+    };
+    if (0..count).all(|index| before.kind(index) != Some(LexKind::Word)) {
+        return Context::Statement;
+    }
+    if before.punct(last, ".") {
+        return qualifier_path(before).map_or(Context::Nothing, Context::Qualified);
+    }
+    let previous = last.checked_sub(1).and_then(|index| before.keyword(index));
+    let relation_word = before
+        .keyword(last)
+        .is_some_and(|word| RELATION_WORDS.contains(&word.as_str()));
+    let excluded = matches!(previous.as_deref(), Some("DISTINCT" | "DO" | "FOR" | "KEY"));
+    if relation_word && !excluded {
+        Context::Relation
+    } else {
+        Context::Expression
+    }
+}
+
+/// The one or two names before a trailing `.`, in source order.
+fn qualifier_path(statement: &Statement) -> Option<Vec<String>> {
+    let mut names = Vec::new();
+    let mut dot = statement.token_count().checked_sub(1)?;
+    while statement.punct(dot, ".") {
+        names.push(statement.name(dot.checked_sub(1)?)?);
+        match dot.checked_sub(2) {
+            Some(next) => dot = next,
+            None => break,
+        }
+    }
+    if names.is_empty() || names.len() > 2 {
+        return None;
+    }
+    names.reverse();
+    Some(names)
+}
+
+/// Schemas and their objects, with lookups that follow PostgreSQL's
+/// unqualified resolution: `public` first, then the others alphabetically,
+/// never `pg_catalog`.
+struct Catalog<'a> {
+    schemas: &'a [SchemaEntry],
+}
+
+impl<'a> Catalog<'a> {
+    fn unqualified(&self) -> Vec<&'a SchemaEntry> {
+        let mut schemas: Vec<&SchemaEntry> = self
+            .schemas
+            .iter()
+            .filter(|entry| entry.info.name != CATALOG_SCHEMA)
+            .collect();
+        schemas.sort_by(|left, right| {
+            (right.info.name == PUBLIC_SCHEMA)
+                .cmp(&(left.info.name == PUBLIC_SCHEMA))
+                .then_with(|| left.info.name.cmp(&right.info.name))
+        });
+        schemas
+    }
+
+    fn schema_named(&self, name: &str) -> Option<&'a SchemaEntry> {
+        self.schemas.iter().find(|entry| entry.info.name == name)
+    }
+
+    fn find_relation(&self, schema: Option<&str>, name: &str) -> Option<&'a TableEntry> {
+        match schema {
+            Some(schema_name) => self
+                .schema_named(schema_name)
+                .and_then(|entry| relation_in(entry, name)),
+            None => self
+                .unqualified()
+                .into_iter()
+                .find_map(|entry| relation_in(entry, name)),
+        }
+    }
+}
+
+fn relation_in<'a>(entry: &'a SchemaEntry, name: &str) -> Option<&'a TableEntry> {
+    relation_kinds(entry)
+        .into_iter()
+        .map(|(_, table)| table)
+        .find(|table| table.info.name == name)
+}
+
+fn relation_kinds(entry: &SchemaEntry) -> Vec<(CompletionKind, &TableEntry)> {
+    entry
+        .tables
+        .iter()
+        .map(|table| (CompletionKind::Table, table))
+        .chain(entry.views.iter().map(|view| (CompletionKind::View, view)))
+        .chain(
+            entry
+                .materialized_views
+                .iter()
+                .map(|view| (CompletionKind::MaterializedView, view)),
+        )
+        .collect()
+}
+
+struct Gathered {
+    items: Vec<CompletionCandidate>,
+    order: &'static [CompletionKind],
+}
+
+fn gather(context: &Context, scope: &Scope, catalog: &Catalog) -> Gathered {
+    match context {
+        Context::Nothing => Gathered {
+            items: Vec::new(),
+            order: COLUMN_ORDER,
+        },
+        Context::Statement => Gathered {
+            items: keyword_items(),
+            order: KEYWORD_ORDER,
+        },
+        Context::Relation => Gathered {
+            items: relation_items(scope, catalog),
+            order: RELATION_ORDER,
+        },
+        Context::Expression => Gathered {
+            items: expression_items(scope, catalog),
+            order: EXPRESSION_ORDER,
+        },
+        Context::Qualified(path) => qualified_items(path, scope, catalog),
+    }
+}
+
+fn item(
+    kind: CompletionKind,
+    label: &str,
+    insert_text: String,
+    detail: Option<String>,
+) -> CompletionCandidate {
+    CompletionCandidate {
+        label: label.to_string(),
+        insert_text,
+        kind,
+        detail,
+    }
+}
+
+fn keyword_items() -> Vec<CompletionCandidate> {
+    KEYWORDS
+        .iter()
+        .map(|keyword| item(CompletionKind::Keyword, keyword, keyword.to_string(), None))
+        .collect()
+}
+
+/// Outside a qualifier, a relation outside `public` is inserted with its schema.
+fn qualified_insert(schema: &str, name: &str) -> String {
+    if schema == PUBLIC_SCHEMA {
+        identifier_for_insertion(name)
+    } else {
+        format!(
+            "{}.{}",
+            identifier_for_insertion(schema),
+            identifier_for_insertion(name)
+        )
+    }
+}
+
+fn relation_items(scope: &Scope, catalog: &Catalog) -> Vec<CompletionCandidate> {
+    let mut items: Vec<CompletionCandidate> = scope
+        .ctes
+        .iter()
+        .map(|name| {
+            item(
+                CompletionKind::Cte,
+                name,
+                identifier_for_insertion(name),
+                None,
+            )
+        })
+        .collect();
+    items.extend(catalog.unqualified().into_iter().map(|entry| {
+        item(
+            CompletionKind::Schema,
+            &entry.info.name,
+            identifier_for_insertion(&entry.info.name),
+            None,
+        )
+    }));
+    for entry in catalog.unqualified() {
+        for (kind, table) in relation_kinds(entry) {
+            items.push(item(
+                kind,
+                &table.info.name,
+                qualified_insert(&entry.info.name, &table.info.name),
+                Some(entry.info.name.clone()),
+            ));
+        }
+    }
+    items
+}
+
+fn expression_items(scope: &Scope, catalog: &Catalog) -> Vec<CompletionCandidate> {
+    let mut items: Vec<CompletionCandidate> = scope
+        .relations
+        .iter()
+        .flat_map(|relation| column_items(relation, catalog))
+        .collect();
+    items.extend(scope.relations.iter().filter_map(|relation| {
+        relation.alias.as_deref().map(|alias| {
+            item(
+                CompletionKind::Alias,
+                alias,
+                identifier_for_insertion(alias),
+                Some(base_name(relation)),
+            )
+        })
+    }));
+    items.extend(scope.subquery_aliases.iter().map(|alias| {
+        item(
+            CompletionKind::Alias,
+            alias,
+            identifier_for_insertion(alias),
+            None,
+        )
+    }));
+    for entry in catalog.unqualified() {
+        items.extend(entry.functions.iter().map(|function| {
+            function_item(
+                &function.name,
+                qualified_insert(&entry.info.name, &function.name),
+                &function.arguments,
+            )
+        }));
+    }
+    items.extend(keyword_items());
+    items
+}
+
+fn function_item(name: &str, insert_target: String, arguments: &str) -> CompletionCandidate {
+    item(
+        CompletionKind::Function,
+        name,
+        format!("{insert_target}("),
+        Some(format!("({arguments})")),
+    )
+}
+
+fn schema_member_items(entry: &SchemaEntry) -> Vec<CompletionCandidate> {
+    let mut items: Vec<CompletionCandidate> = relation_kinds(entry)
+        .into_iter()
+        .map(|(kind, table)| {
+            item(
+                kind,
+                &table.info.name,
+                identifier_for_insertion(&table.info.name),
+                None,
+            )
+        })
+        .collect();
+    items.extend(entry.functions.iter().map(|function| {
+        function_item(
+            &function.name,
+            identifier_for_insertion(&function.name),
+            &function.arguments,
+        )
+    }));
+    items.extend(entry.sequences.iter().map(|sequence| {
+        item(
+            CompletionKind::Sequence,
+            &sequence.name,
+            identifier_for_insertion(&sequence.name),
+            Some(sequence.data_type.clone()),
+        )
+    }));
+    items
+}
+
+fn qualified_items(path: &[String], scope: &Scope, catalog: &Catalog) -> Gathered {
+    match path {
+        [qualifier] => {
+            if let Some(relation) = scope
+                .relations
+                .iter()
+                .find(|relation| exposed_name(relation) == qualifier.as_str())
+            {
+                return Gathered {
+                    items: column_items(relation, catalog),
+                    order: COLUMN_ORDER,
+                };
+            }
+            if scope.subquery_aliases.contains(qualifier) {
+                return Gathered {
+                    items: Vec::new(),
+                    order: COLUMN_ORDER,
+                };
+            }
+            match catalog.schema_named(qualifier) {
+                Some(entry) => Gathered {
+                    items: schema_member_items(entry),
+                    order: QUALIFIED_SCHEMA_ORDER,
+                },
+                None => Gathered {
+                    items: Vec::new(),
+                    order: COLUMN_ORDER,
+                },
+            }
+        }
+        [schema, name] => {
+            let relation = RelationRef {
+                schema: Some(schema.clone()),
+                name: name.clone(),
+                alias: None,
+                is_cte: false,
+                columns: Vec::new(),
+            };
+            Gathered {
+                items: column_items(&relation, catalog),
+                order: COLUMN_ORDER,
+            }
+        }
+        _ => Gathered {
+            items: Vec::new(),
+            order: COLUMN_ORDER,
+        },
+    }
+}
+
+fn exposed_name(relation: &RelationRef) -> &str {
+    relation.alias.as_deref().unwrap_or(relation.name.as_str())
+}
+
+fn base_name(relation: &RelationRef) -> String {
+    match &relation.schema {
+        Some(schema) => format!("{schema}.{}", relation.name),
+        None => relation.name.clone(),
+    }
+}
+
+fn column_items(relation: &RelationRef, catalog: &Catalog) -> Vec<CompletionCandidate> {
+    let detail = match &relation.alias {
+        Some(alias) => format!("{} AS {alias}", base_name(relation)),
+        None => base_name(relation),
+    };
+    if relation.is_cte {
+        return relation
+            .columns
+            .iter()
+            .map(|column| {
+                item(
+                    CompletionKind::Column,
+                    column,
+                    identifier_for_insertion(column),
+                    Some(detail.clone()),
+                )
+            })
+            .collect();
+    }
+    let Some(table) = catalog.find_relation(relation.schema.as_deref(), &relation.name) else {
+        return Vec::new();
+    };
+    table
+        .columns
+        .iter()
+        .map(|column| {
+            item(
+                CompletionKind::Column,
+                &column.name,
+                identifier_for_insertion(&column.name),
+                Some(detail.clone()),
+            )
+        })
+        .collect()
+}
+
+/// Drops duplicate candidates, keeps prefix matches ahead of substring matches,
+/// then orders by the context's kind priority and label, capped at `MAX_ITEMS`.
+fn rank(
+    items: Vec<CompletionCandidate>,
+    prefix: &str,
+    order: &[CompletionKind],
+) -> Vec<CompletionCandidate> {
+    let mut seen = HashSet::new();
+    let needle = prefix.to_lowercase();
+    let mut ranked: Vec<(u8, usize, String, CompletionCandidate)> = items
+        .into_iter()
+        .filter(|candidate| {
+            seen.insert((
+                candidate.kind,
+                candidate.label.clone(),
+                candidate.detail.clone(),
+            ))
+        })
+        .filter_map(|candidate| {
+            let label = candidate.label.to_lowercase();
+            let match_rank = if label.starts_with(&needle) {
+                0
+            } else if label.contains(&needle) {
+                1
+            } else {
+                return None;
+            };
+            let priority = order
+                .iter()
+                .position(|kind| *kind == candidate.kind)
+                .unwrap_or(order.len());
+            Some((match_rank, priority, label, candidate))
+        })
+        .collect();
+    ranked.sort_by(|left, right| {
+        left.0
+            .cmp(&right.0)
+            .then(left.1.cmp(&right.1))
+            .then_with(|| left.2.cmp(&right.2))
+    });
+    ranked
+        .into_iter()
+        .take(MAX_ITEMS)
+        .map(|(_, _, _, candidate)| candidate)
+        .collect()
+}

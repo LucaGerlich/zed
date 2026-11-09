@@ -1,4 +1,5 @@
 pub mod classifier;
+pub mod completion;
 pub mod connection;
 pub mod data_edit;
 mod data_edit_literals;

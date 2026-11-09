@@ -21,9 +21,16 @@ fn is_word_start(byte: u8) -> bool {
     byte.is_ascii_alphabetic() || byte == b'_' || byte >= 0x80
 }
 
-/// Returns the offset just past a `/* ... */` comment starting at `start`,
-/// or the end of input if it is unterminated.
-fn skip_block_comment(bytes: &[u8], start: usize) -> usize {
+/// A delimited run. `closed` is false when the input ends before the closing
+/// delimiter, in which case `end` is the end of input.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Delimited {
+    end: usize,
+    closed: bool,
+}
+
+/// Scans a `/* ... */` comment starting at `start`, honouring nesting.
+fn scan_block_comment(bytes: &[u8], start: usize) -> Delimited {
     let mut index = start + 2;
     let mut depth = 1usize;
     while index < bytes.len() {
@@ -34,13 +41,25 @@ fn skip_block_comment(bytes: &[u8], start: usize) -> usize {
             depth -= 1;
             index += 2;
             if depth == 0 {
-                return index;
+                return Delimited {
+                    end: index,
+                    closed: true,
+                };
             }
         } else {
             index += 1;
         }
     }
-    bytes.len()
+    Delimited {
+        end: bytes.len(),
+        closed: false,
+    }
+}
+
+/// Returns the offset just past a `/* ... */` comment starting at `start`,
+/// or the end of input if it is unterminated.
+fn skip_block_comment(bytes: &[u8], start: usize) -> usize {
+    scan_block_comment(bytes, start).end
 }
 
 fn skip_line_comment(bytes: &[u8], start: usize) -> usize {
@@ -53,7 +72,7 @@ fn skip_line_comment(bytes: &[u8], start: usize) -> usize {
 /// Skips a quoted run starting at the opening quote at `start`. `quote` is
 /// doubled to escape itself; with `backslash_escapes` a backslash escapes the
 /// following byte.
-fn skip_quoted(bytes: &[u8], start: usize, quote: u8, backslash_escapes: bool) -> usize {
+fn scan_quoted(bytes: &[u8], start: usize, quote: u8, backslash_escapes: bool) -> Delimited {
     let mut index = start + 1;
     while index < bytes.len() {
         let byte = bytes[index];
@@ -63,18 +82,32 @@ fn skip_quoted(bytes: &[u8], start: usize, quote: u8, backslash_escapes: bool) -
             if bytes.get(index + 1) == Some(&quote) {
                 index += 2;
             } else {
-                return index + 1;
+                return Delimited {
+                    end: index + 1,
+                    closed: true,
+                };
             }
         } else {
             index += 1;
         }
     }
-    bytes.len()
+    Delimited {
+        end: bytes.len(),
+        closed: false,
+    }
+}
+
+fn skip_quoted(bytes: &[u8], start: usize, quote: u8, backslash_escapes: bool) -> usize {
+    scan_quoted(bytes, start, quote, backslash_escapes).end
 }
 
 /// If a dollar-quote opening tag (`$tag$` or `$$`) starts at `start`, returns
 /// the offset just past the matching closing tag (or end of input).
 fn skip_dollar_quote(source: &str, start: usize) -> Option<usize> {
+    scan_dollar_quote(source, start).map(|delimited| delimited.end)
+}
+
+fn scan_dollar_quote(source: &str, start: usize) -> Option<Delimited> {
     let bytes = source.as_bytes();
     let mut index = start + 1;
     if bytes
@@ -93,11 +126,16 @@ fn skip_dollar_quote(source: &str, start: usize) -> Option<usize> {
     }
     let tag = &source[start..=index];
     let body_start = index + 1;
-    Some(
-        source[body_start..]
-            .find(tag)
-            .map_or(source.len(), |position| body_start + position + tag.len()),
-    )
+    Some(match source[body_start..].find(tag) {
+        Some(position) => Delimited {
+            end: body_start + position + tag.len(),
+            closed: true,
+        },
+        None => Delimited {
+            end: source.len(),
+            closed: false,
+        },
+    })
 }
 
 fn trim_range(source: &str, start: usize, end: usize) -> Range<usize> {
@@ -225,7 +263,7 @@ pub fn split_statements(source: &str) -> Vec<StatementSpan> {
 }
 
 /// Offset of the `;` terminating `span`, if the statement has one.
-fn terminator_offset(source: &str, span: &StatementSpan) -> Option<usize> {
+pub(crate) fn terminator_offset(source: &str, span: &StatementSpan) -> Option<usize> {
     let rest = &source[span.range.end..];
     let skipped = rest.len() - rest.trim_start().len();
     (rest.as_bytes().get(skipped) == Some(&b';')).then_some(span.range.end + skipped)
@@ -279,6 +317,100 @@ pub fn statement_at(source: &str, offset: usize) -> Option<StatementSpan> {
         .find(|span| span.range.start > offset)
         .filter(|span| !contains_blank_line(&source[offset..span.range.start]))
         .cloned()
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum LexKind {
+    Word,
+    QuotedIdentifier,
+    StringLiteral,
+    DollarQuoted,
+    Comment,
+    Punctuation,
+    Number,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct LexToken {
+    pub(crate) kind: LexKind,
+    pub(crate) range: Range<usize>,
+    /// False for runs that reach end of input without their closing delimiter,
+    /// and for line comments, which end at the line break rather than a delimiter.
+    pub(crate) closed: bool,
+}
+
+/// Tokenizes with the same delimiter rules as `split_statements`.
+pub(crate) fn lex(source: &str) -> Vec<LexToken> {
+    let bytes = source.as_bytes();
+    let mut tokens = Vec::new();
+    let mut index = 0;
+    while let Some(&byte) = bytes.get(index) {
+        if byte.is_ascii_whitespace() {
+            index += 1;
+            continue;
+        }
+        let (kind, delimited) = lex_token(source, index, byte);
+        tokens.push(LexToken {
+            kind,
+            range: index..delimited.end,
+            closed: delimited.closed,
+        });
+        index = delimited.end;
+    }
+    tokens
+}
+
+fn lex_token(source: &str, start: usize, byte: u8) -> (LexKind, Delimited) {
+    let bytes = source.as_bytes();
+    let next = bytes.get(start + 1).copied();
+    let plain = |end| Delimited { end, closed: true };
+    match byte {
+        b'-' if next == Some(b'-') => (
+            LexKind::Comment,
+            Delimited {
+                end: skip_line_comment(bytes, start),
+                closed: false,
+            },
+        ),
+        b'/' if next == Some(b'*') => (LexKind::Comment, scan_block_comment(bytes, start)),
+        b'\'' => (
+            LexKind::StringLiteral,
+            scan_quoted(bytes, start, b'\'', false),
+        ),
+        b'"' => (
+            LexKind::QuotedIdentifier,
+            scan_quoted(bytes, start, b'"', false),
+        ),
+        b'$' => match scan_dollar_quote(source, start) {
+            Some(delimited) => (LexKind::DollarQuoted, delimited),
+            None => (LexKind::Punctuation, plain(start + 1)),
+        },
+        b'e' | b'E' if next == Some(b'\'') => (
+            LexKind::StringLiteral,
+            scan_quoted(bytes, start + 1, b'\'', true),
+        ),
+        byte if is_word_start(byte) => (LexKind::Word, plain(word_end(bytes, start))),
+        byte if byte.is_ascii_digit() => (LexKind::Number, plain(number_end(bytes, start))),
+        _ => (LexKind::Punctuation, plain(start + 1)),
+    }
+}
+
+fn word_end(bytes: &[u8], start: usize) -> usize {
+    bytes
+        .get(start..)
+        .unwrap_or_default()
+        .iter()
+        .position(|&byte| !is_word_byte(byte))
+        .map_or(bytes.len(), |position| start + position)
+}
+
+fn number_end(bytes: &[u8], start: usize) -> usize {
+    bytes
+        .get(start..)
+        .unwrap_or_default()
+        .iter()
+        .position(|&byte| !(byte.is_ascii_alphanumeric() || byte == b'_'))
+        .map_or(bytes.len(), |position| start + position)
 }
 
 /// Uppercased first keyword, skipping whitespace, comments and opening parentheses.
@@ -685,5 +817,63 @@ mod tests {
             at(source, source.find('é').expect("character"))
         );
         assert_eq!(at(source, inside_e_acute), Some("select 'é'"));
+    }
+
+    fn lexed(source: &str) -> Vec<(LexKind, &str)> {
+        lex(source)
+            .iter()
+            .map(|token| (token.kind, &source[token.range.clone()]))
+            .collect()
+    }
+
+    #[test]
+    fn lex_classifies_tokens() {
+        assert_eq!(
+            lexed("select \"Q\", 'x'.5 $$b$$ -- c"),
+            vec![
+                (LexKind::Word, "select"),
+                (LexKind::QuotedIdentifier, "\"Q\""),
+                (LexKind::Punctuation, ","),
+                (LexKind::StringLiteral, "'x'"),
+                (LexKind::Punctuation, "."),
+                (LexKind::Number, "5"),
+                (LexKind::DollarQuoted, "$$b$$"),
+                (LexKind::Comment, "-- c"),
+            ]
+        );
+    }
+
+    #[test]
+    fn lex_keeps_escape_strings_and_multibyte_words_whole() {
+        let source = r"E'a\'b' é 'x'";
+        assert_eq!(
+            lexed(source),
+            vec![
+                (LexKind::StringLiteral, r"E'a\'b'"),
+                (LexKind::Word, "é"),
+                (LexKind::StringLiteral, "'x'"),
+            ]
+        );
+    }
+
+    fn last_token(source: &str) -> LexToken {
+        lex(source).pop().expect("token")
+    }
+
+    #[test]
+    fn lex_marks_closed_and_unterminated_runs() {
+        assert!(last_token("select 'a'").closed);
+        assert!(!last_token("select 'abc").closed);
+        assert!(!last_token("select \"a").closed);
+        assert!(!last_token("select $t$ x").closed);
+        assert!(!last_token("select /* x").closed);
+        assert!(last_token("select /* x */").closed);
+        assert!(!last_token("select 1 -- x").closed);
+    }
+
+    #[test]
+    fn lex_unterminated_run_extends_to_end_of_input() {
+        let source = "select 'abc; select 3";
+        assert_eq!(last_token(source).range.end, source.len());
     }
 }
