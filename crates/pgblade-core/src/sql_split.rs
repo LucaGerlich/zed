@@ -107,12 +107,39 @@ fn trim_range(source: &str, start: usize, end: usize) -> Range<usize> {
     start + leading..start + leading + trimmed.len()
 }
 
+fn push_span(spans: &mut Vec<StatementSpan>, source: &str, start: usize, end: usize) {
+    let range = trim_range(source, start, end);
+    if !range.is_empty() {
+        spans.push(StatementSpan { range });
+    }
+}
+
+/// Skips the comments that sit on the same line right after a `;`. They belong
+/// to the finished statement's trailing gap rather than to the next statement.
+fn skip_trailing_comments(bytes: &[u8], start: usize) -> usize {
+    let mut index = start;
+    loop {
+        while bytes
+            .get(index)
+            .is_some_and(|&byte| byte == b' ' || byte == b'\t')
+        {
+            index += 1;
+        }
+        match (bytes.get(index), bytes.get(index + 1)) {
+            (Some(b'-'), Some(b'-')) => return skip_line_comment(bytes, index),
+            (Some(b'/'), Some(b'*')) => index = skip_block_comment(bytes, index),
+            _ => return index,
+        }
+    }
+}
+
 pub fn split_statements(source: &str) -> Vec<StatementSpan> {
     let bytes = source.as_bytes();
     let mut spans = Vec::new();
     let mut statement_start = 0;
     let mut has_content = false;
     let mut atomic_depth = 0usize;
+    let mut paren_depth = 0usize;
     let mut previous_word: Option<String> = None;
     let mut index = 0;
 
@@ -126,13 +153,11 @@ pub fn split_statements(source: &str) -> Vec<StatementSpan> {
             b'/' if bytes.get(index + 1) == Some(&b'*') => {
                 index = skip_block_comment(bytes, index);
             }
-            b';' if atomic_depth == 0 => {
+            b';' if atomic_depth == 0 && paren_depth == 0 => {
                 if has_content {
-                    spans.push(StatementSpan {
-                        range: trim_range(source, statement_start, index),
-                    });
+                    push_span(&mut spans, source, statement_start, index);
                 }
-                index += 1;
+                index = skip_trailing_comments(bytes, index + 1);
                 statement_start = index;
                 has_content = false;
                 previous_word = None;
@@ -148,6 +173,14 @@ pub fn split_statements(source: &str) -> Vec<StatementSpan> {
                     }
                     b'e' | b'E' if bytes.get(index + 1) == Some(&b'\'') => {
                         index = skip_quoted(bytes, index + 1, b'\'', true);
+                    }
+                    b'(' => {
+                        paren_depth += 1;
+                        index += 1;
+                    }
+                    b')' => {
+                        paren_depth = paren_depth.saturating_sub(1);
+                        index += 1;
                     }
                     b if is_word_start(b) => {
                         let word_end = bytes[index..]
@@ -176,9 +209,7 @@ pub fn split_statements(source: &str) -> Vec<StatementSpan> {
     }
 
     if has_content {
-        spans.push(StatementSpan {
-            range: trim_range(source, statement_start, source.len()),
-        });
+        push_span(&mut spans, source, statement_start, source.len());
     }
     spans
 }
@@ -547,5 +578,83 @@ mod tests {
         assert_eq!(leading_keyword("  -- only comment"), None);
         assert_eq!(leading_keyword("/* unterminated"), None);
         assert_eq!(leading_keyword("1 + 1"), None);
+    }
+
+    #[test]
+    fn same_line_comment_after_semicolon_belongs_to_previous_statement() {
+        let source = "select 1; -- first\nselect 2;";
+        let spans = split_statements(source);
+        assert_eq!(texts(source), vec!["select 1", "select 2"]);
+        let second_start = source.find("select 2").expect("second statement");
+        assert_eq!(spans[1].range.start, second_start);
+        assert_eq!(
+            at(source, source.find("first").expect("comment")),
+            Some("select 1")
+        );
+    }
+
+    #[test]
+    fn same_line_block_comment_after_semicolon_belongs_to_previous_statement() {
+        let source = "select 1; /* first */ select 2;";
+        assert_eq!(texts(source), vec!["select 1", "select 2"]);
+    }
+
+    #[test]
+    fn semicolon_inside_parentheses_does_not_split() {
+        let source = "CREATE RULE r AS ON INSERT TO t DO ALSO (INSERT INTO a VALUES (1); INSERT INTO b VALUES (2));";
+        assert_eq!(texts(source), vec![&source[..source.len() - 1]]);
+    }
+
+    #[test]
+    fn unbalanced_closing_parenthesis_does_not_underflow() {
+        assert_eq!(texts("select 1); select 2;"), vec!["select 1)", "select 2"]);
+    }
+
+    #[test]
+    fn parentheses_inside_strings_and_comments_are_ignored() {
+        assert_eq!(
+            texts("select ')'; select '('; select 3"),
+            vec!["select ')'", "select '('", "select 3"]
+        );
+        assert_eq!(
+            texts("select 1 /* ( */; select 2"),
+            vec!["select 1 /* ( */", "select 2"]
+        );
+    }
+
+    #[test]
+    fn spans_that_trim_to_nothing_are_dropped() {
+        assert_eq!(
+            texts("select 1;\u{a0};select 2;"),
+            vec!["select 1", "select 2"]
+        );
+        assert!(split_statements("\u{a0}\u{a0};").is_empty());
+    }
+
+    #[test]
+    fn backend_and_cases_inside_begin_atomic_do_not_change_depth() {
+        let source = "create function f() returns int language sql begin atomic \
+                      select backend, cases from t; end; select 2;";
+        let parts = texts(source);
+        assert_eq!(parts.len(), 2);
+        assert!(parts[0].ends_with("select backend, cases from t; end"));
+        assert_eq!(parts[1], "select 2");
+    }
+
+    #[test]
+    fn non_ascii_inside_escape_string_with_escaped_quote() {
+        let source = r"select E'é\'ü; x'; select 2";
+        assert_eq!(texts(source), vec![r"select E'é\'ü; x'", "select 2"]);
+    }
+
+    #[test]
+    fn statement_at_offset_inside_multibyte_character() {
+        let source = "select 'é'; select 2";
+        let inside_e_acute = source.find('é').expect("character") + 1;
+        assert_eq!(
+            at(source, inside_e_acute),
+            at(source, source.find('é').expect("character"))
+        );
+        assert_eq!(at(source, inside_e_acute), Some("select 'é'"));
     }
 }
