@@ -30,6 +30,9 @@ pub struct ObjectCandidate {
     pub connection_name: String,
     pub schema: String,
     pub name: String,
+    /// The identity argument list for functions, empty for every other kind. Overloads
+    /// share a name, so the arguments are what tells them apart.
+    pub arguments: String,
     pub kind: ObjectKind,
 }
 
@@ -44,6 +47,7 @@ pub enum ObjectAction {
         connection_id: ConnectionId,
         schema: String,
         name: String,
+        arguments: String,
     },
     ShowDdl {
         connection_id: ConnectionId,
@@ -57,9 +61,7 @@ pub enum ObjectAction {
     },
 }
 
-/// Every object of every connection, sorted by connection name, schema, kind and name.
-/// Two connections holding a table with the same name both appear, so the connection
-/// id breaks ties between equally named connections.
+/// The connection id breaks ties, so two connections with the same name both stay listed.
 pub fn object_candidates(
     connections: &[(ConnectionId, String, &SchemaTree)],
 ) -> Vec<ObjectCandidate> {
@@ -67,11 +69,12 @@ pub fn object_candidates(
         .iter()
         .flat_map(|(connection_id, connection_name, tree)| {
             tree.schemas.iter().flat_map(move |schema| {
-                schema_objects(schema).map(move |(kind, name)| ObjectCandidate {
+                schema_objects(schema).map(move |(kind, name, arguments)| ObjectCandidate {
                     connection_id: *connection_id,
                     connection_name: connection_name.clone(),
                     schema: schema.info.name.clone(),
                     name: name.to_string(),
+                    arguments: arguments.to_string(),
                     kind,
                 })
             })
@@ -89,8 +92,8 @@ pub fn object_candidates(
     candidates
 }
 
-/// Foreign tables and types are not part of the schema tree, so they are not searchable.
-fn schema_objects(schema: &SchemaEntry) -> impl Iterator<Item = (ObjectKind, &str)> + '_ {
+/// Foreign tables and types are missing from the schema tree, so they cannot be listed here.
+fn schema_objects(schema: &SchemaEntry) -> impl Iterator<Item = (ObjectKind, &str, &str)> + '_ {
     let relations = schema
         .tables
         .iter()
@@ -100,20 +103,23 @@ fn schema_objects(schema: &SchemaEntry) -> impl Iterator<Item = (ObjectKind, &st
             (
                 ObjectKind::from_table_kind(entry.info.kind),
                 entry.info.name.as_str(),
+                "",
             )
         });
-    let functions = schema
-        .functions
-        .iter()
-        .map(|function| (ObjectKind::Function, function.name.as_str()));
+    let functions = schema.functions.iter().map(|function| {
+        (
+            ObjectKind::Function,
+            function.name.as_str(),
+            function.arguments.as_str(),
+        )
+    });
     let sequences = schema
         .sequences
         .iter()
-        .map(|sequence| (ObjectKind::Sequence, sequence.name.as_str()));
+        .map(|sequence| (ObjectKind::Sequence, sequence.name.as_str(), ""));
     relations.chain(functions).chain(sequences)
 }
 
-/// Primary confirm opens the object; secondary confirm reveals it in the navigator.
 pub fn object_action(candidate: &ObjectCandidate, secondary: bool) -> ObjectAction {
     let connection_id = candidate.connection_id;
     let schema = candidate.schema.clone();
@@ -137,6 +143,7 @@ pub fn object_action(candidate: &ObjectCandidate, secondary: bool) -> ObjectActi
             connection_id,
             schema,
             name,
+            arguments: candidate.arguments.clone(),
         },
         ObjectKind::Sequence => ObjectAction::ShowDdl {
             connection_id,
@@ -177,15 +184,18 @@ impl ObjectKind {
 }
 
 impl ObjectCandidate {
-    /// The text the picker matches against and displays: `schema.name`.
+    /// The text the picker matches and displays. Functions carry their argument list so
+    /// overloads read differently.
     pub fn qualified_name(&self) -> String {
-        format!("{}.{}", self.schema, self.name)
+        match self.kind {
+            ObjectKind::Function => format!("{}.{}({})", self.schema, self.name, self.arguments),
+            _ => format!("{}.{}", self.schema, self.name),
+        }
     }
 }
 
 const MAX_MATCHES: usize = 200;
 
-/// A candidate that survived the query, with the character positions to highlight.
 struct ObjectMatch {
     candidate_index: usize,
     positions: Vec<usize>,
@@ -223,7 +233,7 @@ impl ObjectSearchDelegate {
 }
 
 fn unfiltered(count: usize) -> Vec<ObjectMatch> {
-    (0..count)
+    (0..count.min(MAX_MATCHES))
         .map(|candidate_index| ObjectMatch {
             candidate_index,
             positions: Vec::new(),
@@ -279,13 +289,15 @@ impl PickerDelegate for ObjectSearchDelegate {
         let match_candidates = self.match_candidates.clone();
         let executor = cx.background_executor().clone();
         cx.spawn(async move |picker, cx| {
+            // Never set: dropping the superseded update task already cancels its search.
+            let never_cancelled = AtomicBool::new(false);
             let matches = fuzzy::match_strings(
                 match_candidates.as_ref(),
                 &query,
                 true,
                 true,
                 MAX_MATCHES,
-                &AtomicBool::new(false),
+                &never_cancelled,
                 executor,
             )
             .await;
@@ -364,7 +376,6 @@ impl PickerDelegate for ObjectSearchDelegate {
     }
 }
 
-/// Opens the search over every connected database whose schema is loaded.
 pub(crate) fn open(workspace: &mut Workspace, window: &mut Window, cx: &mut Context<Workspace>) {
     let Some(panel) = workspace.panel::<ConnectionPanel>(cx) else {
         return;
@@ -401,8 +412,8 @@ pub(crate) fn open(workspace: &mut Workspace, window: &mut Window, cx: &mut Cont
     });
 }
 
-/// Runs the chosen action against the connection panel. The workspace is only read here,
-/// never updated, because the panel's own handlers update it.
+// The workspace is only read here: the panel's handlers update it, so updating it here
+// would re-enter the same entity.
 fn dispatch(
     workspace: &WeakEntity<Workspace>,
     action: ObjectAction,
@@ -505,12 +516,7 @@ mod tests {
 
         let described: Vec<(String, ObjectKind)> = candidates
             .iter()
-            .map(|candidate| {
-                (
-                    format!("{}.{}", candidate.schema, candidate.name),
-                    candidate.kind,
-                )
-            })
+            .map(|candidate| (candidate.qualified_name(), candidate.kind))
             .collect();
         assert_eq!(
             described,
@@ -522,10 +528,73 @@ mod tests {
                     "public.daily_totals".to_string(),
                     ObjectKind::MaterializedView
                 ),
-                ("public.order_total".to_string(), ObjectKind::Function),
+                (
+                    "public.order_total(integer)".to_string(),
+                    ObjectKind::Function
+                ),
                 ("public.orders_id_seq".to_string(), ObjectKind::Sequence),
             ]
         );
+    }
+
+    #[test]
+    fn overloads_are_listed_separately_with_their_identity_arguments() {
+        let mut public = empty_schema("public");
+        for arguments in ["integer", "text"] {
+            public.functions.push(FunctionInfo {
+                name: "pgblade_tmp_overload".to_string(),
+                schema: "public".to_string(),
+                arguments: arguments.to_string(),
+                return_type: "text".to_string(),
+                language: "sql".to_string(),
+            });
+        }
+        let tree = SchemaTree {
+            schemas: vec![public],
+        };
+        let candidates = object_candidates(&[(ConnectionId::new(), "local".to_string(), &tree)]);
+
+        let texts: Vec<String> = candidates.iter().map(|c| c.qualified_name()).collect();
+        assert_eq!(
+            texts,
+            vec![
+                "public.pgblade_tmp_overload(integer)".to_string(),
+                "public.pgblade_tmp_overload(text)".to_string(),
+            ]
+        );
+        assert_eq!(candidates[0].arguments, "integer");
+        assert_eq!(candidates[1].arguments, "text");
+    }
+
+    #[test]
+    fn an_empty_query_lists_at_most_max_matches_rows() {
+        assert_eq!(unfiltered(MAX_MATCHES + 50).len(), MAX_MATCHES);
+        assert_eq!(unfiltered(3).len(), 3);
+    }
+
+    #[gpui::test]
+    async fn match_positions_are_utf8_byte_offsets_for_non_ascii_names(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let candidates = [StringMatchCandidate::new(0, "ünïcode.tâble")];
+        let matches = fuzzy::match_strings(
+            &candidates,
+            "tâb",
+            true,
+            true,
+            MAX_MATCHES,
+            &AtomicBool::new(false),
+            cx.background_executor.clone(),
+        )
+        .await;
+
+        assert_eq!(matches.len(), 1);
+        let label = "ünïcode.tâble";
+        let positions = &matches[0].positions;
+        assert_eq!(positions, &vec![10, 11, 13]);
+        for position in positions {
+            assert!(label.is_char_boundary(*position));
+        }
     }
 
     #[test]
@@ -612,6 +681,7 @@ mod tests {
                 connection_name: "local".to_string(),
                 schema: "public".to_string(),
                 name: "orders".to_string(),
+                arguments: String::new(),
                 kind,
             };
             assert_eq!(
@@ -634,11 +704,13 @@ mod tests {
             connection_name: "local".to_string(),
             schema: "public".to_string(),
             name: "order_total".to_string(),
+            arguments: "integer".to_string(),
             kind: ObjectKind::Function,
         };
         let sequence = ObjectCandidate {
             kind: ObjectKind::Sequence,
             name: "orders_id_seq".to_string(),
+            arguments: String::new(),
             ..function.clone()
         };
 
@@ -648,6 +720,7 @@ mod tests {
                 connection_id: connection,
                 schema: "public".to_string(),
                 name: "order_total".to_string(),
+                arguments: "integer".to_string(),
             }
         );
         assert_eq!(
@@ -668,6 +741,7 @@ mod tests {
             connection_name: "local".to_string(),
             schema: "billing".to_string(),
             name: "invoices".to_string(),
+            arguments: String::new(),
             kind: ObjectKind::View,
         };
 

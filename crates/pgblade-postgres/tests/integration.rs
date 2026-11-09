@@ -18,6 +18,7 @@ use pgblade_core::driver::{ApplyErrorKind, DatabaseDriver, DatabaseSession};
 use pgblade_core::error::{ConnectionError, PostgresErrorDetails, QueryError};
 use pgblade_core::result::{CellValue, CursorToken, ExecutionOutcome, ResultSet};
 use pgblade_postgres::PostgresDriver;
+use pgblade_postgres::introspection::function_definition_sql;
 use tokio::runtime::Runtime;
 
 fn test_runtime() -> Arc<Runtime> {
@@ -2766,4 +2767,119 @@ fn failed_chained_commit_leaves_no_transaction_open() {
     });
     runtime.block_on(session.commit()).unwrap();
     assert_eq!(count_rows(&runtime, &table), 1);
+}
+
+#[test]
+fn identity_arguments_leave_out_default_values() {
+    let runtime = test_runtime();
+    if !require_test_db(&runtime) {
+        return;
+    }
+    run_admin_sql(
+        &runtime,
+        "DROP FUNCTION IF EXISTS public.pgblade_tmp_defaults(integer, text); \
+         CREATE FUNCTION public.pgblade_tmp_defaults(a integer, b text DEFAULT 'x') \
+             RETURNS integer LANGUAGE sql AS $$ SELECT a $$;",
+    );
+    let session = connect_with(&runtime, &test_profile());
+
+    let tree = runtime
+        .block_on(async { session.load_schema_tree().await })
+        .expect("schema tree should load");
+    let public = tree
+        .schemas
+        .iter()
+        .find(|entry| entry.info.name == "public")
+        .expect("public schema");
+    let arguments: Vec<String> = public
+        .functions
+        .iter()
+        .filter(|function| function.name == "pgblade_tmp_defaults")
+        .map(|function| function.arguments.clone())
+        .collect();
+    run_admin_sql(
+        &runtime,
+        "DROP FUNCTION IF EXISTS public.pgblade_tmp_defaults(integer, text);",
+    );
+    assert_eq!(arguments, vec!["a integer, b text".to_string()]);
+}
+
+#[test]
+fn function_definition_returns_only_the_chosen_overload() {
+    let runtime = test_runtime();
+    if !require_test_db(&runtime) {
+        return;
+    }
+    run_admin_sql(
+        &runtime,
+        "DROP FUNCTION IF EXISTS public.pgblade_tmp_overload(integer); \
+         DROP FUNCTION IF EXISTS public.pgblade_tmp_overload(text); \
+         CREATE FUNCTION public.pgblade_tmp_overload(integer) RETURNS text \
+             LANGUAGE sql AS $$ SELECT 'int overload' $$; \
+         CREATE FUNCTION public.pgblade_tmp_overload(text) RETURNS text \
+             LANGUAGE sql AS $$ SELECT 'text overload' $$;",
+    );
+    let session = connect_with(&runtime, &test_profile());
+
+    let cases = [
+        ("integer", "int overload", "text overload"),
+        ("text", "text overload", "int overload"),
+    ];
+    let mut outcomes = Vec::new();
+    for (arguments, own, other) in cases {
+        let sql = function_definition_sql("public", "pgblade_tmp_overload", arguments);
+        let result = runtime
+            .block_on(async { session.execute(&sql).await })
+            .expect("definition query should run");
+        let definitions: Vec<String> = result
+            .rows
+            .iter()
+            .filter_map(|row| row.first().map(|cell| cell.display()))
+            .collect();
+        outcomes.push((arguments, definitions, own, other));
+    }
+    run_admin_sql(
+        &runtime,
+        "DROP FUNCTION IF EXISTS public.pgblade_tmp_overload(integer); \
+         DROP FUNCTION IF EXISTS public.pgblade_tmp_overload(text);",
+    );
+
+    for (arguments, definitions, own, other) in outcomes {
+        assert_eq!(definitions.len(), 1, "one overload for ({arguments})");
+        assert!(
+            definitions[0].contains(own),
+            "({arguments}) got {definitions:?}"
+        );
+        assert!(
+            !definitions[0].contains(other),
+            "({arguments}) got {definitions:?}"
+        );
+    }
+}
+
+#[test]
+fn function_definition_quotes_names_with_quotes_and_backslashes() {
+    let runtime = test_runtime();
+    if !require_test_db(&runtime) {
+        return;
+    }
+    run_admin_sql(
+        &runtime,
+        "DROP FUNCTION IF EXISTS public.\"pgblade_tmp'q\\x\"(integer); \
+         CREATE FUNCTION public.\"pgblade_tmp'q\\x\"(integer) RETURNS text \
+             LANGUAGE sql AS $$ SELECT 'quoted' $$;",
+    );
+    let session = connect_with(&runtime, &test_profile());
+
+    let sql = function_definition_sql("public", "pgblade_tmp'q\\x", "integer");
+    let result = runtime
+        .block_on(async { session.execute(&sql).await })
+        .expect("definition query should run");
+    run_admin_sql(
+        &runtime,
+        "DROP FUNCTION IF EXISTS public.\"pgblade_tmp'q\\x\"(integer);",
+    );
+
+    assert_eq!(result.rows.len(), 1);
+    assert!(result.rows[0][0].display().contains("quoted"));
 }

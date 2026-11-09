@@ -119,6 +119,8 @@ pub struct TriggerInfo {
 pub struct FunctionInfo {
     pub name: String,
     pub schema: String,
+    /// The identity argument list (`pg_get_function_identity_arguments`). It tells overloads
+    /// apart and leaves out defaults and OUT parameters.
     pub arguments: String,
     pub return_type: String,
     pub language: String,

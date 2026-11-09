@@ -19,7 +19,7 @@ use pgblade_core::connection::{
 };
 use pgblade_core::driver::{DatabaseDriver, DatabaseSession};
 use pgblade_core::error::QueryError;
-use pgblade_core::schema::{DatabaseInfo, SchemaTree, TableEntry, TableKind};
+use pgblade_core::schema::{DatabaseInfo, FunctionInfo, SchemaTree, TableEntry, TableKind};
 use pgblade_core::ssh::SshTunnel;
 use pgblade_core::storage::connections::UnreadableConnection;
 use pgblade_core::storage::{LegacyPassword, StorageManager};
@@ -3213,73 +3213,24 @@ impl ConnectionPanel {
         self.execute_metadata_on_connection(connection_id, &sql, None, window, cx);
     }
 
-    /// Show the source code of a stored function as DDL in the result panel.
+    /// Shows the source of one overload. The identity arguments select it, because overloads
+    /// share a name.
     fn show_function_source(
         &self,
         connection_id: ConnectionId,
         func_name: &str,
         schema: &str,
-        _window: &mut Window,
+        arguments: &str,
         cx: &mut Context<Self>,
     ) {
-        let Some(session) = self.session(connection_id) else {
-            return;
-        };
-        let runtime = self.runtime.clone();
-        let safe_name = sql_string_literal(func_name);
-        let safe_schema = sql_string_literal(schema);
-        let sql = format!(
-            "SELECT pg_get_functiondef(p.oid) AS definition \
-             FROM pg_proc p \
-             JOIN pg_namespace n ON n.oid = p.pronamespace \
-             WHERE p.proname = {safe_name} AND n.nspname = {safe_schema}"
+        let sql =
+            pgblade_postgres::introspection::function_definition_sql(schema, func_name, arguments);
+        let subject = format!("the source of {schema}.{func_name}({arguments})");
+        let header = format!(
+            "-- Function: {schema}.{func_name}({arguments})\n\
+             -- Edit below and execute with Cmd+Enter to update\n\n"
         );
-        let func_display = format!("{schema}.{func_name}");
-
-        cx.spawn(async move |this, cx| {
-            let result = runtime
-                .spawn(async move { session.execute(&sql).await })
-                .await;
-
-            match result {
-                Ok(Ok(result_set)) => {
-                    let definition = result_set
-                        .rows
-                        .first()
-                        .and_then(|row| row.first())
-                        .map(|cell| cell.display())
-                        .unwrap_or_else(|| {
-                            format!("-- Could not fetch definition for {func_display}")
-                        });
-
-                    let ddl = format!(
-                        "-- Function: {func_display}\n\
-                         -- Edit below and execute with Cmd+Enter to update\n\n\
-                         {definition}"
-                    );
-
-                    this.update(&mut *cx, |panel, cx| {
-                        if let Some(workspace) = panel.workspace.upgrade() {
-                            workspace.update(cx, |workspace, cx| {
-                                if let Some(result_panel) = workspace.panel::<ResultPanel>(cx) {
-                                    result_panel.update(cx, |rpanel, cx| {
-                                        rpanel.show_ddl(ddl, cx);
-                                    });
-                                }
-                            });
-                        }
-                    })
-                    .ok();
-                }
-                Ok(Err(e)) => {
-                    tracing::error!("failed to fetch function source: {e}");
-                }
-                Err(e) => {
-                    tracing::error!("runtime error fetching function source: {e}");
-                }
-            }
-        })
-        .detach();
+        self.show_definition(connection_id, sql, subject, header, cx);
     }
 
     /// Runs the action chosen in the database object search. Each action names its own
@@ -3300,12 +3251,13 @@ impl ConnectionPanel {
                 connection_id,
                 schema,
                 name,
-            } => self.show_function_source(connection_id, &name, &schema, window, cx),
+                arguments,
+            } => self.show_function_source(connection_id, &name, &schema, &arguments, cx),
             ObjectAction::ShowDdl {
                 connection_id,
                 schema,
                 name,
-            } => self.show_sequence_ddl(connection_id, &schema, &name, window, cx),
+            } => self.show_sequence_ddl(connection_id, &schema, &name, cx),
             ObjectAction::Reveal {
                 connection_id,
                 schema,
@@ -3321,27 +3273,15 @@ impl ConnectionPanel {
         connection_id: ConnectionId,
         schema: &str,
         name: &str,
-        _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         if self.active_connection_id() != Some(connection_id) {
-            if let Some(workspace) = self.workspace.upgrade() {
-                workspace.update(cx, |workspace, cx| {
-                    workspace.show_toast(
-                        workspace::Toast::new(
-                            workspace::notifications::NotificationId::unique::<Self>(),
-                            "Make this connection active to view its DDL.".to_string(),
-                        ),
-                        cx,
-                    );
-                });
-            }
+            self.notify_failure(
+                "Make this connection active to view its DDL.".to_string(),
+                cx,
+            );
             return;
         }
-        let Some(session) = self.session(connection_id) else {
-            return;
-        };
-        let runtime = self.runtime.clone();
         let sql = format!(
             "SELECT format('CREATE SEQUENCE %I.%I AS %s START WITH %s INCREMENT BY %s \
              MINVALUE %s MAXVALUE %s CACHE %s%s;', schemaname, sequencename, data_type, \
@@ -3351,42 +3291,87 @@ impl ConnectionPanel {
             sql_string_literal(schema),
             sql_string_literal(name),
         );
-        let sequence_display = format!("{schema}.{name}");
+        let subject = format!("the DDL of sequence {schema}.{name}");
+        self.show_definition(connection_id, sql, subject, String::new(), cx);
+    }
 
+    /// Runs a definition query on `connection_id` and shows the text in the result panel.
+    /// Every failure is reported to the user, not only logged.
+    fn show_definition(
+        &self,
+        connection_id: ConnectionId,
+        sql: String,
+        subject: String,
+        header: String,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(session) = self.session(connection_id) else {
+            self.notify_failure(
+                format!("Could not load {subject}: the connection is not open."),
+                cx,
+            );
+            return;
+        };
+        let runtime = self.runtime.clone();
         cx.spawn(async move |this, cx| {
             let result = runtime
                 .spawn(async move { session.execute(&sql).await })
                 .await;
-
-            let ddl = match result {
-                Ok(Ok(result_set)) => result_set
-                    .rows
-                    .first()
-                    .and_then(|row| row.first())
-                    .map(|cell| cell.display())
-                    .unwrap_or_else(|| format!("-- Could not fetch DDL for {sequence_display}")),
-                Ok(Err(error)) => {
-                    tracing::error!("failed to fetch sequence definition: {error}");
-                    return;
-                }
-                Err(error) => {
-                    tracing::error!("runtime error fetching sequence definition: {error}");
-                    return;
-                }
+            let outcome = match result {
+                Ok(Ok(result_set)) => match result_set.rows.first().and_then(|row| row.first()) {
+                    Some(cell) => Ok(format!("{header}{}", cell.display())),
+                    None => Err(format!("No definition was returned for {subject}.")),
+                },
+                Ok(Err(error)) => Err(format!("Could not load {subject}: {error}")),
+                Err(error) => Err(format!("Could not load {subject}: {error}")),
             };
-
-            this.update(&mut *cx, |panel, cx| {
-                if let Some(workspace) = panel.workspace.upgrade() {
-                    workspace.update(cx, |workspace, cx| {
-                        if let Some(result_panel) = workspace.panel::<ResultPanel>(cx) {
-                            result_panel.update(cx, |rpanel, cx| rpanel.show_ddl(ddl, cx));
-                        }
-                    });
-                }
+            this.update(&mut *cx, |panel, cx| match outcome {
+                Ok(ddl) => panel.show_in_result_panel(ddl, cx),
+                Err(message) => panel.notify_failure(message, cx),
             })
             .ok();
         })
         .detach();
+    }
+
+    fn show_in_result_panel(&self, ddl: String, cx: &mut Context<Self>) {
+        let Some(workspace) = self.workspace.upgrade() else {
+            tracing::error!("workspace closed before the definition could be shown");
+            return;
+        };
+        workspace.update(cx, |workspace, cx| {
+            match workspace.panel::<ResultPanel>(cx) {
+                Some(result_panel) => {
+                    result_panel.update(cx, |panel, cx| panel.show_ddl(ddl, cx));
+                }
+                None => {
+                    workspace.show_toast(
+                        workspace::Toast::new(
+                            workspace::notifications::NotificationId::unique::<Self>(),
+                            "The result panel is not available to show this definition."
+                                .to_string(),
+                        ),
+                        cx,
+                    );
+                }
+            }
+        });
+    }
+
+    /// Logs a failure and shows it in a workspace toast.
+    fn notify_failure(&self, message: String, cx: &mut Context<Self>) {
+        tracing::error!("{message}");
+        if let Some(workspace) = self.workspace.upgrade() {
+            workspace.update(cx, |workspace, cx| {
+                workspace.show_toast(
+                    workspace::Toast::new(
+                        workspace::notifications::NotificationId::unique::<Self>(),
+                        message,
+                    ),
+                    cx,
+                );
+            });
+        }
     }
 
     /// Makes `connection_id` the active connection and expands its navigator path down to the
@@ -3693,8 +3678,7 @@ impl ConnectionPanel {
         &self,
         key: &NodeKey,
         label: &str,
-        func_name: &str,
-        schema_name: &str,
+        function: &FunctionInfo,
         depth: usize,
         cx: &mut Context<Self>,
     ) -> AnyElement {
@@ -3702,8 +3686,9 @@ impl ConnectionPanel {
         let connection_id = key.connection();
         let node_id = key.element_id();
         let id = SharedString::from(format!("tree-{node_id}"));
-        let func_for_src = func_name.to_string();
-        let schema_for_src = schema_name.to_string();
+        let func_for_src = function.name.clone();
+        let schema_for_src = function.schema.clone();
+        let arguments_for_src = function.arguments.clone();
 
         ListItem::new(id)
             .indent_level(depth)
@@ -3716,12 +3701,12 @@ impl ConnectionPanel {
                         .icon_color(Color::Muted)
                         .style(ButtonStyle::Subtle)
                         .tooltip(Tooltip::text("View Source"))
-                        .on_click(cx.listener(move |this, _, window, cx| {
+                        .on_click(cx.listener(move |this, _, _window, cx| {
                             this.show_function_source(
                                 connection_id,
                                 &func_for_src,
                                 &schema_for_src,
-                                window,
+                                &arguments_for_src,
                                 cx,
                             );
                         })),
@@ -4137,7 +4122,7 @@ impl ConnectionPanel {
                     func.arguments.clone(),
                 ],
             };
-            rows.push(self.render_function_row(&func_key, &label, &func.name, schema_name, 4, cx));
+            rows.push(self.render_function_row(&func_key, &label, func, 4, cx));
         }
     }
 

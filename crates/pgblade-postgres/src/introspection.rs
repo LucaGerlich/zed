@@ -8,6 +8,7 @@ use pgblade_core::schema::{
     IndexInfo, SchemaEntry, SchemaInfo, SchemaTree, SequenceInfo, TableEntry, TableInfo, TableKind,
     TriggerInfo,
 };
+use pgblade_core::sql_quote::string_literal;
 
 use crate::error_map::map_query_error;
 
@@ -201,10 +202,25 @@ const TRIGGERS_SQL: &str = concat!(
      ORDER BY trigger_schema, event_object_table, trigger_name"
 );
 
+/// The definition of one overload. Overloads share a name, so the identity argument list is
+/// part of the match. Every value goes through the shared literal quoting.
+pub fn function_definition_sql(schema: &str, name: &str, identity_arguments: &str) -> String {
+    format!(
+        "SELECT pg_get_functiondef(p.oid) AS definition \
+         FROM pg_proc p \
+         JOIN pg_namespace n ON n.oid = p.pronamespace \
+         WHERE p.proname = {} AND n.nspname = {} \
+           AND pg_get_function_identity_arguments(p.oid) = {}",
+        string_literal(name),
+        string_literal(schema),
+        string_literal(identity_arguments),
+    )
+}
+
 /// Columns: function, schema, arguments, return type, language (see `function_from_row`).
 const FUNCTIONS_SQL: &str = concat!(
     "SELECT p.proname::text, n.nspname::text, \
-            pg_get_function_arguments(p.oid), pg_get_function_result(p.oid), l.lanname::text \
+            pg_get_function_identity_arguments(p.oid), pg_get_function_result(p.oid), l.lanname::text \
      FROM pg_proc p \
      JOIN pg_namespace n ON n.oid = p.pronamespace \
      JOIN pg_language l ON l.oid = p.prolang \
