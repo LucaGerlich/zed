@@ -98,7 +98,6 @@ fn delimited(
     output
 }
 
-/// The header line of a delimited text, one escaped column name per field.
 pub(crate) fn delimited_header(
     columns: &[ColumnMeta],
     separator: &str,
@@ -109,7 +108,6 @@ pub(crate) fn delimited_header(
     format!("{}{line_end}", header.join(separator))
 }
 
-/// One data line of a delimited text. NULL is an empty field.
 pub(crate) fn delimited_row(
     row: &[CellValue],
     separator: &str,
@@ -151,7 +149,6 @@ fn json_array(input: &CopyInput<'_>) -> anyhow::Result<String> {
     serde_json::to_string_pretty(&objects).context("failed to build the JSON copy")
 }
 
-/// One JSON object per row, keyed by the names from `unique_column_names`.
 pub(crate) fn json_object(names: &[String], row: &[CellValue]) -> serde_json::Value {
     let object: serde_json::Map<String, serde_json::Value> = names
         .iter()
@@ -219,7 +216,6 @@ fn markdown_table(input: &CopyInput<'_>) -> String {
     output
 }
 
-/// The header and divider lines. A table without columns has no lines at all.
 pub(crate) fn markdown_header(columns: &[ColumnMeta]) -> String {
     if columns.is_empty() {
         return String::new();
@@ -232,7 +228,6 @@ pub(crate) fn markdown_header(columns: &[ColumnMeta]) -> String {
     format!("| {} |\n| {} |\n", header.join(" | "), divider.join(" | "))
 }
 
-/// One data line of a Markdown table. NULL is shown as the word NULL.
 pub(crate) fn markdown_row(row: &[CellValue]) -> String {
     let cells: Vec<String> = row
         .iter()
@@ -264,8 +259,6 @@ fn sql_insert(input: &CopyInput<'_>) -> anyhow::Result<String> {
     ))
 }
 
-/// The comment and target table for INSERT statements. Without a known source table, the
-/// comment asks the user to name the target.
 pub(crate) fn insert_target(source_table: Option<&(String, String)>) -> (String, String) {
     match source_table {
         Some((schema, table)) => (
@@ -279,8 +272,8 @@ pub(crate) fn insert_target(source_table: Option<&(String, String)>) -> (String,
     }
 }
 
-/// One INSERT statement for `rows`. A column is left out when any row holds an unsupported
-/// value in it, so every row of the statement lines up with the same column list.
+// A column is left out when any row holds an unsupported value in it, so every row of the
+// statement lines up with the same column list.
 pub(crate) fn insert_statement(
     columns: &[ColumnMeta],
     rows: &[&[CellValue]],

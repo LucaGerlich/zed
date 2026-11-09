@@ -24,7 +24,7 @@ use crate::data_grid::{
 };
 use crate::export::{
     ExportFormat, ExportOutcome, ExportRequest, default_export_directory, export_popover,
-    export_rows, suggested_file_name,
+    export_refusal, export_rows, suggested_file_name,
 };
 use crate::{
     CopySelection, PERFORMANCE_ITERATIONS, PERFORMANCE_PAGE_SIZE, PerformanceSample, ViewCell,
@@ -1037,13 +1037,8 @@ impl ResultPanel {
     /// Asks for a save path, then exports. Only read statements are exported: a write would
     /// run its side effects again.
     pub(crate) fn start_export(&mut self, job: ExportJob, cx: &mut Context<Self>) {
-        if classify_sql(&job.sql) != QueryClassification::Read {
-            self.open_error_tab(
-                "Export",
-                "Only read statements can be exported. Nothing was run.".to_string(),
-                Some(job.sql),
-                cx,
-            );
+        if let Some(message) = export_refusal(&job.sql) {
+            self.open_error_tab("Export", message.to_string(), Some(job.sql), cx);
             return;
         }
         if self.operation.is_some() {
@@ -1081,7 +1076,6 @@ impl ResultPanel {
             self.reject_busy(cx);
             return;
         }
-        self.supersede_cursor(cx);
         let path = if path.extension().is_some() {
             path
         } else {
@@ -1093,6 +1087,7 @@ impl ResultPanel {
             source_table: job.source_table.clone(),
             origin: QueryOrigin::User,
         };
+        self.supersede_cursor(&context, cx);
         let cancel = Arc::new(AtomicBool::new(false));
         self.begin_operation(&context, true, "Exporting...".to_string());
         if let Some(operation) = self.operation.as_mut() {
@@ -1100,6 +1095,7 @@ impl ResultPanel {
         }
         cx.notify();
 
+        // The progress sender moves into the export, so the progress loop ends when it finishes.
         let (progress_sender, mut progress_receiver) = futures::channel::mpsc::unbounded::<u64>();
         let request = ExportRequest {
             sql: job.sql,
@@ -1109,23 +1105,22 @@ impl ResultPanel {
         };
         let session = job.session;
         let runtime = job.runtime;
-        // The export runs on a background thread that blocks on the tokio runtime, because the
-        // session's futures need that runtime's context. The progress sender is dropped when
-        // the export ends, which closes the progress loop below.
-        let export = cx.background_spawn(async move {
-            let mut on_progress = move |rows: u64| {
-                if let Err(error) = progress_sender.unbounded_send(rows) {
-                    tracing::debug!(%error, "export progress is no longer shown");
-                }
-            };
-            runtime.block_on(export_rows(session, request, &cancel, &mut on_progress))
-        });
         cx.spawn(async move |this, cx| {
             while let Some(rows) = progress_receiver.next().await {
                 this.update(cx, |panel, cx| panel.set_export_progress(rows, cx))
                     .ok();
             }
-            let outcome = export.await;
+        })
+        .detach();
+        cx.spawn(async move |this, cx| {
+            let outcome = match run_on_runtime(&runtime, async move {
+                Ok::<_, QueryError>(export_rows(session, request, cancel, progress_sender).await)
+            })
+            .await
+            {
+                Ok(outcome) => outcome,
+                Err(error) => Err(anyhow::Error::from(error)),
+            };
             this.update(cx, |panel, cx| panel.finish_export(outcome, path, cx))
                 .ok();
         })
@@ -1167,8 +1162,9 @@ impl ResultPanel {
     }
 
     /// An export replaces the open cursor like any statement. The tab that owned it can no
-    /// longer load more rows, so it shows as finished.
-    fn supersede_cursor(&mut self, cx: &mut Context<Self>) {
+    /// longer load more rows, so it shows as finished. The cursor is closed through its owner's
+    /// connection, or through the export's own when the owner tab is gone.
+    fn supersede_cursor(&mut self, fallback: &QueryContext, cx: &mut Context<Self>) {
         let owner_id = self.cursor_owner.take();
         let owner_context = owner_id
             .and_then(|tab_id| self.tabs.iter().find(|tab| tab.id == tab_id))
@@ -1176,15 +1172,16 @@ impl ResultPanel {
         if let Some(tab) = owner_id.and_then(|tab_id| self.tab_mut(tab_id)) {
             tab.has_more = false;
         }
-        if let (Some(token), Some(context)) = (self.cursor.take(), owner_context) {
-            let QueryContext {
-                session, runtime, ..
-            } = context;
-            cx.spawn(async move |_this, _cx| {
-                close_cursor(session, token, &runtime).await;
-            })
-            .detach();
-        }
+        let Some(token) = self.cursor.take() else {
+            return;
+        };
+        let QueryContext {
+            session, runtime, ..
+        } = owner_context.unwrap_or_else(|| fallback.clone());
+        cx.spawn(async move |_this, _cx| {
+            close_cursor(session, token, &runtime).await;
+        })
+        .detach();
     }
 
     /// Fetch the next page into the tab that owns the open cursor.

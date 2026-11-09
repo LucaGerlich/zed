@@ -1,8 +1,3 @@
-//! Streams the full result of a read statement, or a whole table, into a file.
-//!
-//! The export runs as its own user operation with its own cursor, so it never depends on the
-//! rows a result tab holds in memory.
-
 use std::fs::File;
 use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
@@ -10,9 +5,12 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use anyhow::Context as _;
+use futures::channel::mpsc::UnboundedSender;
 use gpui::{App, Context, Entity, WeakEntity};
+use pgblade_core::classifier::classify_sql;
 use pgblade_core::driver::DatabaseSession;
 use pgblade_core::error::QueryError;
+use pgblade_core::query::QueryClassification;
 use pgblade_core::result::{CellValue, ColumnMeta, CursorToken, ExecutionOutcome};
 use project::Project;
 use ui::prelude::*;
@@ -23,12 +21,13 @@ use crate::copy_formats::{
     markdown_header, markdown_row, tsv_escape, unique_column_names,
 };
 
-/// Rows fetched per round trip, and written to the file per chunk.
 pub(crate) const EXPORT_CHUNK_ROWS: usize = 5_000;
 
-/// Rows per INSERT statement. The statement boundaries depend on this count alone, so the SQL
-/// output is the same however the rows are chunked.
+// Fixed so the statement boundaries do not depend on how rows are chunked.
 const INSERT_STATEMENT_ROWS: usize = 1_000;
+
+pub(crate) const EXPORT_REFUSAL_MESSAGE: &str =
+    "Only read statements can be exported. Nothing was run.";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ExportFormat {
@@ -62,8 +61,6 @@ impl ExportFormat {
     }
 }
 
-/// Builds the text of an export one piece at a time: the header, then the rows of each chunk,
-/// then the footer. Chunking never changes the concatenated output.
 pub(crate) struct ExportWriter {
     format: ExportFormat,
     columns: Vec<ColumnMeta>,
@@ -177,7 +174,6 @@ impl ExportWriter {
     }
 }
 
-/// The name offered in the save dialog: the table, or "result" for a query.
 pub(crate) fn suggested_file_name(
     source_table: Option<&(String, String)>,
     format: ExportFormat,
@@ -186,14 +182,12 @@ pub(crate) fn suggested_file_name(
     format!("{stem}.{}", format.extension())
 }
 
-/// The directory the save dialog opens in: the project's first worktree, else the home folder.
 pub(crate) fn default_export_directory(project_root: Option<PathBuf>) -> PathBuf {
     project_root
         .or_else(dirs::home_dir)
         .unwrap_or_else(std::env::temp_dir)
 }
 
-/// The directory of the project's first worktree, or the default when there is none.
 pub(crate) fn project_root_directory(project: &Entity<Project>, cx: &App) -> PathBuf {
     let root = project
         .read(cx)
@@ -201,6 +195,12 @@ pub(crate) fn project_root_directory(project: &Entity<Project>, cx: &App) -> Pat
         .next()
         .map(|worktree| worktree.read(cx).abs_path().to_path_buf());
     default_export_directory(root)
+}
+
+/// Why `sql` cannot be exported, or `None` when it can. Only reads run: an export runs the
+/// statement again in full, so a write or a row lock must not be repeated.
+pub(crate) fn export_refusal(sql: &str) -> Option<&'static str> {
+    (classify_sql(sql) != QueryClassification::Read).then_some(EXPORT_REFUSAL_MESSAGE)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -217,29 +217,65 @@ pub(crate) struct ExportRequest {
     pub(crate) path: PathBuf,
 }
 
-/// Runs `request` on the user connection and streams its rows into `request.path`.
+struct FirstPage {
+    columns: Vec<ColumnMeta>,
+    rows: Vec<Vec<CellValue>>,
+    has_more: bool,
+}
+
+/// Streams the rows of `request.sql` into `request.path`, reporting the running row count after
+/// each chunk on `progress`.
 ///
-/// The file is created first, so a failure to create it never deletes an existing file. Any
-/// later failure or cancel deletes the partial file. The cursor is closed on every exit path.
-/// `on_progress` receives the running row count after each chunk is written.
+/// The first page runs before the file is created, so a query that fails never touches a file
+/// the user chose. Once the file exists, any failure or cancel deletes it, and the cursor is
+/// closed on every exit path.
 pub(crate) async fn export_rows(
     session: Arc<dyn DatabaseSession>,
     request: ExportRequest,
-    cancel: &AtomicBool,
-    on_progress: &mut (dyn FnMut(u64) + Send),
+    cancel: Arc<AtomicBool>,
+    progress: UnboundedSender<u64>,
 ) -> anyhow::Result<ExportOutcome> {
-    let file = File::create(&request.path)
-        .with_context(|| format!("failed to create {}", request.path.display()))?;
-    let mut open_cursor = None;
-    let result = write_chunks(
-        session.as_ref(),
-        &request,
-        BufWriter::new(file),
-        cancel,
-        on_progress,
-        &mut open_cursor,
-    )
-    .await;
+    let first = match session.execute_user(&request.sql, EXPORT_CHUNK_ROWS).await {
+        Ok(outcome) => outcome,
+        Err(QueryError::Cancelled) => return Ok(ExportOutcome::Cancelled),
+        Err(error) => return Err(error.into()),
+    };
+    let ExecutionOutcome::Rows {
+        columns,
+        rows,
+        has_more,
+        cursor,
+        ..
+    } = first
+    else {
+        anyhow::bail!("the statement returned no rows to export");
+    };
+    let page = FirstPage {
+        columns,
+        rows,
+        has_more,
+    };
+    let mut open_cursor = cursor;
+    let (result, file_created) = match File::create(&request.path) {
+        Ok(file) => (
+            write_chunks(
+                session.as_ref(),
+                &request,
+                page,
+                BufWriter::new(file),
+                &cancel,
+                &progress,
+                &mut open_cursor,
+            )
+            .await,
+            true,
+        ),
+        Err(error) => (
+            Err(anyhow::Error::from(error)
+                .context(format!("failed to create {}", request.path.display()))),
+            false,
+        ),
+    };
     if let Some(token) = open_cursor
         && let Err(error) = session.close_cursor(token).await
     {
@@ -251,45 +287,34 @@ pub(crate) async fn export_rows(
             delete_partial_file(&request.path)?;
             Ok(ExportOutcome::Cancelled)
         }
-        Err(error) => Err(match delete_partial_file(&request.path) {
+        Err(error) if file_created => Err(match delete_partial_file(&request.path) {
             Ok(()) => error,
             Err(removal) => error.context(format!("the partial file was not deleted: {removal:#}")),
         }),
+        Err(error) => Err(error),
     }
 }
 
 async fn write_chunks(
     session: &dyn DatabaseSession,
     request: &ExportRequest,
+    page: FirstPage,
     mut file: BufWriter<File>,
     cancel: &AtomicBool,
-    on_progress: &mut (dyn FnMut(u64) + Send),
+    progress: &UnboundedSender<u64>,
     open_cursor: &mut Option<CursorToken>,
 ) -> anyhow::Result<ExportOutcome> {
-    let first = match session.execute_user(&request.sql, EXPORT_CHUNK_ROWS).await {
-        Ok(outcome) => outcome,
-        Err(QueryError::Cancelled) => return Ok(ExportOutcome::Cancelled),
-        Err(error) => return Err(error.into()),
-    };
-    let ExecutionOutcome::Rows {
-        columns,
-        mut rows,
-        mut has_more,
-        cursor,
-        ..
-    } = first
-    else {
-        anyhow::bail!("the statement returned no rows to export");
-    };
-    *open_cursor = cursor;
-    let mut writer = ExportWriter::new(request.format, &columns, request.source_table.as_ref());
+    let mut writer =
+        ExportWriter::new(request.format, &page.columns, request.source_table.as_ref());
     write_text(&mut file, &writer.header())?;
 
+    let mut rows = page.rows;
+    let mut has_more = page.has_more;
     let mut written: u64 = 0;
     loop {
         write_text(&mut file, &writer.rows(&rows)?)?;
         written += rows.len() as u64;
-        on_progress(written);
+        report_progress(progress, written);
         if cancel.load(Ordering::SeqCst) {
             return Ok(ExportOutcome::Cancelled);
         }
@@ -323,6 +348,12 @@ async fn write_chunks(
     Ok(ExportOutcome::Written { rows: written })
 }
 
+fn report_progress(progress: &UnboundedSender<u64>, written: u64) {
+    if let Err(error) = progress.unbounded_send(written) {
+        tracing::debug!(%error, "export progress is no longer shown");
+    }
+}
+
 fn write_text(file: &mut BufWriter<File>, text: &str) -> anyhow::Result<()> {
     file.write_all(text.as_bytes())
         .context("failed to write the export file")
@@ -336,7 +367,6 @@ fn delete_partial_file(path: &Path) -> anyhow::Result<()> {
     }
 }
 
-/// A "Export" button whose menu runs `export` on `owner` with the chosen format.
 pub(crate) fn export_popover<T: 'static>(
     id: &'static str,
     owner: WeakEntity<T>,
@@ -369,6 +399,7 @@ mod tests {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, Ordering};
 
+    use futures::StreamExt as _;
     use pgblade_core::connection::{
         ConnectionId, ConnectionProfile, Environment, SshConfig, SslMode,
     };
@@ -401,7 +432,6 @@ mod tests {
         vec![column("id"), column("name"), column("note")]
     }
 
-    /// Enough rows for several INSERT statements, with commas, quotes, newlines and NULLs.
     fn sample_rows(count: usize) -> Vec<Vec<CellValue>> {
         (0..count)
             .map(|index| {
@@ -552,6 +582,23 @@ mod tests {
         );
     }
 
+    #[test]
+    fn only_read_statements_are_exportable() {
+        assert!(export_refusal("SELECT * FROM users").is_none());
+        for sql in [
+            "DELETE FROM users",
+            "UPDATE users SET name = 'x'",
+            "SELECT 1 AS x INTO pgblade_tmp_export",
+            "SELECT * FROM users WHERE id = 1 FOR UPDATE",
+        ] {
+            assert_eq!(
+                export_refusal(sql),
+                Some(EXPORT_REFUSAL_MESSAGE),
+                "{sql} must be refused"
+            );
+        }
+    }
+
     fn test_profile() -> ConnectionProfile {
         ConnectionProfile {
             id: ConnectionId::new(),
@@ -568,8 +615,8 @@ mod tests {
         }
     }
 
-    /// Connects like the pgblade-postgres integration tests. Skips (None) when the test
-    /// database is unreachable, unless PGBLADE_REQUIRE_TEST_DB is set.
+    // Skipped rather than failed so unit tests run without the database; the environment
+    // variable makes a missing database a failure.
     fn test_session(runtime: &Arc<Runtime>) -> Option<Arc<dyn DatabaseSession>> {
         let driver = PostgresDriver::new(runtime.clone());
         match runtime.block_on(driver.connect(&test_profile(), "pgblade_test")) {
@@ -613,6 +660,25 @@ mod tests {
         }
     }
 
+    // Runs the export on the runtime, as the panel does, and drains its progress on the test
+    // thread. `cancel_after_rows` sets the cancel flag once that many rows are written.
+    fn run_export(
+        runtime: &Runtime,
+        session: Arc<dyn DatabaseSession>,
+        request: ExportRequest,
+        cancel: &Arc<AtomicBool>,
+        cancel_after_rows: Option<u64>,
+    ) -> anyhow::Result<ExportOutcome> {
+        let (progress, mut receiver) = futures::channel::mpsc::unbounded::<u64>();
+        let task = runtime.spawn(export_rows(session, request, Arc::clone(cancel), progress));
+        while let Some(rows) = runtime.block_on(receiver.next()) {
+            if cancel_after_rows.is_some_and(|limit| rows >= limit) {
+                cancel.store(true, Ordering::SeqCst);
+            }
+        }
+        runtime.block_on(task).expect("export task joins")
+    }
+
     #[test]
     fn exports_the_whole_big_table_to_csv() {
         let runtime = test_runtime();
@@ -620,16 +686,15 @@ mod tests {
             return;
         };
         let path = temp_export_path("big-table");
-        let cancel = AtomicBool::new(false);
-        let mut progress = |_rows: u64| {};
-        let outcome = runtime
-            .block_on(export_rows(
-                session,
-                big_table_request(path.clone()),
-                &cancel,
-                &mut progress,
-            ))
-            .expect("export");
+        let cancel = Arc::new(AtomicBool::new(false));
+        let outcome = run_export(
+            &runtime,
+            session,
+            big_table_request(path.clone()),
+            &cancel,
+            None,
+        )
+        .expect("export");
         assert_eq!(outcome, ExportOutcome::Written { rows: 200_000 });
 
         let text = std::fs::read_to_string(&path).expect("exported file");
@@ -656,26 +721,52 @@ mod tests {
             return;
         };
         let path = temp_export_path("cancelled");
-        let cancel = AtomicBool::new(false);
-        let mut progress = |rows: u64| {
-            if rows >= EXPORT_CHUNK_ROWS as u64 {
-                cancel.store(true, Ordering::SeqCst);
-            }
-        };
-        let outcome = runtime
-            .block_on(export_rows(
-                session.clone(),
-                big_table_request(path.clone()),
-                &cancel,
-                &mut progress,
-            ))
-            .expect("cancelled export is not an error");
+        let cancel = Arc::new(AtomicBool::new(false));
+        let outcome = run_export(
+            &runtime,
+            session.clone(),
+            big_table_request(path.clone()),
+            &cancel,
+            Some(EXPORT_CHUNK_ROWS as u64),
+        )
+        .expect("cancelled export is not an error");
         assert_eq!(outcome, ExportOutcome::Cancelled);
         assert!(!path.exists(), "partial file must be deleted");
 
-        let follow_up = runtime
-            .block_on(session.execute_user("SELECT 1", 10))
+        // Unnamed portals, such as the probe's own FETCH, are not cursors; the probe's named
+        // cursor is the only one expected.
+        let probe = runtime
+            .block_on(session.execute_user("SELECT count(*) FROM pg_cursors WHERE name <> ''", 10))
             .expect("the session accepts a new statement after the cancel");
-        assert!(matches!(follow_up, ExecutionOutcome::Rows { .. }));
+        let ExecutionOutcome::Rows { rows, .. } = probe else {
+            panic!("the probe returned no rows");
+        };
+        assert_eq!(
+            rows[0][0],
+            CellValue::Integer(1),
+            "the export cursor stayed open"
+        );
+    }
+
+    #[test]
+    fn invalid_sql_keeps_an_existing_file_unchanged() {
+        let runtime = test_runtime();
+        let Some(session) = test_session(&runtime) else {
+            return;
+        };
+        let path = temp_export_path("existing");
+        std::fs::write(&path, "keep me").expect("seed existing file");
+        let request = ExportRequest {
+            sql: "SELECT * FROM pgblade_no_such_table_for_export".to_string(),
+            format: ExportFormat::Csv,
+            source_table: None,
+            path: path.clone(),
+        };
+        let cancel = Arc::new(AtomicBool::new(false));
+        let result = run_export(&runtime, session, request, &cancel, None);
+        assert!(result.is_err(), "a failing query must fail the export");
+        let kept = std::fs::read_to_string(&path).expect("existing file survives");
+        std::fs::remove_file(&path).expect("remove seeded file");
+        assert_eq!(kept, "keep me");
     }
 }
