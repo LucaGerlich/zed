@@ -210,7 +210,7 @@ impl StorageManager {
                         reason = %reason,
                         "discarding undecodable legacy password"
                     );
-                    self.conn.execute(
+                    self.erase_legacy_password(
                         "UPDATE connections SET password = '' WHERE rowid = ?1",
                         rusqlite::params![rowid],
                     )?;
@@ -226,19 +226,40 @@ impl StorageManager {
         &self,
         id: &crate::connection::ConnectionId,
     ) -> Result<(), StorageError> {
-        self.conn.execute(
+        self.erase_legacy_password(
             "UPDATE connections SET password = '' WHERE id = ?1",
             rusqlite::params![id.0.to_string()],
-        )?;
+        )
+    }
+
+    /// `secure_delete` is a per-connection setting and is not compiled in by default, so it
+    /// is enabled before the UPDATE; otherwise the replaced base64 bytes stay in free pages.
+    fn erase_legacy_password<P: rusqlite::Params>(
+        &self,
+        sql: &str,
+        params: P,
+    ) -> Result<(), StorageError> {
+        self.conn.pragma_update(None, "secure_delete", true)?;
+        self.conn.execute(sql, params)?;
         Ok(())
     }
 }
 
 /// A password that an older build wrote into the SQLite `password` column.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct LegacyPassword {
     pub id: crate::connection::ConnectionId,
     pub password: String,
+}
+
+impl std::fmt::Debug for LegacyPassword {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("LegacyPassword")
+            .field("id", &self.id)
+            .field("password", &"<redacted>")
+            .finish()
+    }
 }
 
 fn decode_legacy_row(
@@ -410,6 +431,53 @@ mod tests {
 
         assert_eq!(reason, "stored password is not base64");
         assert!(!reason.contains('!'));
+    }
+
+    #[test]
+    fn legacy_password_debug_output_redacts_the_password() {
+        let legacy = super::LegacyPassword {
+            id: ConnectionId::new(),
+            password: "pgblade-debug-marker".to_string(),
+        };
+
+        let rendered = format!("{legacy:?}");
+
+        assert!(!rendered.contains("pgblade-debug-marker"));
+        assert!(rendered.contains("<redacted>"));
+    }
+
+    #[test]
+    fn cleared_legacy_password_is_not_left_in_the_database_file() {
+        let marker = "pgblade-freed-page-marker-5c1e";
+        let encoded = base64::engine::general_purpose::STANDARD.encode(marker);
+        let path =
+            std::env::temp_dir().join(format!("pgblade-legacy-{}.db", ConnectionId::new().0));
+        let profile = test_profile();
+        {
+            let storage = StorageManager {
+                conn: rusqlite::Connection::open(&path).unwrap(),
+            };
+            storage.run_migrations().unwrap();
+            storage.save_connection(&profile).unwrap();
+            storage
+                .connection()
+                .execute(
+                    "UPDATE connections SET password = ?1 WHERE id = ?2",
+                    rusqlite::params![encoded, profile.id.0.to_string()],
+                )
+                .unwrap();
+            storage.clear_legacy_password(&profile.id).unwrap();
+        }
+
+        let bytes = std::fs::read(&path).unwrap();
+        std::fs::remove_file(&path).unwrap();
+
+        assert!(
+            !bytes
+                .windows(encoded.len())
+                .any(|window| window == encoded.as_bytes()),
+            "the encoded legacy password must not survive in free pages"
+        );
     }
 
     #[test]
