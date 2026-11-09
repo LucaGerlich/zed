@@ -632,8 +632,7 @@ pub fn initialize_workspace(app_state: Arc<AppState>, cx: &mut App) {
         let git_blame_status = cx.new(|_| git_ui::GitBlameStatus::default());
         let merge_conflict_indicator =
             cx.new(|cx| git_ui::MergeConflictIndicator::new(workspace, cx));
-        let database_status =
-            cx.new(|cx| database_panel::DatabaseStatusItem::new(workspace, cx));
+        let database_status = cx.new(|cx| database_panel::DatabaseStatusItem::new(workspace, cx));
         workspace.status_bar().update(cx, |status_bar, cx| {
             status_bar.add_left_item(search_button, window, cx);
             status_bar.add_left_item(lsp_button, window, cx);
@@ -1795,6 +1794,10 @@ fn quit(_: &Quit, cx: &mut App) {
                     return Ok(());
                 }
             }
+        }
+
+        if !database_panel::resolve_open_transactions_before_quit(&workspace_windows, cx).await {
+            return Ok(());
         }
 
         if !workspace::prepare_windows_to_quit(&workspace_windows, cx).await {

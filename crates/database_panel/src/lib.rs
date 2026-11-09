@@ -14,6 +14,7 @@ mod export;
 mod go_to_object;
 mod navigator_key;
 mod object_search;
+mod quit_guard;
 mod result_panel;
 mod sql_completion;
 pub mod sql_completion_provider;
@@ -48,6 +49,7 @@ use result_panel::ResultPanelEvent;
 
 pub use connection_panel::ConnectionPanel;
 pub use database_status::DatabaseStatusItem;
+pub use quit_guard::resolve_open_transactions_before_quit;
 pub use result_panel::ResultPanel;
 pub use sql_completion_provider::SqlCompletionProvider;
 
