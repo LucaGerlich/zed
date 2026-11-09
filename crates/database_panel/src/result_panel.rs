@@ -2376,20 +2376,20 @@ fn statement_preview(statement: &str) -> String {
 
 /// The driver error text followed by the PostgreSQL detail, hint and position when present.
 fn format_query_error(error: &QueryError) -> String {
-    let QueryError::Postgres {
-        detail,
-        hint,
-        position,
-        ..
-    } = error
-    else {
+    let QueryError::Postgres(details) = error else {
         return error.to_string();
     };
     let mut lines = vec![error.to_string()];
-    lines.extend(detail.iter().map(|detail| format!("Detail: {detail}")));
-    lines.extend(hint.iter().map(|hint| format!("Hint: {hint}")));
     lines.extend(
-        position
+        details
+            .detail
+            .iter()
+            .map(|detail| format!("Detail: {detail}")),
+    );
+    lines.extend(details.hint.iter().map(|hint| format!("Hint: {hint}")));
+    lines.extend(
+        details
+            .position
             .iter()
             .map(|position| format!("Position: {position}")),
     );

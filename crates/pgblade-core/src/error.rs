@@ -22,17 +22,21 @@ pub enum ConnectionError {
     Other { message: String },
 }
 
+/// Boxed inside `QueryError::Postgres` so the error stays small in every `Result`.
+#[derive(Debug, Clone)]
+pub struct PostgresErrorDetails {
+    pub code: String,
+    pub severity: String,
+    pub message: String,
+    pub detail: Option<String>,
+    pub hint: Option<String>,
+    pub position: Option<u32>,
+}
+
 #[derive(Debug, Clone, thiserror::Error)]
 pub enum QueryError {
-    #[error("{severity}: {message} ({code})")]
-    Postgres {
-        code: String,
-        severity: String,
-        message: String,
-        detail: Option<String>,
-        hint: Option<String>,
-        position: Option<u32>,
-    },
+    #[error("{}: {} ({})", .0.severity, .0.message, .0.code)]
+    Postgres(Box<PostgresErrorDetails>),
 
     #[error("query cancelled")]
     Cancelled,

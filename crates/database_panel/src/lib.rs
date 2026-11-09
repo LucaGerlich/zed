@@ -3016,16 +3016,18 @@ fn lint_sql_action(workspace: &mut Workspace, window: &mut Window, cx: &mut Cont
     }
 
     // Cartesian join (FROM a, b without WHERE)
-    if upper.contains("FROM") && !upper.contains("JOIN") && !upper.contains("WHERE") {
-        if let Some(from_idx) = upper.find("FROM") {
-            let after_from = &upper[from_idx..];
-            if after_from.contains(',') {
-                warnings.push((
+    if upper.contains("FROM")
+        && !upper.contains("JOIN")
+        && !upper.contains("WHERE")
+        && let Some(from_idx) = upper.find("FROM")
+    {
+        let after_from = &upper[from_idx..];
+        if after_from.contains(',') {
+            warnings.push((
                     "Possible Cartesian join".to_string(),
                     "Multiple tables in FROM without WHERE produces a cross product. Use explicit JOIN.".to_string(),
                     "HIGH".to_string(),
                 ));
-            }
         }
     }
 
@@ -3269,30 +3271,30 @@ fn explain_query_ai_action(
         format!("Please explain and optimize this PostgreSQL query:\n\n```sql\n{sql}\n```\n\n");
 
     // Add schema context if available
-    if let Some(conn_panel) = workspace.panel::<ConnectionPanel>(cx) {
-        if let Some(schema_tree) = conn_panel.read(cx).schema_tree() {
-            context.push_str("## Available Schema:\n\n");
-            for schema in &schema_tree.schemas {
-                for table in &schema.tables {
-                    context.push_str(&format!("### {}.{}\n", schema.info.name, table.info.name));
-                    for col in &table.columns {
-                        let pk = if col.is_primary_key { " (PK)" } else { "" };
-                        context.push_str(&format!("- {} {}{}\n", col.name, col.data_type, pk));
-                    }
-                    if !table.indexes.is_empty() {
-                        context.push_str("Indexes:\n");
-                        for idx in &table.indexes {
-                            let unique = if idx.is_unique { "UNIQUE " } else { "" };
-                            context.push_str(&format!(
-                                "- {}{} on ({})\n",
-                                unique,
-                                idx.name,
-                                idx.columns.join(", ")
-                            ));
-                        }
-                    }
-                    context.push('\n');
+    if let Some(conn_panel) = workspace.panel::<ConnectionPanel>(cx)
+        && let Some(schema_tree) = conn_panel.read(cx).schema_tree()
+    {
+        context.push_str("## Available Schema:\n\n");
+        for schema in &schema_tree.schemas {
+            for table in &schema.tables {
+                context.push_str(&format!("### {}.{}\n", schema.info.name, table.info.name));
+                for col in &table.columns {
+                    let pk = if col.is_primary_key { " (PK)" } else { "" };
+                    context.push_str(&format!("- {} {}{}\n", col.name, col.data_type, pk));
                 }
+                if !table.indexes.is_empty() {
+                    context.push_str("Indexes:\n");
+                    for idx in &table.indexes {
+                        let unique = if idx.is_unique { "UNIQUE " } else { "" };
+                        context.push_str(&format!(
+                            "- {}{} on ({})\n",
+                            unique,
+                            idx.name,
+                            idx.columns.join(", ")
+                        ));
+                    }
+                }
+                context.push('\n');
             }
         }
     }
@@ -3348,24 +3350,24 @@ fn detect_migrations_action(
 
     for dir in &migration_dirs {
         let path = cwd.join(dir);
-        if path.is_dir() {
-            if let Ok(entries) = std::fs::read_dir(&path) {
-                let mut files: Vec<String> = entries
-                    .filter_map(|e| e.ok())
-                    .map(|e| e.file_name().to_string_lossy().to_string())
-                    .filter(|n| {
-                        n.ends_with(".sql")
-                            || n.ends_with(".py")
-                            || n.ends_with(".rb")
-                            || n.ends_with(".ts")
-                            || n.ends_with(".js")
-                    })
-                    .collect();
-                files.sort();
+        if path.is_dir()
+            && let Ok(entries) = std::fs::read_dir(&path)
+        {
+            let mut files: Vec<String> = entries
+                .filter_map(|e| e.ok())
+                .map(|e| e.file_name().to_string_lossy().to_string())
+                .filter(|n| {
+                    n.ends_with(".sql")
+                        || n.ends_with(".py")
+                        || n.ends_with(".rb")
+                        || n.ends_with(".ts")
+                        || n.ends_with(".js")
+                })
+                .collect();
+            files.sort();
 
-                for file in &files {
-                    found_migrations.push(format!("{}/{}", dir, file));
-                }
+            for file in &files {
+                found_migrations.push(format!("{}/{}", dir, file));
             }
         }
     }
@@ -4147,7 +4149,11 @@ fn generate_index_patterns_action(
         return;
     };
     let table = selected.trim();
-    let table_short = table.split('.').last().unwrap_or(table).trim_matches('"');
+    let table_short = table
+        .split('.')
+        .next_back()
+        .unwrap_or(table)
+        .trim_matches('"');
 
     let sql = format!(
         "-- Index patterns for {table}\n\n\

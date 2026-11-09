@@ -11,7 +11,7 @@ use std::sync::Arc;
 
 use pgblade_core::connection::{ConnectionId, ConnectionProfile, Environment, SshConfig, SslMode};
 use pgblade_core::driver::{DatabaseDriver, DatabaseSession};
-use pgblade_core::error::{ConnectionError, QueryError};
+use pgblade_core::error::{ConnectionError, PostgresErrorDetails, QueryError};
 use pgblade_core::result::{CellValue, ExecutionOutcome};
 use pgblade_postgres::PostgresDriver;
 use tokio::runtime::Runtime;
@@ -187,12 +187,8 @@ fn returns_structured_error_on_invalid_sql() {
 
     let err = result.expect_err("query should fail");
     match err {
-        QueryError::Postgres {
-            code,
-            severity,
-            message,
-            ..
-        } => {
+        QueryError::Postgres(details) => {
+            let PostgresErrorDetails { code, severity, message, .. } = *details;
             assert_eq!(code, "42P01", "should be 'undefined_table' error code");
             assert_eq!(severity, "ERROR");
             assert!(
@@ -268,10 +264,10 @@ fn read_only_mode_blocks_writes() {
 
     let err = result.expect_err("write should be blocked in read-only mode");
     match &err {
-        QueryError::Postgres { code, .. } => {
+        QueryError::Postgres(details) => {
             // 25006 = read_only_sql_transaction
             assert_eq!(
-                code, "25006",
+                details.code, "25006",
                 "should be 'read_only_sql_transaction' error: {err:?}"
             );
         }
@@ -805,7 +801,7 @@ fn read_only_profile_blocks_user_writes() {
             .await
             .expect_err("write should be blocked");
         assert!(
-            matches!(&err, QueryError::Postgres { code, .. } if code == "25006"),
+            matches!(&err, QueryError::Postgres(details) if details.code == "25006"),
             "got: {err:?}"
         );
     });
@@ -825,7 +821,7 @@ fn failed_statement_leaves_session_usable() {
             .await
             .expect_err("missing table should fail");
         assert!(
-            matches!(&err, QueryError::Postgres { code, .. } if code == "42P01"),
+            matches!(&err, QueryError::Postgres(details) if details.code == "42P01"),
             "got: {err:?}"
         );
         assert!(!session.in_transaction());

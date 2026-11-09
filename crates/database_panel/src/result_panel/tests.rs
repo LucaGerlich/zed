@@ -4,7 +4,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use async_trait::async_trait;
 use gpui::{AppContext as _, Entity, TestAppContext};
 use pgblade_core::driver::DatabaseSession;
-use pgblade_core::error::QueryError;
+use pgblade_core::error::{PostgresErrorDetails, QueryError};
 use pgblade_core::result::{CellValue, ColumnMeta, ExecutionOutcome, ResultSet};
 use pgblade_core::schema::{
     ColumnInfo, ConstraintInfo, ForeignKeyInfo, FunctionInfo, IndexInfo, SchemaInfo, SequenceInfo,
@@ -94,14 +94,14 @@ impl DatabaseSession for FakeSession {
             "CREATE" => Ok(ExecutionOutcome::Command {
                 rows_affected: None,
             }),
-            _ => Err(QueryError::Postgres {
+            _ => Err(QueryError::Postgres(Box::new(PostgresErrorDetails {
                 code: "42601".to_string(),
                 severity: "ERROR".to_string(),
                 message: "syntax error".to_string(),
                 detail: None,
                 hint: Some("check the statement".to_string()),
                 position: Some(1),
-            }),
+            }))),
         }
     }
 

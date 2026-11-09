@@ -1,4 +1,4 @@
-use pgblade_core::error::{ConnectionError, QueryError};
+use pgblade_core::error::{ConnectionError, PostgresErrorDetails, QueryError};
 
 /// Map a tokio-postgres error that occurred during query execution
 /// into our domain QueryError type.
@@ -7,7 +7,7 @@ pub fn map_query_error(e: tokio_postgres::Error) -> QueryError {
         if db_err.code() == &tokio_postgres::error::SqlState::QUERY_CANCELED {
             return QueryError::Cancelled;
         }
-        QueryError::Postgres {
+        QueryError::Postgres(Box::new(PostgresErrorDetails {
             code: db_err.code().code().to_string(),
             severity: db_err.severity().to_string(),
             message: db_err.message().to_string(),
@@ -17,7 +17,7 @@ pub fn map_query_error(e: tokio_postgres::Error) -> QueryError {
                 tokio_postgres::error::ErrorPosition::Original(pos) => Some(*pos),
                 tokio_postgres::error::ErrorPosition::Internal { .. } => None,
             }),
-        }
+        }))
     } else if e.is_closed() {
         QueryError::NotConnected
     } else {

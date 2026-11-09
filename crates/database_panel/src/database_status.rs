@@ -1,4 +1,6 @@
-use gpui::{App, Context, Empty, IntoElement, ParentElement, Render, Subscription, WeakEntity, Window};
+use gpui::{
+    App, Context, Empty, IntoElement, ParentElement, Render, Subscription, WeakEntity, Window,
+};
 use ui::{ButtonLike, Color, Icon, IconName, IconSize, Label, LabelSize, Tooltip, prelude::*};
 use workspace::{HideStatusItem, StatusItemView, Workspace, item::ItemHandle};
 
@@ -102,13 +104,12 @@ impl StatusItemView for DatabaseStatusItem {
     ) {
         // Re-subscribe to the connection panel if it was not yet available
         // when this status item was first created (panels may initialize late).
-        if self._observe_connection_panel.is_none() {
-            if let Some(workspace) = self.workspace.upgrade() {
-                let workspace = workspace.read(cx);
-                if let Some(panel) = workspace.panel::<ConnectionPanel>(cx) {
-                    self._observe_connection_panel =
-                        Some(cx.observe(&panel, |_, _, cx| cx.notify()));
-                }
+        if self._observe_connection_panel.is_none()
+            && let Some(workspace) = self.workspace.upgrade()
+        {
+            let workspace = workspace.read(cx);
+            if let Some(panel) = workspace.panel::<ConnectionPanel>(cx) {
+                self._observe_connection_panel = Some(cx.observe(&panel, |_, _, cx| cx.notify()));
             }
         }
         cx.notify();
