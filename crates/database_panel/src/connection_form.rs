@@ -301,6 +301,18 @@ pub fn env_prefill_note(file: &str, key: &str, url_count: usize) -> String {
     note
 }
 
+/// The note after a `.env` URL was looked up. It only says the form was filled when the
+/// connection panel actually opened the form.
+pub fn env_load_note(file: &str, key: &str, url_count: usize, form_opened: bool) -> String {
+    if form_opened {
+        env_prefill_note(file, key, url_count)
+    } else {
+        format!(
+            "Found {key} in {file}, but the connection panel is not available. Nothing was loaded."
+        )
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -722,5 +734,15 @@ mod tests {
         assert!(note.contains("2 more database URL(s)"));
         assert!(!note.contains("postgres://"));
         assert!(!env_prefill_note(".env", "DATABASE_URL", 1).contains("more"));
+    }
+
+    #[test]
+    fn env_load_note_claims_a_fill_only_when_the_form_opened() {
+        let opened = env_load_note(".env", "DATABASE_URL", 1, true);
+        assert!(opened.contains("into the connection form"));
+        let missing = env_load_note(".env", "DATABASE_URL", 1, false);
+        assert!(!missing.contains("into the connection form"));
+        assert!(missing.contains("Nothing was loaded"));
+        assert!(!missing.contains("postgres://"));
     }
 }

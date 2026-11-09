@@ -21,7 +21,7 @@ use picker::Picker;
 use tokio::runtime::Runtime;
 use workspace::Workspace;
 
-use crate::connection_form::{env_prefill_note, form_prefill_from_url, parse_connection_url};
+use crate::connection_form::{env_load_note, form_prefill_from_url, parse_connection_url};
 use crate::editor_binding::editor_key;
 use pgblade_core::classifier::classify_sql;
 use pgblade_core::connection::{ConnectionId, Environment};
@@ -3409,7 +3409,8 @@ fn admin_commands_action(
 // Feature 1: .env File Integration
 // ---------------------------------------------------------------------------
 
-/// Detect DATABASE_URL from .env files in the current working directory and auto-connect.
+/// Detect DATABASE_URL from .env files in the current working directory and open the connection
+/// form prefilled with it. Nothing is connected.
 fn detect_env_database_action(
     workspace: &mut Workspace,
     window: &mut Window,
@@ -3488,13 +3489,17 @@ fn detect_env_database_action(
     let note = match parse_connection_url(url) {
         Ok(parsed) => {
             let prefill = form_prefill_from_url(&parsed, file);
-            if let Some(conn_panel) = workspace.panel::<ConnectionPanel>(cx) {
-                workspace.open_panel::<ConnectionPanel>(window, cx);
-                conn_panel.update(cx, |panel, cx| {
-                    panel.open_form_from_env(prefill, window, cx);
-                });
-            }
-            env_prefill_note(file, key, database_urls.len())
+            let form_opened = match workspace.panel::<ConnectionPanel>(cx) {
+                Some(conn_panel) => {
+                    workspace.open_panel::<ConnectionPanel>(window, cx);
+                    conn_panel.update(cx, |panel, cx| {
+                        panel.open_form_from_env(prefill, window, cx);
+                    });
+                    true
+                }
+                None => false,
+            };
+            env_load_note(file, key, database_urls.len(), form_opened)
         }
         Err(_) => format!("Found {key} in {file} but could not parse the URL. Nothing was loaded."),
     };
