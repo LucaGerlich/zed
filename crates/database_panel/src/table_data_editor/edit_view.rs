@@ -8,9 +8,10 @@ use ui::{Button, ButtonStyle, Label, LabelSize};
 
 use pgblade_core::data_edit::{CellEdit, CellTarget};
 
+use super::TableDataEditor;
 use super::editing::Overlay;
 use super::pending::{OverlayView, cell_overrides};
-use super::{TableDataEditor, input_field};
+use super::render::input_field;
 use crate::data_grid::CellOverrides;
 
 impl TableDataEditor {
