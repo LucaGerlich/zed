@@ -84,7 +84,12 @@ pub(super) fn legacy_password_migrations(
 
 impl ConnectionPanel {
     pub(super) fn start_legacy_password_migration(&mut self, cx: &mut Context<Self>) {
-        match self.storage.load_legacy_passwords() {
+        let loaded = self.storage.load_legacy_passwords();
+        // Loading discards undecodable rows; scrub their old copies before anything else.
+        // ponytail: synchronous VACUUM of the small connections database, move it off the UI
+        // thread if the database ever grows.
+        self.storage.scrub_legacy_copies();
+        match loaded {
             Ok(legacy) => {
                 let migrations = legacy_password_migrations(
                     &self.saved_connections,
@@ -124,6 +129,7 @@ impl ConnectionPanel {
                     panel.user_written_connection_ids.insert(profile.id);
                     // The keychain now holds the authoritative password; drop the stale legacy copy.
                     let legacy_cleared = panel.storage.clear_legacy_password(&profile.id);
+                    panel.storage.scrub_legacy_copies();
                     panel.show_form = false;
                     panel.connect(profile, password, None, cx);
                     if let Err(error) = legacy_cleared {
@@ -193,6 +199,8 @@ impl ConnectionPanel {
                     break;
                 }
             }
+            this.update(cx, |panel, _| panel.storage.scrub_legacy_copies())
+                .ok();
         })
         .detach();
     }
