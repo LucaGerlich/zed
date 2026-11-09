@@ -78,3 +78,9 @@ fn array_element(element: &CellValue) -> Result<String, DataEditError> {
     let escaped = text.replace('\\', "\\\\").replace('"', "\\\"");
     Ok(format!("\"{escaped}\""))
 }
+
+/// The text an inline editor starts from. NULL is empty, arrays use Postgres array syntax, and
+/// values without a known input form are refused.
+pub(crate) fn seed_text(value: &CellValue) -> Result<String, DataEditError> {
+    Ok(cell_text(value)?.unwrap_or_default())
+}

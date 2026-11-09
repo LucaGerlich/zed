@@ -2,6 +2,7 @@
 //! Rows come from a server-side WHERE and ORDER BY and load one page at a time.
 
 use std::cell::Cell;
+use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -28,7 +29,7 @@ use crate::data_grid::{CellCallback, DataGrid, GridCallback, TableOptions, rende
 use crate::result_panel::{
     PAGE_SIZE, close_cursor, cursor_after, format_query_error, run_on_runtime,
 };
-use editing::{InlineEdit, Overlay};
+use editing::{CellFocus, InlineEdit, Overlay};
 use pending::new_pending;
 
 mod editing;
@@ -191,8 +192,12 @@ pub struct TableDataEditor {
     pending: PendingChanges,
     /// Grid rows below this index are table rows. The rows after it are placeholders for inserts.
     base_row_count: usize,
-    /// The (grid row index, column index) of the cell the user last selected.
-    active_cell: Option<(usize, usize)>,
+    /// The selected row, kept as its target so it survives reloads and loads.
+    selected: Option<CellTarget>,
+    /// The cell the user last focused.
+    active_cell: Option<CellFocus>,
+    /// Grid row index of each table row, by key text. Rebuilt whenever the rows change.
+    key_index: HashMap<String, usize>,
     inline_edit: Option<InlineEdit>,
     overlay: Option<Overlay>,
     /// A rejected edit or a pending-change problem, shown above the grid.
@@ -253,7 +258,9 @@ impl TableDataEditor {
             _panel_observation: panel_observation,
             pending,
             base_row_count: 0,
+            selected: None,
             active_cell: None,
+            key_index: HashMap::new(),
             inline_edit: None,
             overlay: None,
             edit_message: None,
@@ -409,6 +416,9 @@ impl TableDataEditor {
                 self.truncated = truncated;
                 match kind {
                     PageKind::Replace => {
+                        // Positions in the old rows mean nothing in the new ones.
+                        self.active_cell = None;
+                        self.inline_edit = None;
                         let sort = self
                             .grid
                             .as_ref()
@@ -446,13 +456,6 @@ impl TableDataEditor {
         if let Some(grid) = self.grid.as_mut() {
             grid.toggle_sort(column);
             grid.refresh_visible_indices("");
-        }
-        cx.notify();
-    }
-
-    fn select_row(&mut self, row_index: usize, cx: &mut Context<Self>) {
-        if let Some(grid) = self.grid.as_mut() {
-            grid.toggle_selection(row_index);
         }
         cx.notify();
     }

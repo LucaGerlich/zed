@@ -296,6 +296,12 @@ pub enum DataEditError {
     InsertRowNotFound { id: InsertRowId },
 }
 
+/// The text an edit of this value starts from: what Postgres reads back for it, `NULL` as empty.
+/// Refuses values that have no text input form.
+pub fn seed_text(value: &CellValue) -> Result<String, DataEditError> {
+    crate::data_edit_literals::seed_text(value)
+}
+
 pub fn generate_statements(
     table: &TableRef,
     changes: &PendingChanges,

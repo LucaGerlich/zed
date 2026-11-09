@@ -1,5 +1,5 @@
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use async_trait::async_trait;
 use gpui::{TestAppContext, VisualTestContext};
@@ -30,8 +30,10 @@ struct FakeSession {
     next_token: AtomicU64,
     closes: AtomicUsize,
     applied: Mutex<Vec<Vec<String>>>,
-    /// When set, `apply_changes` reports that the first statement touched no row.
-    reject_apply: AtomicBool,
+    /// When set, `apply_changes` fails its first statement with this kind.
+    apply_failure: Mutex<Option<ApplyErrorKind>>,
+    /// Rows the next page returns instead of the default two, then cleared.
+    queued_rows: Mutex<Option<Vec<Vec<CellValue>>>>,
 }
 
 impl FakeSession {
@@ -43,8 +45,17 @@ impl FakeSession {
             next_token: AtomicU64::new(1),
             closes: AtomicUsize::new(0),
             applied: Mutex::new(Vec::new()),
-            reject_apply: AtomicBool::new(false),
+            apply_failure: Mutex::new(None),
+            queued_rows: Mutex::new(None),
         })
+    }
+
+    fn queue_rows(&self, rows: Vec<Vec<CellValue>>) {
+        *self.queued_rows.lock().expect("queued lock") = Some(rows);
+    }
+
+    fn fail_apply_with(&self, kind: ApplyErrorKind) {
+        *self.apply_failure.lock().expect("failure lock") = Some(kind);
     }
 
     fn executed(&self) -> Vec<String> {
@@ -116,9 +127,15 @@ impl DatabaseSession for FakeSession {
             .push(sql.to_string());
         let cursor = self.has_more.then(|| self.issue_token());
         *self.cursor.lock().expect("cursor lock") = cursor;
+        let page = self
+            .queued_rows
+            .lock()
+            .expect("queued lock")
+            .take()
+            .unwrap_or_else(|| rows(&[1, 2]));
         Ok(ExecutionOutcome::Rows {
             columns: columns(),
-            rows: rows(&[1, 2]),
+            rows: page,
             has_more: self.has_more,
             cursor,
             truncated: false,
@@ -135,15 +152,13 @@ impl DatabaseSession for FakeSession {
                 .map(|statement| statement.sql.clone())
                 .collect(),
         );
-        if self.reject_apply.load(Ordering::SeqCst) {
+        let failure = self.apply_failure.lock().expect("failure lock").clone();
+        if let Some(kind) = failure {
             let first = statements.first().map(|statement| statement.sql.clone());
             return Err(ApplyError {
                 statement_index: Some(0),
                 statement: first.unwrap_or_default(),
-                kind: ApplyErrorKind::RowCountMismatch {
-                    expected: 1,
-                    actual: 0,
-                },
+                kind,
             });
         }
         Ok(statements
@@ -698,7 +713,10 @@ async fn editing_a_cell_and_saving_sends_the_update(cx: &mut TestAppContext) {
 #[gpui::test]
 async fn row_count_mismatch_keeps_changes_and_highlights_the_row(cx: &mut TestAppContext) {
     let session = FakeSession::new(false);
-    session.reject_apply.store(true, Ordering::SeqCst);
+    session.fail_apply_with(ApplyErrorKind::RowCountMismatch {
+        expected: 1,
+        actual: 0,
+    });
     let (editor, cx) = loaded_editor(cx, session.clone(), &keyed_tree(), Environment::Local).await;
     editor.update_in(cx, |editor, window, cx| {
         editor.select_cell(0, 1, cx);
@@ -854,4 +872,127 @@ async fn preview_shows_the_statements_without_running_them(cx: &mut TestAppConte
     });
     cx.run_until_parked();
     assert!(session.applied().is_empty());
+}
+
+fn status_rows(status: CellValue) -> Vec<Vec<CellValue>> {
+    vec![
+        vec![CellValue::Integer(1), status],
+        vec![CellValue::Integer(2), CellValue::Text("open".to_string())],
+    ]
+}
+
+#[gpui::test]
+async fn committing_an_untouched_null_cell_writes_nothing(cx: &mut TestAppContext) {
+    let session = FakeSession::new(false);
+    session.queue_rows(status_rows(CellValue::Null));
+    let (editor, cx) = loaded_editor(cx, session.clone(), &keyed_tree(), Environment::Local).await;
+    editor.update_in(cx, |editor, window, cx| {
+        editor.select_cell(0, 1, cx);
+        editor.begin_inline_edit(window, cx);
+        editor.commit_inline_edit(window, cx);
+        assert!(editor.pending.is_empty());
+    });
+}
+
+#[gpui::test]
+async fn an_array_cell_opens_as_its_array_literal_and_round_trips(cx: &mut TestAppContext) {
+    let session = FakeSession::new(false);
+    session.queue_rows(status_rows(CellValue::Array(vec![CellValue::Text(
+        "a,b".to_string(),
+    )])));
+    let (editor, cx) = loaded_editor(cx, session.clone(), &keyed_tree(), Environment::Local).await;
+    editor.update_in(cx, |editor, window, cx| {
+        editor.select_cell(0, 1, cx);
+        editor.begin_inline_edit(window, cx);
+        let text = editor
+            .inline_edit_input()
+            .expect("an inline edit is open")
+            .read(cx)
+            .text(cx);
+        assert_eq!(text, "{\"a,b\"}");
+        editor.commit_inline_edit(window, cx);
+        assert!(editor.pending.is_empty());
+    });
+}
+
+#[gpui::test]
+async fn restoring_the_original_text_leaves_no_pending_change(cx: &mut TestAppContext) {
+    let session = FakeSession::new(false);
+    let (editor, cx) = loaded_editor(cx, session.clone(), &keyed_tree(), Environment::Local).await;
+    editor.update_in(cx, |editor, window, cx| {
+        editor.select_cell(0, 1, cx);
+        editor.begin_inline_edit(window, cx);
+        type_into_inline_edit(editor, "closed", window, cx);
+        editor.commit_inline_edit(window, cx);
+        assert_eq!(editor.pending.change_count(), 1);
+        editor.begin_inline_edit(window, cx);
+        type_into_inline_edit(editor, "open", window, cx);
+        editor.commit_inline_edit(window, cx);
+        assert!(editor.pending.is_empty());
+    });
+}
+
+#[gpui::test]
+async fn unsupported_cells_are_refused_inline(cx: &mut TestAppContext) {
+    let session = FakeSession::new(false);
+    session.queue_rows(status_rows(CellValue::Unsupported {
+        type_name: "money".to_string(),
+    }));
+    let (editor, cx) = loaded_editor(cx, session.clone(), &keyed_tree(), Environment::Local).await;
+    editor.update_in(cx, |editor, window, cx| {
+        editor.select_cell(0, 1, cx);
+        editor.begin_inline_edit(window, cx);
+        assert!(editor.inline_edit.is_none());
+        let message = editor.edit_message.as_deref().expect("a message");
+        assert!(message.contains("cannot be edited"), "{message}");
+    });
+}
+
+#[gpui::test]
+async fn a_refresh_clears_the_selected_cell_instead_of_moving_the_edit(cx: &mut TestAppContext) {
+    let session = FakeSession::new(false);
+    let (editor, cx) = loaded_editor(cx, session.clone(), &keyed_tree(), Environment::Local).await;
+    session.queue_rows(vec![
+        vec![CellValue::Integer(2), CellValue::Text("open".to_string())],
+        vec![CellValue::Integer(1), CellValue::Text("open".to_string())],
+    ]);
+    editor.update_in(cx, |editor, _window, cx| {
+        editor.select_cell(1, 1, cx);
+        editor.apply_inputs(cx);
+    });
+    cx.run_until_parked();
+    editor.update_in(cx, |editor, _window, cx| {
+        editor.edit_active_cell(CellEdit::Null, cx);
+        assert!(editor.pending.is_empty());
+    });
+}
+
+#[gpui::test]
+async fn load_more_keeps_a_delete_on_the_same_row_key(cx: &mut TestAppContext) {
+    let session = FakeSession::new(true);
+    let (editor, cx) = loaded_editor(cx, session.clone(), &keyed_tree(), Environment::Local).await;
+    editor.update_in(cx, |editor, _window, cx| {
+        editor.select_row(0, cx);
+        editor.load_next_page(cx);
+    });
+    cx.run_until_parked();
+    editor.update_in(cx, |editor, _window, cx| {
+        editor.delete_selected_row(cx);
+        assert_eq!(editor.pending.deletes(), &[orders_key(1)]);
+    });
+}
+
+#[gpui::test]
+async fn load_more_keeps_a_selected_insert_row(cx: &mut TestAppContext) {
+    let session = FakeSession::new(true);
+    let (editor, cx) = loaded_editor(cx, session.clone(), &keyed_tree(), Environment::Local).await;
+    editor.update_in(cx, |editor, _window, cx| {
+        editor.add_row(cx);
+        editor.load_next_page(cx);
+    });
+    cx.run_until_parked();
+    editor.update_in(cx, |editor, _window, cx| {
+        editor.delete_selected_row(cx);
+        assert_eq!(editor.pending.inserts().count(), 0);
+    });
 }

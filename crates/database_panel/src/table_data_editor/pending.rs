@@ -56,14 +56,6 @@ pub(super) fn key_for_row(row: &[CellValue], positions: &[usize]) -> Option<RowK
         .map(RowKey)
 }
 
-/// The text an edit starts from. NULL starts empty, so typing replaces it.
-pub(super) fn inline_text(cell: &CellValue) -> String {
-    match cell {
-        CellValue::Null => String::new(),
-        other => other.display(),
-    }
-}
-
 /// The text a cell shows for a value that is not edited.
 pub(super) fn cell_display(cell: &CellValue) -> String {
     match cell {
@@ -184,4 +176,9 @@ pub(super) fn cell_overrides(view: &OverlayView<'_>) -> HashMap<(usize, usize), 
         }
     }
     overrides
+}
+
+/// Identifies a row key in the editor's key index. Debug output keeps value types apart.
+pub(super) fn key_text(key: &RowKey) -> String {
+    format!("{:?}", key.0)
 }

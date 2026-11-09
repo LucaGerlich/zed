@@ -1,6 +1,7 @@
 //! Editing in the table data editor: inline cell edits, the pending changes they build, the SQL
 //! preview, and the transactional save. The tab owns the state; these methods change it.
 
+use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -11,28 +12,40 @@ use ui::prelude::*;
 use ui::{Button, ButtonStyle, Label, LabelSize};
 
 use pgblade_core::data_edit::{
-    CellEdit, CellTarget, DataEditError, PlannedStatement, TableRef, generate_statements,
+    CellEdit, CellTarget, DataEditError, PlannedStatement, TableRef, generate_statements, seed_text,
 };
 use pgblade_core::driver::{ApplyError, DatabaseSession};
 use pgblade_core::result::CellValue;
 
 use super::pending::{
-    OverlayView, cell_overrides, inline_text, key_for_row, needs_viewer, new_pending,
+    OverlayView, cell_overrides, key_for_row, key_text, needs_viewer, new_pending,
     primary_key_positions, save_error_message, sql_preview, statement_targets,
 };
 use super::{TableDataEditor, input_field};
-use crate::data_grid::{CellOverrides, DataGrid};
+use crate::data_grid::CellOverrides;
 use crate::run_with_confirmation;
 
 const VIEWER_NOTE: &str =
     "Long or multi-line values are edited here. The full cell viewer arrives in M4.";
+const ROW_NOT_LOADED: &str = "The selected row is no longer loaded \u{2014} select it again";
 const DISCONNECTED_SAVE: &str = "Disconnected \u{2014} reconnect before saving";
 
-/// A single-line input open over the active cell.
+/// A single-line input open over the active cell. `prefill` is the text it opened with. Committing
+/// that same text changes nothing. `original` is the stored value's text, or None for an insert.
 pub(super) struct InlineEdit {
     pub(super) target: CellTarget,
     pub(super) column: usize,
     pub(super) input: Entity<Editor>,
+    pub(super) prefill: String,
+    pub(super) original: Option<String>,
+}
+
+/// The cell that keyboard and button actions apply to. The target follows its row across
+/// reloads and loads, so an action can only reach the row the user chose.
+#[derive(Clone)]
+pub(super) struct CellFocus {
+    pub(super) target: CellTarget,
+    pub(super) column: usize,
 }
 
 /// A panel that replaces the grid while open.
@@ -44,6 +57,8 @@ pub(super) enum Overlay {
         editor: Entity<Editor>,
         target: CellTarget,
         column: usize,
+        prefill: String,
+        original: Option<String>,
     },
 }
 
@@ -98,10 +113,14 @@ impl TableDataEditor {
         }
     }
 
-    /// The row a grid row index edits: a key for a table row, an insert id for an added row.
+    /// The target of a grid row: its key for a table row, its insert id for an added row.
+    /// Tables without a key have no targets, because every row would share the empty key.
     fn row_target(&self, row_index: usize) -> Option<CellTarget> {
         let grid = self.grid.as_ref()?;
         if row_index < self.base_row_count {
+            if self.meta.primary_key.is_empty() {
+                return None;
+            }
             let positions = primary_key_positions(grid.columns(), &self.meta.primary_key);
             let row = grid.rows().get(row_index)?;
             key_for_row(row, &positions).map(CellTarget::Existing)
@@ -113,6 +132,51 @@ impl TableDataEditor {
         }
     }
 
+    /// The grid row a target is drawn on now, or None when the row is no longer loaded.
+    pub(super) fn resolve_row(&self, target: &CellTarget) -> Option<usize> {
+        match target {
+            CellTarget::Existing(key) => self.key_index.get(&key_text(key)).copied(),
+            CellTarget::Inserted(id) => self
+                .pending
+                .inserts()
+                .position(|(row_id, _)| row_id == *id)
+                .map(|position| self.base_row_count + position),
+        }
+    }
+
+    fn selected_row(&self) -> Option<usize> {
+        self.selected
+            .as_ref()
+            .and_then(|target| self.resolve_row(target))
+    }
+
+    /// The focused cell and its current grid row. Errors say why no action can run.
+    fn focused_cell(&self) -> Result<(CellFocus, usize), String> {
+        let focus = self
+            .active_cell
+            .clone()
+            .ok_or_else(|| "Select a cell first".to_string())?;
+        let row_index = self
+            .resolve_row(&focus.target)
+            .ok_or_else(|| ROW_NOT_LOADED.to_string())?;
+        Ok((focus, row_index))
+    }
+
+    /// Makes `target` the selected row and `column` of it the focused cell.
+    fn focus_cell(&mut self, target: Option<CellTarget>, column: usize, cx: &mut Context<Self>) {
+        let unchanged = self
+            .active_cell
+            .as_ref()
+            .is_some_and(|focus| Some(&focus.target) == target.as_ref() && focus.column == column);
+        if !unchanged {
+            self.inline_edit = None;
+        }
+        self.selected = target.clone();
+        self.active_cell = target.map(|target| CellFocus { target, column });
+        self.sync_selection_highlight();
+        cx.notify();
+    }
+
     fn column_name(&self, column: usize) -> Option<String> {
         self.grid
             .as_ref()?
@@ -121,7 +185,8 @@ impl TableDataEditor {
             .map(|column| column.name.clone())
     }
 
-    /// Rebuilds the grid rows as the table's rows followed by one placeholder row per insert.
+    /// Rebuilds the grid rows as the table's rows followed by one placeholder row per insert,
+    /// then re-indexes the table rows by key and redraws the selection on its new row.
     pub(super) fn sync_insert_rows(&mut self) {
         let Some(grid) = self.grid.as_mut() else {
             return;
@@ -132,6 +197,36 @@ impl TableDataEditor {
         rows.extend(self.pending.inserts().map(|_| vec![CellValue::Null; width]));
         grid.replace_rows(rows);
         grid.refresh_visible_indices("");
+        self.key_index = self.build_key_index();
+        self.sync_selection_highlight();
+    }
+
+    fn build_key_index(&self) -> HashMap<String, usize> {
+        let Some(grid) = self.grid.as_ref() else {
+            return HashMap::new();
+        };
+        let positions = primary_key_positions(grid.columns(), &self.meta.primary_key);
+        if positions.is_empty() {
+            return HashMap::new();
+        }
+        grid.rows()
+            .iter()
+            .take(self.base_row_count)
+            .enumerate()
+            .filter_map(|(row_index, row)| {
+                key_for_row(row, &positions).map(|key| (key_text(&key), row_index))
+            })
+            .collect()
+    }
+
+    fn sync_selection_highlight(&mut self) {
+        let selected = self.selected_row();
+        if let Some(grid) = self.grid.as_mut() {
+            grid.clear_selection();
+            if let Some(row_index) = selected {
+                grid.toggle_selection(row_index);
+            }
+        }
     }
 
     /// Adds rows read from the table after the ones already loaded, keeping insert rows last.
@@ -148,15 +243,19 @@ impl TableDataEditor {
     }
 
     pub(super) fn select_cell(&mut self, row_index: usize, column: usize, cx: &mut Context<Self>) {
-        if self.active_cell != Some((row_index, column)) {
-            self.inline_edit = None;
-        }
-        if let Some(grid) = self.grid.as_mut()
-            && grid.selected() != Some(row_index)
-        {
-            grid.toggle_selection(row_index);
-        }
-        self.active_cell = Some((row_index, column));
+        let target = self.row_target(row_index);
+        self.focus_cell(target, column, cx);
+    }
+
+    /// Toggles the selection of a row, as a row click does.
+    pub(super) fn select_row(&mut self, row_index: usize, cx: &mut Context<Self>) {
+        let target = if self.selected_row() == Some(row_index) {
+            None
+        } else {
+            self.row_target(row_index)
+        };
+        self.selected = target;
+        self.sync_selection_highlight();
         cx.notify();
     }
 
@@ -181,45 +280,58 @@ impl TableDataEditor {
         if !self.editable() || self.inline_edit.is_some() {
             return;
         }
-        let Some((row_index, column)) = self.active_cell else {
-            return;
-        };
-        let (Some(target), Some(column_name)) =
-            (self.row_target(row_index), self.column_name(column))
-        else {
-            return;
-        };
-        let stored = self.pending.edit_for(&target, &column_name).cloned();
+        match self.open_inline_edit(window, cx) {
+            Ok(()) => self.edit_message = None,
+            Err(message) => self.edit_message = Some(message),
+        }
+        cx.notify();
+    }
+
+    fn open_inline_edit(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
+        let (focus, row_index) = self.focused_cell()?;
+        let column_name = self
+            .column_name(focus.column)
+            .ok_or_else(|| "the column no longer exists".to_string())?;
         let cell = self
             .grid
             .as_ref()
             .and_then(|grid| grid.rows().get(row_index))
-            .and_then(|row| row.get(column))
+            .and_then(|row| row.get(focus.column))
             .cloned()
             .unwrap_or(CellValue::Null);
-        let current = match &stored {
+        if let CellValue::Unsupported { type_name } = &cell {
+            return Err(format!("A value of type {type_name} cannot be edited here"));
+        }
+        let is_insert = matches!(focus.target, CellTarget::Inserted(_));
+        let original = if is_insert {
+            None
+        } else {
+            Some(seed_text(&cell).map_err(|error| error.to_string())?)
+        };
+        let prefill = match self.pending.edit_for(&focus.target, &column_name) {
             Some(CellEdit::Value(text)) => text.clone(),
             Some(CellEdit::Null | CellEdit::Default) => String::new(),
-            None => inline_text(&cell),
+            None => original.clone().unwrap_or_default(),
         };
-        let full = match &stored {
-            Some(CellEdit::Value(text)) => text.clone(),
-            _ => cell.display(),
-        };
-        if needs_viewer(&full) {
-            self.open_viewer(target, column, &full, window, cx);
-            return;
+        if needs_viewer(&prefill) {
+            self.open_viewer(focus.target, focus.column, prefill, original, window, cx);
+            return Ok(());
         }
         let input = cx.new(|cx| Editor::single_line(window, cx));
-        input.update(cx, |input, cx| input.set_text(current.as_str(), window, cx));
+        input.update(cx, |input, cx| input.set_text(prefill.as_str(), window, cx));
         window.focus(&input.read(cx).focus_handle(cx), cx);
         self.inline_edit = Some(InlineEdit {
-            target,
-            column,
+            target: focus.target,
+            column: focus.column,
             input,
+            prefill,
+            original,
         });
-        self.edit_message = None;
-        cx.notify();
+        Ok(())
     }
 
     #[cfg(test)]
@@ -235,15 +347,50 @@ impl TableDataEditor {
         };
         let text = edit.input.read(cx).text(cx);
         let (target, column) = (edit.target.clone(), edit.column);
-        match self.apply_edit(target, column, CellEdit::Value(text)) {
+        let prefill = edit.prefill.clone();
+        let original = edit.original.clone();
+        match self.commit_text(target, column, &prefill, original.as_deref(), text) {
             Ok(()) => {
                 self.inline_edit = None;
                 self.edit_message = None;
             }
             Err(message) => self.edit_message = Some(message),
         }
-        window.focus(&self.focus_handle, cx);
+        window.focus(&self.grid_focus, cx);
         cx.notify();
+    }
+
+    /// Records committed text for a cell. Text the editor opened with changes nothing. Text equal
+    /// to the stored value's original text removes the edit, so nothing is written for a value
+    /// the user put back.
+    fn commit_text(
+        &mut self,
+        target: CellTarget,
+        column: usize,
+        prefill: &str,
+        original: Option<&str>,
+        text: String,
+    ) -> Result<(), String> {
+        if text == prefill {
+            return Ok(());
+        }
+        if original == Some(text.as_str()) {
+            return self.restore_cell(target, column);
+        }
+        self.apply_edit(target, column, CellEdit::Value(text))
+    }
+
+    /// Drops the pending edit of one cell, if it has one.
+    fn restore_cell(&mut self, target: CellTarget, column: usize) -> Result<(), String> {
+        let column_name = self
+            .column_name(column)
+            .ok_or_else(|| "the column no longer exists".to_string())?;
+        if self.pending.edit_for(&target, &column_name).is_none() {
+            return Ok(());
+        }
+        self.pending
+            .clear_cell(target, &column_name)
+            .map_err(|error| error.to_string())
     }
 
     pub(super) fn cancel_inline_edit(&mut self, cx: &mut Context<Self>) {
@@ -271,32 +418,17 @@ impl TableDataEditor {
         if !self.editable() {
             return;
         }
-        let Some((row_index, column)) = self.active_cell else {
-            return;
+        self.edit_message = match self.focused_cell() {
+            Ok((focus, _)) => self.apply_edit(focus.target, focus.column, edit).err(),
+            Err(message) => Some(message),
         };
-        let Some(target) = self.row_target(row_index) else {
-            return;
-        };
-        self.edit_message = self.apply_edit(target, column, edit).err();
         cx.notify();
     }
 
     pub(super) fn revert_active_cell(&mut self, cx: &mut Context<Self>) {
-        let Some((row_index, column)) = self.active_cell else {
-            return;
-        };
-        let (Some(target), Some(column_name)) =
-            (self.row_target(row_index), self.column_name(column))
-        else {
-            return;
-        };
-        self.edit_message = if self.pending.edit_for(&target, &column_name).is_some() {
-            self.pending
-                .clear_cell(target, &column_name)
-                .err()
-                .map(|error| error.to_string())
-        } else {
-            None
+        self.edit_message = match self.focused_cell() {
+            Ok((focus, _)) => self.restore_cell(focus.target, focus.column).err(),
+            Err(message) => Some(message),
         };
         cx.notify();
     }
@@ -306,11 +438,10 @@ impl TableDataEditor {
             return;
         }
         match self.pending.add_insert_row() {
-            Ok(_) => {
+            Ok(id) => {
                 self.sync_insert_rows();
-                let new_row = self.base_row_count + self.pending.inserts().count() - 1;
                 self.edit_message = None;
-                self.select_cell(new_row, 0, cx);
+                self.focus_cell(Some(CellTarget::Inserted(id)), 0, cx);
             }
             Err(error) => {
                 self.edit_message = Some(error.to_string());
@@ -324,35 +455,50 @@ impl TableDataEditor {
         if !self.editable() {
             return;
         }
-        let Some(row_index) = self.grid.as_ref().and_then(DataGrid::selected) else {
+        let Some(target) = self.selected_target(cx) else {
             return;
         };
-        let Some(target) = self.row_target(row_index) else {
-            return;
-        };
-        let outcome = match target {
-            CellTarget::Existing(key) => self.pending.mark_delete(key),
+        let (outcome, notice) = match target {
+            CellTarget::Existing(key) => {
+                let dropped = self
+                    .edited_column_names(&CellTarget::Existing(key.clone()))
+                    .len();
+                let notice = (dropped > 0).then(|| {
+                    format!("Marked for deletion; its {dropped} pending cell edit(s) were dropped")
+                });
+                (self.pending.mark_delete(key), notice)
+            }
             CellTarget::Inserted(id) => {
                 let removed = self.pending.remove_insert_row(id);
                 if removed.is_ok() {
-                    self.sync_insert_rows();
-                    if let Some(grid) = self.grid.as_mut() {
-                        grid.clear_selection();
-                    }
+                    self.selected = None;
                     self.active_cell = None;
+                    self.sync_insert_rows();
                 }
-                removed
+                (removed, None)
             }
         };
-        self.record_outcome(outcome, cx);
+        self.record_outcome(outcome, notice, cx);
+    }
+
+    /// The selected row's target, or the reason no row action can run.
+    fn selected_target(&mut self, cx: &mut Context<Self>) -> Option<CellTarget> {
+        let Some(target) = self.selected.clone() else {
+            self.edit_message = Some("Select a row first".to_string());
+            cx.notify();
+            return None;
+        };
+        if self.resolve_row(&target).is_none() {
+            self.edit_message = Some(ROW_NOT_LOADED.to_string());
+            cx.notify();
+            return None;
+        }
+        Some(target)
     }
 
     /// Reverts the selected row: its cell edits and deletion, or the added row itself.
     pub(super) fn revert_selected_row(&mut self, cx: &mut Context<Self>) {
-        let Some(row_index) = self.grid.as_ref().and_then(DataGrid::selected) else {
-            return;
-        };
-        let Some(target) = self.row_target(row_index) else {
+        let Some(target) = self.selected_target(cx) else {
             return;
         };
         let outcome = match &target {
@@ -371,7 +517,7 @@ impl TableDataEditor {
             CellTarget::Inserted(id) => self.pending.remove_insert_row(*id),
         };
         self.sync_insert_rows();
-        self.record_outcome(outcome, cx);
+        self.record_outcome(outcome, None, cx);
     }
 
     fn edited_column_names(&self, target: &CellTarget) -> Vec<String> {
@@ -395,8 +541,16 @@ impl TableDataEditor {
         cx.notify();
     }
 
-    fn record_outcome(&mut self, outcome: Result<(), DataEditError>, cx: &mut Context<Self>) {
-        self.edit_message = outcome.err().map(|error| error.to_string());
+    fn record_outcome(
+        &mut self,
+        outcome: Result<(), DataEditError>,
+        notice: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        self.edit_message = match outcome {
+            Ok(()) => notice,
+            Err(error) => Some(error.to_string()),
+        };
         cx.notify();
     }
 
@@ -429,32 +583,45 @@ impl TableDataEditor {
         &mut self,
         target: CellTarget,
         column: usize,
-        text: &str,
+        prefill: String,
+        original: Option<String>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let editor = cx.new(|cx| Editor::multi_line(window, cx));
-        editor.update(cx, |editor, cx| editor.set_text(text, window, cx));
+        editor.update(cx, |editor, cx| {
+            editor.set_text(prefill.as_str(), window, cx)
+        });
         self.overlay = Some(Overlay::Viewer {
             editor,
             target,
             column,
+            prefill,
+            original,
         });
         self.edit_message = Some(VIEWER_NOTE.to_string());
         cx.notify();
     }
 
     pub(super) fn commit_viewer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let (editor, target, column) = match self.overlay.as_ref() {
+        let (editor, target, column, prefill, original) = match self.overlay.as_ref() {
             Some(Overlay::Viewer {
                 editor,
                 target,
                 column,
-            }) => (editor.clone(), target.clone(), *column),
+                prefill,
+                original,
+            }) => (
+                editor.clone(),
+                target.clone(),
+                *column,
+                prefill.clone(),
+                original.clone(),
+            ),
             _ => return,
         };
         let text = editor.read(cx).text(cx);
-        match self.apply_edit(target, column, CellEdit::Value(text)) {
+        match self.commit_text(target, column, &prefill, original.as_deref(), text) {
             Ok(()) => {
                 self.overlay = None;
                 self.edit_message = None;
@@ -629,9 +796,7 @@ impl TableDataEditor {
                     .into_any_element(),
             );
         }
-        let (row_index, _) = self.active_cell?;
-        let target = self.row_target(row_index)?;
-        let is_insert = matches!(target, CellTarget::Inserted(_));
+        let is_insert = matches!(self.active_cell.as_ref()?.target, CellTarget::Inserted(_));
         Some(
             h_flex()
                 .px_2()
