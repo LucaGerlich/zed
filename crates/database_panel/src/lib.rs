@@ -1486,57 +1486,35 @@ fn import_csv_action(workspace: &mut Workspace, window: &mut Window, cx: &mut Co
         return;
     }
 
-    let mut lines = text.lines();
-    let Some(header_line) = lines.next() else {
+    let records = match parse_csv_records(&text, csv_delimiter(&text)) {
+        Ok(records) => records,
+        Err(error) => {
+            show_result_message(workspace, &error.to_string(), window, cx);
+            return;
+        }
+    };
+    let Some(header) = records.first() else {
         return;
     };
-
-    // Auto-detect delimiter (tab or comma)
-    let delimiter = if header_line.contains('\t') {
-        '\t'
-    } else {
-        ','
-    };
-    let headers: Vec<&str> = header_line.split(delimiter).map(|h| h.trim()).collect();
-
-    let col_list = headers
-        .iter()
-        .map(|h| connection_panel::quoted_identifier(h))
-        .collect::<Vec<_>>()
-        .join(", ");
-
-    let mut inserts = String::new();
-    inserts.push_str(&format!(
-        "-- Import {} columns: {}\n",
-        headers.len(),
-        col_list
-    ));
-    inserts.push_str("-- Replace 'your_table' with the target table name\n\n");
-
-    let mut row_count = 0;
-    for line in lines {
-        if line.trim().is_empty() {
-            continue;
+    let statement = match csv_insert_statement("your_table", &records) {
+        Ok(statement) => statement,
+        Err(error) => {
+            show_result_message(workspace, &error.to_string(), window, cx);
+            return;
         }
-        let values: Vec<&str> = line.split(delimiter).collect();
-        let value_list: Vec<String> = values
-            .iter()
-            .map(|v| {
-                let trimmed = v.trim();
-                if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("null") {
-                    "NULL".to_string()
-                } else {
-                    connection_panel::sql_string_literal(trimmed)
-                }
-            })
-            .collect();
-        inserts.push_str(&format!(
-            "INSERT INTO your_table ({col_list}) VALUES ({});\n",
-            value_list.join(", ")
-        ));
-        row_count += 1;
-    }
+    };
+    let row_count = records.len().saturating_sub(1);
 
+    let mut inserts = format!(
+        "-- Import {} columns: {}\n",
+        header.len(),
+        csv_column_list(header)
+    );
+    inserts.push_str("-- Replace 'your_table' with the target table name\n\n");
+    if let Some(statement) = statement {
+        inserts.push_str(&statement);
+        inserts.push('\n');
+    }
     inserts.push_str(&format!("\n-- {row_count} rows imported from clipboard\n"));
 
     cx.write_to_clipboard(ClipboardItem::new_string(inserts.clone()));
@@ -2694,37 +2672,205 @@ fn generate_alter_table_action(
     insert_into_editor(workspace, &sql, window, cx);
 }
 
-/// One INSERT per non-empty CSV data line, in order. Empty cells and NULL become NULL.
-fn csv_insert_statements(
-    table_sql: &str,
-    headers: &[&str],
-    data_lines: &[&str],
+/// A CSV cell. `None` is SQL NULL, which only an unquoted `\N` produces.
+type CsvCell = Option<String>;
+
+#[derive(Debug, PartialEq, Eq)]
+enum CsvError {
+    UnterminatedQuote,
+    TextAfterClosingQuote {
+        record: usize,
+    },
+    RaggedRow {
+        record: usize,
+        found: usize,
+        expected: usize,
+    },
+}
+
+impl std::fmt::Display for CsvError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::UnterminatedQuote => {
+                write!(formatter, "CSV has a quoted field that is never closed")
+            }
+            Self::TextAfterClosingQuote { record } => {
+                write!(
+                    formatter,
+                    "CSV record {record} has text after a closing quote"
+                )
+            }
+            Self::RaggedRow {
+                record,
+                found,
+                expected,
+            } => write!(
+                formatter,
+                "CSV record {record} has {found} fields, expected {expected}"
+            ),
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CsvFieldEnd {
+    Delimiter,
+    RecordEnd,
+    Input,
+}
+
+struct CsvField {
+    cell: CsvCell,
+    unquoted_empty: bool,
+    end: CsvFieldEnd,
+}
+
+/// Tab-separated when the first line contains a tab, comma-separated otherwise.
+fn csv_delimiter(text: &str) -> char {
+    if text.lines().next().unwrap_or_default().contains('\t') {
+        '\t'
+    } else {
+        ','
+    }
+}
+
+/// RFC 4180 records. Quoted fields may hold delimiters, line breaks and `""` escapes, and records
+/// end at CRLF or LF. Unquoted fields are trimmed; quoted fields keep their text as written.
+/// Blank lines are skipped.
+fn parse_csv_records(text: &str, delimiter: char) -> Result<Vec<Vec<CsvCell>>, CsvError> {
+    let mut chars = text.chars().peekable();
+    let mut records: Vec<Vec<CsvCell>> = Vec::new();
+    while chars.peek().is_some() {
+        let mut fields: Vec<CsvCell> = Vec::new();
+        loop {
+            let field = parse_csv_field(&mut chars, delimiter, records.len() + 1)?;
+            if fields.is_empty() && field.unquoted_empty && field.end == CsvFieldEnd::RecordEnd {
+                break;
+            }
+            fields.push(field.cell);
+            if field.end != CsvFieldEnd::Delimiter {
+                break;
+            }
+        }
+        if !fields.is_empty() {
+            records.push(fields);
+        }
+    }
+    Ok(records)
+}
+
+fn parse_csv_field(
+    chars: &mut std::iter::Peekable<std::str::Chars<'_>>,
     delimiter: char,
-) -> Vec<String> {
-    let col_list = headers
+    record: usize,
+) -> Result<CsvField, CsvError> {
+    if chars.peek() == Some(&'"') {
+        chars.next();
+        let text = read_quoted_csv_text(chars)?;
+        let end = match chars.next() {
+            None => CsvFieldEnd::Input,
+            Some('\n') => CsvFieldEnd::RecordEnd,
+            Some('\r') if chars.peek() == Some(&'\n') => {
+                chars.next();
+                CsvFieldEnd::RecordEnd
+            }
+            Some(character) if character == delimiter => CsvFieldEnd::Delimiter,
+            Some(_) => return Err(CsvError::TextAfterClosingQuote { record }),
+        };
+        return Ok(CsvField {
+            cell: Some(text),
+            unquoted_empty: false,
+            end,
+        });
+    }
+
+    let mut text = String::new();
+    let end = loop {
+        match chars.next() {
+            None => break CsvFieldEnd::Input,
+            Some('\n') => break CsvFieldEnd::RecordEnd,
+            Some('\r') if chars.peek() == Some(&'\n') => {
+                chars.next();
+                break CsvFieldEnd::RecordEnd;
+            }
+            Some(character) if character == delimiter => break CsvFieldEnd::Delimiter,
+            Some(character) => text.push(character),
+        }
+    };
+    let trimmed = text.trim();
+    Ok(CsvField {
+        cell: if trimmed == "\\N" {
+            None
+        } else {
+            Some(trimmed.to_string())
+        },
+        unquoted_empty: trimmed.is_empty(),
+        end,
+    })
+}
+
+fn read_quoted_csv_text(
+    chars: &mut std::iter::Peekable<std::str::Chars<'_>>,
+) -> Result<String, CsvError> {
+    let mut text = String::new();
+    loop {
+        match chars.next().ok_or(CsvError::UnterminatedQuote)? {
+            '"' if chars.peek() == Some(&'"') => {
+                chars.next();
+                text.push('"');
+            }
+            '"' => return Ok(text),
+            character => text.push(character),
+        }
+    }
+}
+
+/// The parenthesised column list from a header record. A header has no NULL, so an unquoted
+/// `\N` names the column literally.
+fn csv_column_list(header: &[CsvCell]) -> String {
+    header
         .iter()
-        .map(|header| connection_panel::quoted_identifier(header))
+        .map(|cell| connection_panel::quoted_identifier(cell.as_deref().unwrap_or("\\N")))
         .collect::<Vec<_>>()
-        .join(", ");
-    data_lines
-        .iter()
-        .filter(|line| !line.trim().is_empty())
-        .map(|line| {
-            let value_list = line
-                .split(delimiter)
-                .map(|value| {
-                    let trimmed = value.trim();
-                    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("null") {
-                        "NULL".to_string()
-                    } else {
-                        connection_panel::sql_string_literal(trimmed)
-                    }
-                })
-                .collect::<Vec<_>>()
-                .join(", ");
-            format!("INSERT INTO {table_sql} ({col_list}) VALUES ({value_list});")
-        })
-        .collect()
+        .join(", ")
+}
+
+/// One multi-row INSERT for every data record, so the import is atomic on its own. `None` when
+/// there are no data records. Empty fields are empty text, not NULL.
+fn csv_insert_statement(
+    table_sql: &str,
+    records: &[Vec<CsvCell>],
+) -> Result<Option<String>, CsvError> {
+    let Some((header, data_records)) = records.split_first() else {
+        return Ok(None);
+    };
+    if data_records.is_empty() {
+        return Ok(None);
+    }
+    let mut value_rows = Vec::with_capacity(data_records.len());
+    for (index, record) in data_records.iter().enumerate() {
+        if record.len() != header.len() {
+            return Err(CsvError::RaggedRow {
+                record: index + 2,
+                found: record.len(),
+                expected: header.len(),
+            });
+        }
+        let values = record
+            .iter()
+            .map(|cell| match cell {
+                Some(text) => connection_panel::sql_string_literal(text),
+                None => "NULL".to_string(),
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
+        value_rows.push(format!("({values})"));
+    }
+    Ok(Some(format!(
+        "INSERT INTO {table_sql} ({}) VALUES\n    {};",
+        csv_column_list(header),
+        value_rows.join(",\n    ")
+    )))
 }
 
 /// Import CSV data from the clipboard and execute the INSERT statements directly.
@@ -2764,22 +2910,16 @@ fn import_csv_execute_action(
         return;
     };
 
-    let mut lines = text.lines();
-    let Some(header_line) = lines.next() else {
-        return;
+    let parsed = parse_csv_records(&text, csv_delimiter(&text))
+        .and_then(|records| csv_insert_statement(&table_sql, &records));
+    let statements = match parsed {
+        Ok(Some(statement)) => vec![statement],
+        Ok(None) => return,
+        Err(error) => {
+            show_result_message(workspace, &error.to_string(), window, cx);
+            return;
+        }
     };
-
-    let delimiter = if header_line.contains('\t') {
-        '\t'
-    } else {
-        ','
-    };
-    let headers: Vec<&str> = header_line.split(delimiter).map(|h| h.trim()).collect();
-    let data_lines: Vec<&str> = lines.collect();
-    let statements = csv_insert_statements(&table_sql, &headers, &data_lines, delimiter);
-    if statements.is_empty() {
-        return;
-    }
 
     let Some(conn_panel) = workspace.panel::<ConnectionPanel>(cx) else {
         return;
@@ -5112,23 +5252,88 @@ mod tests {
         assert!(!sql.contains("\"co\"l\""), "sql was: {sql}");
     }
 
+    fn csv_text(value: &str) -> CsvCell {
+        Some(value.to_string())
+    }
+
     #[test]
-    fn csv_import_builds_one_statement_per_row() {
-        let statements = csv_insert_statements(
-            &connection_panel::quoted_identifier("we\"ird"),
-            &["co\"l", "b"],
-            &["1,x", "2,NULL", "3,z"],
-            ',',
-        );
-        assert_eq!(statements.len(), 3);
+    fn csv_parser_keeps_quotes_delimiters_and_line_breaks_inside_fields() {
+        let records = parse_csv_records("a,b\n\"x,1\",\"line\nbreak\"\"q\"\n", ',').expect("parse");
         assert_eq!(
-            statements[0],
-            "INSERT INTO \"we\"\"ird\" (\"co\"\"l\", \"b\") VALUES ('1', 'x');"
+            records,
+            vec![
+                vec![csv_text("a"), csv_text("b")],
+                vec![csv_text("x,1"), csv_text("line\nbreak\"q")],
+            ]
         );
-        for statement in &statements {
-            let spans = pgblade_core::sql_split::split_statements(statement);
-            assert_eq!(spans.len(), 1, "statement was: {statement}");
-        }
+    }
+
+    #[test]
+    fn csv_parser_accepts_crlf_and_skips_blank_lines() {
+        let records = parse_csv_records("a,b\r\n1,2\r\n\r\n3,4", ',').expect("parse");
+        assert_eq!(
+            records,
+            vec![
+                vec![csv_text("a"), csv_text("b")],
+                vec![csv_text("1"), csv_text("2")],
+                vec![csv_text("3"), csv_text("4")],
+            ]
+        );
+    }
+
+    #[test]
+    fn csv_parser_maps_only_an_unquoted_backslash_n_to_null() {
+        let records = parse_csv_records("a,b\n\\N,\"\\N\"\n", ',').expect("parse");
+        assert_eq!(records[1], vec![None, csv_text("\\N")]);
+    }
+
+    #[test]
+    fn csv_parser_keeps_empty_unquoted_fields_as_empty_text() {
+        let records = parse_csv_records("a,b\n,x\n", ',').expect("parse");
+        assert_eq!(records[1], vec![csv_text(""), csv_text("x")]);
+    }
+
+    #[test]
+    fn csv_parser_reports_unclosed_quotes_and_text_after_a_quote() {
+        assert_eq!(
+            parse_csv_records("a\n\"open", ',').err(),
+            Some(CsvError::UnterminatedQuote)
+        );
+        assert_eq!(
+            parse_csv_records("a\n\"x\"y", ',').err(),
+            Some(CsvError::TextAfterClosingQuote { record: 2 })
+        );
+    }
+
+    #[test]
+    fn csv_insert_is_one_multi_row_statement_with_quoted_names() {
+        let records = parse_csv_records("id,na me\n1,\"o'brien\"\n2,\\N\n", ',').expect("parse");
+        let table = connection_panel::qualified_table_name("pub", "we\"ird");
+        let statement = csv_insert_statement(&table, &records)
+            .expect("statement")
+            .expect("data rows");
+        assert_eq!(
+            statement,
+            "INSERT INTO \"pub\".\"we\"\"ird\" (\"id\", \"na me\") VALUES\n    \
+             ('1', 'o''brien'),\n    ('2', NULL);"
+        );
+        let spans = pgblade_core::sql_split::split_statements(&statement);
+        assert_eq!(spans.len(), 1, "statement was: {statement}");
+    }
+
+    #[test]
+    fn csv_insert_refuses_ragged_rows_and_skips_header_only_input() {
+        let ragged = parse_csv_records("a,b\n1,2\n3\n", ',').expect("parse");
+        assert_eq!(
+            csv_insert_statement("t", &ragged),
+            Err(CsvError::RaggedRow {
+                record: 3,
+                found: 1,
+                expected: 2,
+            })
+        );
+        let header_only = parse_csv_records("a,b\n", ',').expect("parse");
+        assert_eq!(csv_insert_statement("t", &header_only), Ok(None));
     }
 
     #[test]
