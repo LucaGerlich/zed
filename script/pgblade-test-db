@@ -1,0 +1,101 @@
+#!/usr/bin/env bash
+# Manage a local PostgreSQL test database for PgBlade integration tests.
+# Connection: postgresql://pgblade_test:pgblade_test@127.0.0.1:15432/pgblade_test
+
+set -euo pipefail
+
+CONTAINER="pgblade-test"
+IMAGE="postgres:16-alpine"
+PORT="15432"
+PG_USER="pgblade_test"
+PG_DB="pgblade_test"
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+SEED_FILE="$SCRIPT_DIR/pgblade-test-db-seed.sql"
+
+usage() {
+    cat <<USAGE
+Usage: script/pgblade-test-db <command>
+
+Commands:
+  start   Start (or create) the $CONTAINER container on 127.0.0.1:$PORT; seeds on first creation
+  seed    Load $(basename "$SEED_FILE") into the running database (idempotent)
+  reset   Drop and recreate the container, then seed
+  stop    Stop the container
+  psql    Open an interactive psql session in the container
+USAGE
+}
+
+container_exists() {
+    [[ -n "$(docker ps -a --filter "name=^${CONTAINER}\$" --format '{{.Names}}')" ]]
+}
+
+container_running() {
+    [[ -n "$(docker ps --filter "name=^${CONTAINER}\$" --format '{{.Names}}')" ]]
+}
+
+wait_until_ready() {
+    # Probe over TCP: the image's temporary init server only listens on the unix socket.
+    local attempt
+    for attempt in $(seq 1 30); do
+        if docker exec "$CONTAINER" pg_isready -h 127.0.0.1 -U "$PG_USER" >/dev/null 2>&1; then
+            return 0
+        fi
+        sleep 1
+    done
+    echo "error: $CONTAINER did not become ready within 30 seconds" >&2
+    return 1
+}
+
+cmd_seed() {
+    docker exec -i "$CONTAINER" psql -v ON_ERROR_STOP=1 -U "$PG_USER" -d "$PG_DB" <"$SEED_FILE"
+}
+
+cmd_start() {
+    local freshly_created=0
+    if container_running; then
+        echo "$CONTAINER is already running"
+    elif container_exists; then
+        docker start "$CONTAINER" >/dev/null
+    else
+        docker run -d --name "$CONTAINER" \
+            -p "127.0.0.1:${PORT}:5432" \
+            -e POSTGRES_USER="$PG_USER" \
+            -e POSTGRES_PASSWORD="$PG_USER" \
+            -e POSTGRES_DB="$PG_DB" \
+            "$IMAGE" >/dev/null
+        freshly_created=1
+    fi
+
+    wait_until_ready
+
+    if [[ "$freshly_created" -eq 1 ]]; then
+        cmd_seed
+    fi
+    echo "$CONTAINER ready: postgresql://$PG_USER:$PG_USER@127.0.0.1:$PORT/$PG_DB"
+}
+
+cmd_reset() {
+    docker rm -f "$CONTAINER" >/dev/null 2>&1 || true
+    cmd_start
+}
+
+cmd_stop() {
+    docker stop "$CONTAINER" >/dev/null
+    echo "$CONTAINER stopped"
+}
+
+cmd_psql() {
+    docker exec -it "$CONTAINER" psql -U "$PG_USER" -d "$PG_DB"
+}
+
+case "${1:-}" in
+    start) cmd_start ;;
+    seed) cmd_seed ;;
+    reset) cmd_reset ;;
+    stop) cmd_stop ;;
+    psql) cmd_psql ;;
+    *)
+        usage
+        exit 1
+        ;;
+esac
