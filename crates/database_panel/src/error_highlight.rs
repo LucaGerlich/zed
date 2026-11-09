@@ -6,8 +6,7 @@ use language::{Buffer, BufferEvent};
 
 use crate::result_panel::ResultPanel;
 
-/// Where a statement run from an editor came from. `version` is the buffer version the
-/// statement text was read at: once the buffer changes, buffer offsets no longer locate it.
+// `version` is the buffer version the text was read at; after an edit the offsets are stale.
 #[derive(Clone)]
 pub(crate) struct EditorRun {
     pub(crate) editor: WeakEntity<Editor>,
@@ -16,7 +15,6 @@ pub(crate) struct EditorRun {
 }
 
 impl EditorRun {
-    /// None unless the editor shows a single buffer, which is the only kind a run reads from.
     pub(crate) fn new(editor: &Entity<Editor>, cx: &App) -> Option<Self> {
         let buffer = editor.read(cx).buffer().read(cx).as_singleton()?.clone();
         let version = buffer.read(cx).version();
@@ -28,8 +26,7 @@ impl EditorRun {
     }
 }
 
-/// The server error shown in an editor. Its anchors follow edits, but the highlight is cleared
-/// on the first edit because the error may no longer describe the text.
+// Cleared on the first edit: the error may no longer describe the text.
 pub(crate) struct ErrorHighlight {
     editor: WeakEntity<Editor>,
     buffer: Entity<Buffer>,
@@ -39,8 +36,6 @@ pub(crate) struct ErrorHighlight {
     _edit_subscription: Subscription,
 }
 
-/// Highlights `buffer_range` in the run's editor. None when the editor is gone or the buffer
-/// was edited after the statement was read, since the offsets are then stale.
 pub(crate) fn show(
     run: &EditorRun,
     buffer_range: Range<usize>,
@@ -83,13 +78,11 @@ pub(crate) fn show(
 }
 
 impl ErrorHighlight {
-    /// True while the editor is alive and its buffer has not changed since the error arrived.
     pub(crate) fn is_current(&self, cx: &App) -> bool {
         self.editor.upgrade().is_some() && self.buffer.read(cx).version() == self.version
     }
 
-    /// Clears the highlight from the editor. The caller must not hold the editor's lease, so
-    /// a clear triggered by an edit inside the editor is deferred.
+    // Called from a deferred task: an edit inside the editor cannot update the editor again.
     pub(crate) fn clear(self, cx: &mut App) {
         if let Some(editor) = self.editor.upgrade() {
             editor.update(cx, |editor, cx| {
@@ -98,7 +91,6 @@ impl ErrorHighlight {
         }
     }
 
-    /// Focuses the editor and selects the highlighted error.
     pub(crate) fn reveal(&self, window: &mut Window, cx: &mut App) {
         let Some(editor) = self.editor.upgrade() else {
             return;

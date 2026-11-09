@@ -104,9 +104,8 @@ fn error_chain_message(error: &tokio_postgres::Error) -> String {
     message
 }
 
-/// Rebases a server position from wrapped SQL onto the caller's text. The server counts from
-/// the start of the wrapped statement, so a position inside the wrapper has no meaning for
-/// the user and is dropped.
+/// Rebases a server position from wrapped SQL onto the caller's text. A position that falls
+/// inside the wrapper is dropped, since it points at text the user did not write.
 pub fn position_within_user_text(error: QueryError, wrapper_chars: u32) -> QueryError {
     match error {
         QueryError::Postgres(mut details) => {
@@ -123,6 +122,11 @@ pub fn position_within_user_text(error: QueryError, wrapper_chars: u32) -> Query
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::session::CURSOR_DECLARE_PREFIX;
+
+    fn wrapper_chars() -> u32 {
+        u32::try_from(CURSOR_DECLARE_PREFIX.chars().count()).expect("prefix fits in u32")
+    }
 
     fn postgres_error(position: Option<u32>) -> QueryError {
         QueryError::Postgres(Box::new(PostgresErrorDetails {
@@ -144,23 +148,25 @@ mod tests {
 
     #[test]
     fn rebases_position_past_the_wrapper() {
-        let rebased = position_within_user_text(postgres_error(Some(51)), 43);
+        let rebased =
+            position_within_user_text(postgres_error(Some(wrapper_chars() + 8)), wrapper_chars());
         assert_eq!(position_of(&rebased), Some(8));
     }
 
     #[test]
     fn drops_position_that_falls_inside_the_wrapper() {
-        let inside = position_within_user_text(postgres_error(Some(10)), 43);
+        let inside = position_within_user_text(postgres_error(Some(10)), wrapper_chars());
         assert_eq!(position_of(&inside), None);
-        let at_wrapper_end = position_within_user_text(postgres_error(Some(43)), 43);
+        let at_wrapper_end =
+            position_within_user_text(postgres_error(Some(wrapper_chars())), wrapper_chars());
         assert_eq!(position_of(&at_wrapper_end), None);
     }
 
     #[test]
     fn keeps_errors_without_position() {
-        let rebased = position_within_user_text(postgres_error(None), 43);
+        let rebased = position_within_user_text(postgres_error(None), wrapper_chars());
         assert_eq!(position_of(&rebased), None);
-        let other = position_within_user_text(QueryError::NotConnected, 43);
+        let other = position_within_user_text(QueryError::NotConnected, wrapper_chars());
         assert!(matches!(other, QueryError::NotConnected));
     }
 }

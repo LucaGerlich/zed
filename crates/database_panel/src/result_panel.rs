@@ -27,7 +27,7 @@ use crate::export::{
     ExportFormat, ExportOutcome, ExportRequest, default_export_directory, export_popover,
     export_refusal, export_rows, suggested_file_name,
 };
-use crate::sql_error_position::error_range;
+use crate::sql_error_position::{error_range, explain_error_in_user_text};
 use crate::{
     CopySelection, PERFORMANCE_ITERATIONS, PERFORMANCE_PAGE_SIZE, PerformanceSample,
     StatementToRun, ViewCell, performance_report,
@@ -308,8 +308,6 @@ impl ResultPanel {
         self.start_script(statements, None, session, runtime, source_table, cx);
     }
 
-    /// Runs statements taken from an editor. A server error is highlighted in that editor when
-    /// the statement's buffer range is known.
     pub(crate) fn run_editor_statements(
         &mut self,
         statements: Vec<StatementToRun>,
@@ -547,17 +545,19 @@ impl ResultPanel {
     }
 
     /// Execute an EXPLAIN ANALYZE query and display the formatted plan.
-    pub fn execute_explain(
+    pub(crate) fn execute_explain(
         &mut self,
         sql: String,
         session: Arc<dyn DatabaseSession>,
         runtime: Arc<Runtime>,
+        source: Option<(EditorRun, StatementToRun)>,
         cx: &mut Context<Self>,
     ) {
         if self.operation.is_some() {
             self.reject_busy(cx);
             return;
         }
+        self.dismiss_error_highlight(cx);
         let context = QueryContext {
             session,
             runtime,
@@ -584,8 +584,10 @@ impl ResultPanel {
                 session.execute_user(&sql, PAGE_SIZE).await
             })
             .await;
-            this.update(cx, |panel, cx| panel.finish_explain(tab_id, outcome, cx))
-                .ok();
+            this.update(cx, |panel, cx| {
+                panel.finish_explain(tab_id, outcome, source, cx)
+            })
+            .ok();
         })
         .detach();
     }
@@ -594,6 +596,7 @@ impl ResultPanel {
         &mut self,
         tab_id: u64,
         outcome: Result<ExecutionOutcome, QueryError>,
+        source: Option<(EditorRun, StatementToRun)>,
         cx: &mut Context<Self>,
     ) {
         let state = match outcome {
@@ -609,7 +612,13 @@ impl ResultPanel {
             Ok(ExecutionOutcome::Command { .. }) => {
                 ResultState::Error("EXPLAIN returned no plan.".to_string())
             }
-            Err(error) => ResultState::Error(format_query_error(&error)),
+            Err(error) => {
+                let error = explain_error_in_user_text(error);
+                if let Some((editor_run, statement)) = source.as_ref() {
+                    self.show_error_position(tab_id, Some(editor_run), statement, &error, cx);
+                }
+                ResultState::Error(format_query_error(&error))
+            }
         };
         self.end_operation(cx);
         self.set_tab_state(tab_id, state);
@@ -843,7 +852,6 @@ impl ResultPanel {
         self.add_error_tab(label, message, sql, cx);
     }
 
-    /// Opens an error tab and returns its id, so the caller can tie a highlight to it.
     fn add_error_tab(
         &mut self,
         label: &str,
@@ -859,16 +867,13 @@ impl ResultPanel {
         tab_id
     }
 
-    /// Removes the editor highlight of the last server error. The editor is cleared from a
-    /// deferred task, because an edit that triggers this may be running inside that editor.
+    // Deferred because an edit that triggers this may be running inside the highlighted editor.
     pub(crate) fn dismiss_error_highlight(&mut self, cx: &mut Context<Self>) {
         if let Some(highlight) = self.error_highlight.take() {
             cx.defer(move |cx| highlight.clear(cx));
         }
     }
 
-    /// Highlights the error position in the editor the statement came from. Internal
-    /// positions and statements without a buffer range are not highlighted.
     fn show_error_position(
         &mut self,
         tab_id: u64,
@@ -889,6 +894,7 @@ impl ResultPanel {
         };
         let start = buffer_range.start + within_statement.start;
         let end = buffer_range.start + within_statement.end;
+        self.dismiss_error_highlight(cx);
         self.error_highlight = error_highlight::show(editor_run, start..end, tab_id, cx);
     }
 

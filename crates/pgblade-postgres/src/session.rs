@@ -24,6 +24,8 @@ use crate::row_convert::{convert_row, extract_columns};
 
 const STREAMED_MAX_ROWS: usize = 10_000;
 const CURSOR_NAME: &str = "pgblade_cursor";
+/// Prefixed to the user text when a cursor is declared. Server positions are rebased past it.
+pub(crate) const CURSOR_DECLARE_PREFIX: &str = "DECLARE pgblade_cursor NO SCROLL CURSOR FOR ";
 const APPLY_SAVEPOINT_OPEN: &str = "SAVEPOINT pgblade_apply";
 const APPLY_SAVEPOINT_ROLLBACK: &str = "ROLLBACK TO SAVEPOINT pgblade_apply";
 const APPLY_SAVEPOINT_RELEASE: &str = "RELEASE SAVEPOINT pgblade_apply";
@@ -417,12 +419,12 @@ impl UserConnection {
         page_size: usize,
     ) -> Result<ExecutionOutcome, QueryError> {
         let statement = sql.trim_end_matches(|c: char| c.is_whitespace() || c == ';');
-        let wrapper = format!("DECLARE {CURSOR_NAME} NO SCROLL CURSOR FOR ");
-        let wrapper_chars = u32::try_from(wrapper.chars().count()).unwrap_or(u32::MAX);
+        let wrapper_chars =
+            u32::try_from(CURSOR_DECLARE_PREFIX.chars().count()).unwrap_or(u32::MAX);
         // Extended protocol: unlike a simple query it rejects stacked statements
         // such as `SELECT 1; COMMIT`.
         self.user
-            .execute(&format!("{wrapper}{statement}"), &[])
+            .execute(&format!("{CURSOR_DECLARE_PREFIX}{statement}"), &[])
             .await
             .map_err(|error| position_within_user_text(map_query_error(error), wrapper_chars))?;
         if let Some(cursor) = state.cursor.as_mut() {

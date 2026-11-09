@@ -1024,13 +1024,12 @@ fn error_position_is_relative_to_user_text_on_direct_path() {
 
     runtime.block_on(async {
         let sql = "UPDATE users SET nope = 1 WHERE id = 1";
-        let expected = sql.find("nope").map(|byte| sql[..byte].chars().count() + 1);
         let err = session
             .execute_user(sql, 500)
             .await
             .expect_err("unknown column should fail");
         assert!(
-            matches!(&err, QueryError::Postgres(details) if details.position == expected.map(|p| p as u32)),
+            matches!(&err, QueryError::Postgres(details) if details.position == Some(18)),
             "direct path should report its own position, got: {err:?}"
         );
     });

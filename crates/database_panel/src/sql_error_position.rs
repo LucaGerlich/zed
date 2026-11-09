@@ -1,8 +1,22 @@
 use std::ops::Range;
 
-/// The byte range of the token at a 1-based character `position` in `statement_text`, where
-/// the server reported the error. A token is a run of word characters; any other character
-/// is a token of its own. None when the position lies outside the text.
+use pgblade_core::error::QueryError;
+use pgblade_postgres::error_map::position_within_user_text;
+
+/// Prefix that `explain_analyze_sql` adds to a statement.
+pub const EXPLAIN_ANALYZE_PREFIX: &str = "EXPLAIN (ANALYZE, COSTS, BUFFERS, FORMAT JSON) ";
+
+pub fn explain_analyze_sql(statement: &str) -> String {
+    format!("{EXPLAIN_ANALYZE_PREFIX}{statement}")
+}
+
+/// Rebases an error from `explain_analyze_sql` onto the statement the user wrote.
+pub fn explain_error_in_user_text(error: QueryError) -> QueryError {
+    let prefix_chars = u32::try_from(EXPLAIN_ANALYZE_PREFIX.chars().count()).unwrap_or(u32::MAX);
+    position_within_user_text(error, prefix_chars)
+}
+
+/// Server positions count characters, not bytes, so the lookup walks characters.
 pub fn error_range(statement_text: &str, position: u32) -> Option<Range<usize>> {
     let index = usize::try_from(position.checked_sub(1)?).ok()?;
     let mut characters = statement_text.char_indices().skip(index);
@@ -23,6 +37,41 @@ fn is_word_character(character: char) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn explain_error(position: Option<u32>) -> QueryError {
+        QueryError::Postgres(Box::new(PostgresErrorDetails {
+            code: "42703".to_string(),
+            severity: "ERROR".to_string(),
+            message: "column does not exist".to_string(),
+            detail: None,
+            hint: None,
+            position,
+        }))
+    }
+
+    fn position_of(error: &QueryError) -> Option<u32> {
+        match error {
+            QueryError::Postgres(details) => details.position,
+            _ => None,
+        }
+    }
+
+    use pgblade_core::error::PostgresErrorDetails;
+
+    #[test]
+    fn explain_error_position_is_relative_to_the_user_statement() {
+        let prefix_chars =
+            u32::try_from(EXPLAIN_ANALYZE_PREFIX.chars().count()).expect("prefix fits in u32");
+        let statement = "SELECT nope FROM users";
+        assert_eq!(
+            explain_analyze_sql(statement),
+            format!("{EXPLAIN_ANALYZE_PREFIX}{statement}")
+        );
+        let rebased = explain_error_in_user_text(explain_error(Some(prefix_chars + 8)));
+        assert_eq!(position_of(&rebased), Some(8));
+        let inside = explain_error_in_user_text(explain_error(Some(prefix_chars)));
+        assert_eq!(position_of(&inside), None);
+    }
 
     #[test]
     fn selects_the_word_at_the_position() {

@@ -30,6 +30,7 @@ use workspace::Workspace;
 use crate::connection_form::{env_load_note, form_prefill_from_url, parse_connection_url};
 use crate::editor_binding::editor_key;
 use crate::error_highlight::EditorRun;
+use crate::sql_error_position::{explain_analyze_sql, explain_error_in_user_text};
 use pgblade_core::classifier::classify_sql;
 use pgblade_core::connection::{ConnectionId, Environment};
 use pgblade_core::driver::DatabaseSession;
@@ -951,8 +952,7 @@ pub(crate) fn statements_to_run(
     }
 }
 
-/// Splits `source`, which starts at byte `source_start` of the buffer. Each statement keeps its
-/// buffer range only when the text was not altered by unquoting.
+// Altered text no longer maps to buffer offsets, so only unaltered text keeps its range.
 fn statements_from_source(
     source: &str,
     source_start: usize,
@@ -1346,17 +1346,20 @@ fn explain_analyze_action(
         return;
     };
     let statements = match resolve_run_statements(&editor, RunMode::Current, cx) {
-        Ok(statements) => statement_texts(statements),
+        Ok(statements) => statements,
         Err(message) => {
             show_result_message(workspace, message, window, cx);
             return;
         }
     };
-    let Some(sql) = statements.into_iter().next() else {
+    let Some(statement) = statements.into_iter().next() else {
         return;
     };
-
-    let explain_sql = format!("EXPLAIN (ANALYZE, COSTS, BUFFERS, FORMAT JSON) {sql}");
+    let Some(editor_run) = EditorRun::new(&editor, cx) else {
+        return;
+    };
+    let sql = statement.text.clone();
+    let explain_sql = explain_analyze_sql(&sql);
 
     // Get session from ConnectionPanel
     let target =
@@ -1387,7 +1390,13 @@ fn explain_analyze_action(
         cx,
         move |app| {
             result_panel.update(app, |panel, cx| {
-                panel.execute_explain(explain_sql, session, runtime, cx);
+                panel.execute_explain(
+                    explain_sql,
+                    session,
+                    runtime,
+                    Some((editor_run, statement)),
+                    cx,
+                );
             });
         },
     );
@@ -3916,14 +3925,8 @@ fn compare_explain_action(
     let environment = target.environment;
     let from_non_sql_buffer = !is_sql_editor(editor.read(cx), cx);
 
-    let explain1 = format!(
-        "EXPLAIN (ANALYZE, COSTS, BUFFERS, FORMAT JSON) {}",
-        query1.trim_end_matches(';')
-    );
-    let explain2 = format!(
-        "EXPLAIN (ANALYZE, COSTS, BUFFERS, FORMAT JSON) {}",
-        query2.trim_end_matches(';')
-    );
+    let explain1 = explain_analyze_sql(query1.trim_end_matches(';'));
+    let explain2 = explain_analyze_sql(query2.trim_end_matches(';'));
 
     workspace.open_panel::<ResultPanel>(window, cx);
     let Some(result_panel) = workspace.panel::<ResultPanel>(cx) else {
@@ -4001,7 +4004,10 @@ async fn explain_plan_text(
             .map(|cell| cell.display())
             .unwrap_or_else(|| "No plan returned".to_string()),
         Ok(Ok(ExecutionOutcome::Command { .. })) => "No plan returned".to_string(),
-        Ok(Err(error)) => format!("Plan error: {error}"),
+        Ok(Err(error)) => {
+            let rebased = explain_error_in_user_text(error);
+            format!("Plan error: {}", result_panel::format_query_error(&rebased))
+        }
         Err(error) => format!("Plan execution failed: {error}"),
     }
 }

@@ -21,6 +21,7 @@ use crate::copy_formats::sql_literal;
 use crate::error_highlight::EditorRun;
 use crate::{RunMode, statements_to_run};
 use editor::{Editor, HighlightKey, MultiBufferOffset};
+use gpui::Focusable as _;
 use language::Buffer;
 use ui::ActiveTheme as _;
 use workspace::AppState;
@@ -993,7 +994,7 @@ async fn explain_runs_on_user_connection(cx: &mut TestAppContext) {
     let explain = "EXPLAIN (ANALYZE, FORMAT JSON) SELECT 1".to_string();
 
     panel.update(cx, |panel, cx| {
-        panel.execute_explain(explain.clone(), session.clone(), runtime.clone(), cx);
+        panel.execute_explain(explain.clone(), session.clone(), runtime.clone(), None, cx);
     });
     wait_until(cx, &panel, |panel| idle(panel) && panel.tabs.len() == 1);
 
@@ -1406,4 +1407,78 @@ fn init_editor_test(cx: &mut TestAppContext) {
         AppState::test(cx);
         editor::init(cx);
     });
+}
+
+#[gpui::test]
+async fn go_to_error_selects_the_highlighted_range_until_the_buffer_changes(
+    cx: &mut TestAppContext,
+) {
+    init_editor_test(cx);
+    let runtime = new_runtime();
+    let session = Arc::new(FakeSession::default());
+    let text = "SELECT 1;\nBOGUS nope;";
+    let buffer = cx.new(|cx| Buffer::local(text, cx));
+    let editor_window = cx.add_window({
+        let buffer = buffer.clone();
+        move |window, cx| Editor::for_buffer(buffer, None, window, cx)
+    });
+    let editor = editor_window.root(cx).expect("editor window has a root");
+    let run = cx
+        .update(|cx| EditorRun::new(&editor, cx))
+        .expect("editor shows a single buffer");
+    let panel = cx.new(ResultPanel::new);
+    panel.update(cx, |panel, cx| {
+        panel.run_editor_statements(
+            statements_to_run(text, None, 0, RunMode::Script, true),
+            run.clone(),
+            session.clone(),
+            runtime.clone(),
+            cx,
+        );
+    });
+    wait_until(cx, &panel, idle);
+
+    cx.update_window(editor_window.into(), |_, window, cx| {
+        panel.update(cx, |panel, cx| panel.go_to_error(window, cx));
+    })
+    .expect("editor window is open");
+    let selected = editor.update(cx, |editor, cx| {
+        let snapshot = editor.display_snapshot(cx);
+        let newest = editor.selections.newest::<language::Point>(&snapshot);
+        (newest.start, newest.end)
+    });
+    assert_eq!(
+        selected,
+        (language::Point::new(1, 0), language::Point::new(1, 5))
+    );
+    let focused = cx
+        .update_window(editor_window.into(), |_, window, cx| {
+            editor.read(cx).focus_handle(cx).is_focused(window)
+        })
+        .expect("editor window is open");
+    assert!(focused);
+
+    buffer.update(cx, |buffer, cx| {
+        buffer.edit([(0..0, "-")], None, cx);
+    });
+    cx.run_until_parked();
+    let before = editor.update(cx, |editor, cx| {
+        let snapshot = editor.display_snapshot(cx);
+        editor
+            .selections
+            .newest::<language::Point>(&snapshot)
+            .range()
+    });
+    cx.update_window(editor_window.into(), |_, window, cx| {
+        panel.update(cx, |panel, cx| panel.go_to_error(window, cx));
+    })
+    .expect("editor window is open");
+    let after = editor.update(cx, |editor, cx| {
+        let snapshot = editor.display_snapshot(cx);
+        editor
+            .selections
+            .newest::<language::Point>(&snapshot)
+            .range()
+    });
+    assert_eq!(before, after);
 }
