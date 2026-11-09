@@ -18,6 +18,10 @@ use pgblade_core::sql_split::leading_keyword;
 use tokio::runtime::Runtime;
 
 use super::{PAGE_SIZE, ResultPanel, ResultPanelEvent, ResultState};
+use super::{
+    SortSpec, cell_to_sql_literal, delete_row_sql, row_at_visible_position, row_predicate,
+    table_name_sql, update_row_sql, visible_row_indices,
+};
 
 const BIG_TABLE_ROWS: usize = 1_200;
 
@@ -606,4 +610,230 @@ async fn cancel_after_paged_statement_closes_its_cursor(cx: &mut TestAppContext)
         vec!["SELECT * FROM big_table".to_string()]
     );
     assert_eq!(session.closes(), 1);
+}
+
+fn text_column(name: &str) -> ColumnMeta {
+    ColumnMeta {
+        name: name.to_string(),
+        type_name: "text".to_string(),
+        nullable: true,
+    }
+}
+
+fn sort_by(column: usize, ascending: bool) -> Option<SortSpec> {
+    Some(SortSpec { column, ascending })
+}
+
+#[test]
+fn numeric_sort_compares_values_with_nulls_last_ascending() {
+    let rows = vec![
+        vec![CellValue::Integer(10)],
+        vec![CellValue::Null],
+        vec![CellValue::Integer(9)],
+        vec![CellValue::Integer(100)],
+    ];
+    assert_eq!(
+        visible_row_indices(&rows, "", sort_by(0, true)),
+        vec![2, 0, 3, 1]
+    );
+}
+
+#[test]
+fn descending_sort_puts_nulls_first() {
+    let rows = vec![
+        vec![CellValue::Integer(10)],
+        vec![CellValue::Null],
+        vec![CellValue::Integer(9)],
+        vec![CellValue::Integer(100)],
+    ];
+    assert_eq!(
+        visible_row_indices(&rows, "", sort_by(0, false)),
+        vec![1, 3, 0, 2]
+    );
+}
+
+#[test]
+fn numeric_ties_fall_back_to_text_and_keep_original_order() {
+    let rows = vec![
+        vec![CellValue::Numeric("1.0".to_string())],
+        vec![CellValue::Numeric("1".to_string())],
+        vec![CellValue::Numeric("0.5".to_string())],
+    ];
+    assert_eq!(
+        visible_row_indices(&rows, "", sort_by(0, true)),
+        vec![2, 1, 0]
+    );
+}
+
+#[test]
+fn boolean_sort_puts_false_before_true() {
+    let rows = vec![
+        vec![CellValue::Boolean(true)],
+        vec![CellValue::Boolean(false)],
+        vec![CellValue::Null],
+    ];
+    assert_eq!(
+        visible_row_indices(&rows, "", sort_by(0, true)),
+        vec![1, 0, 2]
+    );
+    assert_eq!(
+        visible_row_indices(&rows, "", sort_by(0, false)),
+        vec![2, 0, 1]
+    );
+}
+
+#[test]
+fn filter_is_case_insensitive_and_combines_with_sort() {
+    let rows = vec![
+        vec![CellValue::Text("Beta".to_string()), CellValue::Integer(3)],
+        vec![CellValue::Text("alpha".to_string()), CellValue::Integer(1)],
+        vec![CellValue::Text("gamma".to_string()), CellValue::Integer(2)],
+        vec![CellValue::Text("BETA-2".to_string()), CellValue::Integer(5)],
+    ];
+    assert_eq!(visible_row_indices(&rows, "ALPHA", None), vec![1]);
+    assert_eq!(
+        visible_row_indices(&rows, "beta", sort_by(1, false)),
+        vec![3, 0]
+    );
+}
+
+#[test]
+fn edit_row_picks_the_underlying_row_after_sorting() {
+    let rows = vec![
+        vec![CellValue::Integer(1), CellValue::Text("a".to_string())],
+        vec![CellValue::Integer(3), CellValue::Text("b".to_string())],
+        vec![CellValue::Integer(2), CellValue::Text("c".to_string())],
+    ];
+    let visible = visible_row_indices(&rows, "", sort_by(0, false));
+    let row = row_at_visible_position(&rows, &visible, 0).expect("first visible row");
+    assert!(matches!(row.first(), Some(CellValue::Integer(3))));
+    assert!(row_at_visible_position(&rows, &visible, 3).is_none());
+}
+
+#[test]
+fn text_with_quotes_and_comment_markers_is_one_safe_literal() {
+    let value = "it's */ -- still text";
+    let literal = cell_to_sql_literal(&CellValue::Text(value.to_string()));
+    assert_eq!(literal, "'it''s */ -- still text'");
+    let inner = literal
+        .strip_prefix('\'')
+        .and_then(|rest| rest.strip_suffix('\''))
+        .expect("literal is single-quoted");
+    assert_eq!(inner.replace("''", "'"), value);
+}
+
+#[test]
+fn unsupported_values_become_bare_null_without_the_type_name() {
+    let cell = CellValue::Unsupported {
+        type_name: "evil */ DROP TABLE x; --".to_string(),
+    };
+    assert_eq!(cell_to_sql_literal(&cell), "NULL");
+}
+
+#[test]
+fn numeric_and_float_literals_are_quoted_only_when_needed() {
+    assert_eq!(cell_to_sql_literal(&CellValue::Integer(-7)), "-7");
+    assert_eq!(cell_to_sql_literal(&CellValue::Float(1.5)), "1.5");
+    assert_eq!(cell_to_sql_literal(&CellValue::Float(f64::NAN)), "'NaN'");
+    assert_eq!(
+        cell_to_sql_literal(&CellValue::Float(f64::INFINITY)),
+        "'Infinity'"
+    );
+    assert_eq!(
+        cell_to_sql_literal(&CellValue::Float(f64::NEG_INFINITY)),
+        "'-Infinity'"
+    );
+    assert_eq!(
+        cell_to_sql_literal(&CellValue::Numeric("-12.50".to_string())),
+        "-12.50"
+    );
+    assert_eq!(
+        cell_to_sql_literal(&CellValue::Numeric("NaN".to_string())),
+        "'NaN'"
+    );
+    assert_eq!(
+        cell_to_sql_literal(&CellValue::Numeric("1e5".to_string())),
+        "'1e5'"
+    );
+}
+
+#[test]
+fn bytes_json_and_array_literals_are_escaped() {
+    assert_eq!(
+        cell_to_sql_literal(&CellValue::Bytes(vec![0x0a, 0xff])),
+        r"'\x0aff'::bytea"
+    );
+    assert_eq!(
+        cell_to_sql_literal(&CellValue::Json(r#"{"a":"it's"}"#.to_string())),
+        r#"'{"a":"it''s"}'::jsonb"#
+    );
+    let items = vec![
+        CellValue::Text("a\"b\\c".to_string()),
+        CellValue::Null,
+        CellValue::Integer(3),
+        CellValue::Array(vec![CellValue::Boolean(true)]),
+    ];
+    assert_eq!(
+        cell_to_sql_literal(&CellValue::Array(items)),
+        r#"'{"a\"b\\c",NULL,"3",{"true"}}'"#
+    );
+}
+
+#[test]
+fn where_clause_skips_unreliable_columns() {
+    let columns = vec![
+        text_column("id"),
+        text_column("payload"),
+        text_column("blob"),
+        text_column("geo"),
+    ];
+    let row = vec![
+        CellValue::Integer(1),
+        CellValue::Json("{}".to_string()),
+        CellValue::Bytes(vec![1]),
+        CellValue::Unsupported {
+            type_name: "geometry".to_string(),
+        },
+    ];
+    assert_eq!(row_predicate(&columns, &row), r#""id" = 1"#);
+}
+
+#[test]
+fn where_clause_quotes_identifiers_and_matches_nulls() {
+    let columns = vec![text_column("we\"ird"), text_column("empty")];
+    let row = vec![CellValue::Text("x".to_string()), CellValue::Null];
+    assert_eq!(
+        row_predicate(&columns, &row),
+        r#""we""ird" = 'x'
+    AND "empty" IS NULL"#
+    );
+}
+
+#[test]
+fn where_clause_round_trips_hostile_values() {
+    let columns = vec![text_column("name")];
+    let row = vec![CellValue::Text("x' */ --".to_string())];
+    assert_eq!(row_predicate(&columns, &row), r#""name" = 'x'' */ --'"#);
+}
+
+#[test]
+fn row_without_identifying_columns_matches_nothing() {
+    let columns = vec![text_column("payload")];
+    let row = vec![CellValue::Json("{}".to_string())];
+    let sql = delete_row_sql("your_table", &columns, &row);
+    assert!(sql.starts_with("DELETE FROM your_table"));
+    assert!(sql.contains("FALSE"));
+    assert!(!sql.contains("IS NULL"));
+}
+
+#[test]
+fn generated_update_uses_quoted_identifiers_and_literals() {
+    let columns = vec![text_column("id"), text_column("note")];
+    let row = vec![CellValue::Integer(7), CellValue::Text("it's".to_string())];
+    let table = table_name_sql(Some(&("pub".to_string(), "we\"ird".to_string())));
+    assert_eq!(table, r#""pub"."we""ird""#);
+    assert_eq!(
+        update_row_sql(&table, &columns, &row),
+        "UPDATE \"pub\".\"we\"\"ird\"\nSET\n    \"id\" = 7,\n    \"note\" = 'it''s'\nWHERE\n    \"id\" = 7\n    AND \"note\" = 'it''s';"
+    );
 }

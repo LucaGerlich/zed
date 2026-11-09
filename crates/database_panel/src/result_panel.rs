@@ -1,3 +1,4 @@
+use std::cmp::Ordering;
 use std::future::Future;
 use std::sync::Arc;
 
@@ -11,6 +12,7 @@ use ui::{
 use workspace::Workspace;
 use workspace::dock::{DockPosition, Panel, PanelEvent};
 
+use crate::connection_panel::escape_sql_identifier;
 use pgblade_core::driver::DatabaseSession;
 use pgblade_core::error::QueryError;
 use pgblade_core::result::{CellValue, ColumnMeta, ExecutionOutcome, ResultSet};
@@ -45,7 +47,8 @@ pub(crate) enum ResultState {
     Loading,
     Success {
         columns: Vec<ColumnMeta>,
-        rows: Vec<Vec<CellValue>>,
+        /// Shared so rendering and "Load more" never copy cell data.
+        rows: Arc<Vec<Vec<CellValue>>>,
         duration_ms: u128,
     },
     Ddl(String),
@@ -72,6 +75,15 @@ struct QueryContext {
     origin: QueryOrigin,
 }
 
+/// The display order of one tab's rows. Valid only while the sort, filter and rows it was
+/// built from are unchanged; `ResultPanel::set_tab_state` clears it when the rows change.
+#[derive(Clone)]
+struct VisibleRows {
+    sort: Option<SortSpec>,
+    filter: String,
+    indices: Arc<Vec<usize>>,
+}
+
 #[derive(Clone)]
 pub(crate) struct ResultTab {
     pub(crate) id: u64,
@@ -94,6 +106,7 @@ pub(crate) struct ResultTab {
     grid_truncated: bool,
     /// When true, this tab is pinned and won't be auto-closed or cleared.
     pinned: bool,
+    visible_rows: Option<VisibleRows>,
 }
 
 impl ResultTab {
@@ -112,6 +125,7 @@ impl ResultTab {
             has_more: false,
             grid_truncated: false,
             pinned: false,
+            visible_rows: None,
         }
     }
 
@@ -122,6 +136,47 @@ impl ResultTab {
         self.source_table = context.source_table.clone();
         self.origin = context.origin;
         self
+    }
+
+    fn sort_spec(&self) -> Option<SortSpec> {
+        self.sort_column.map(|column| SortSpec {
+            column,
+            ascending: self.sort_ascending,
+        })
+    }
+
+    fn cached_visible_indices(&self, filter: &str) -> Option<Arc<Vec<usize>>> {
+        let cached = self.visible_rows.as_ref()?;
+        (cached.sort == self.sort_spec() && cached.filter == filter).then(|| cached.indices.clone())
+    }
+
+    /// The visible row indices, reusing the cache when it is still valid.
+    fn visible_indices(&self, filter: &str) -> Option<Arc<Vec<usize>>> {
+        if let Some(indices) = self.cached_visible_indices(filter) {
+            return Some(indices);
+        }
+        let ResultState::Success { rows, .. } = &self.state else {
+            return None;
+        };
+        Some(Arc::new(visible_row_indices(
+            rows,
+            filter,
+            self.sort_spec(),
+        )))
+    }
+
+    /// Like `visible_indices`, but stores the result on the tab for the next call.
+    fn refresh_visible_indices(&mut self, filter: &str) -> Option<Arc<Vec<usize>>> {
+        if let Some(indices) = self.cached_visible_indices(filter) {
+            return Some(indices);
+        }
+        let indices = self.visible_indices(filter)?;
+        self.visible_rows = Some(VisibleRows {
+            sort: self.sort_spec(),
+            filter: filter.to_string(),
+            indices: indices.clone(),
+        });
+        Some(indices)
     }
 
     fn query_context(&self) -> Option<QueryContext> {
@@ -328,7 +383,7 @@ impl ResultPanel {
         let tab_id = self.allocate_tab_id();
         let state = ResultState::Success {
             columns,
-            rows,
+            rows: Arc::new(rows),
             duration_ms: 0,
         };
         self.push_tab(ResultTab::new(tab_id, "Results".to_string(), state));
@@ -455,11 +510,6 @@ impl ResultPanel {
         trimmed.chars().take(25).collect()
     }
 
-    /// Get the active tab's state, if any tab exists.
-    fn active_state(&self) -> Option<&ResultState> {
-        self.tabs.get(self.active_tab).map(|tab| &tab.state)
-    }
-
     fn allocate_tab_id(&mut self) -> u64 {
         let tab_id = self.tab_id_counter;
         self.tab_id_counter += 1;
@@ -483,6 +533,7 @@ impl ResultPanel {
     fn set_tab_state(&mut self, tab_id: u64, state: ResultState) {
         if let Some(tab) = self.tab_mut(tab_id) {
             tab.state = state;
+            tab.visible_rows = None;
         }
     }
 
@@ -673,7 +724,7 @@ impl ResultPanel {
         let state = match result {
             Ok(result_set) => ResultState::Success {
                 columns: result_set.columns,
-                rows: result_set.rows,
+                rows: Arc::new(result_set.rows),
                 duration_ms: elapsed_ms,
             },
             Err(error) => ResultState::Error(format_query_error(&error)),
@@ -768,7 +819,7 @@ impl ResultPanel {
                 }
                 ResultState::Success {
                     columns,
-                    rows,
+                    rows: Arc::new(rows),
                     duration_ms: elapsed_ms,
                 }
             }
@@ -881,6 +932,8 @@ impl ResultPanel {
             return;
         };
         self.set_tab_state(tab_id, ResultState::Loading);
+        // The tab no longer holds the rows, so this moves them out instead of copying.
+        let rows = Arc::unwrap_or_clone(rows);
         self.begin_operation(&context, true, "Loading all rows...".to_string());
         cx.notify();
 
@@ -916,7 +969,7 @@ impl ResultPanel {
         let state = match error {
             Some(QueryError::Cancelled) | None => ResultState::Success {
                 columns,
-                rows,
+                rows: Arc::new(rows),
                 duration_ms,
             },
             Some(error) => ResultState::Error(format_query_error(&error)),
@@ -987,152 +1040,98 @@ impl ResultPanel {
 
     /// Generate an UPDATE statement for the selected row and open it in a new DDL tab.
     fn edit_selected_row(&mut self, cx: &mut Context<Self>) {
-        let Some(row_idx) = self.selected_row else {
+        let Some(position) = self.selected_row else {
             return;
         };
-        let Some(tab) = self.tabs.get(self.active_tab) else {
+        let Some(origin) = self.tabs.get(self.active_tab) else {
             return;
         };
-        let ResultState::Success { columns, rows, .. } = &tab.state else {
+        let ResultState::Success { columns, rows, .. } = &origin.state else {
             return;
         };
-        let sorted = self.sorted_rows(rows);
-        let filtered = self.filtered_rows(&sorted);
-        let Some(row) = filtered.get(row_idx) else {
+        let Some(visible) = origin.visible_indices(&self.filter_text) else {
             return;
         };
-
-        let table_name = tab
-            .source_table
-            .as_ref()
-            .map(|(s, t)| format!("\"{s}\".\"{t}\""))
-            .unwrap_or_else(|| "your_table".to_string());
-
-        let sets: Vec<String> = columns
-            .iter()
-            .enumerate()
-            .map(|(i, c)| {
-                let val = Self::cell_to_sql_literal(&row[i]);
-                format!("    \"{}\" = {}", c.name, val)
-            })
-            .collect();
-
-        let where_parts: Vec<String> = columns
-            .iter()
-            .enumerate()
-            .map(|(i, c)| match &row[i] {
-                CellValue::Null => format!("\"{}\" IS NULL", c.name),
-                v => format!("\"{}\" = {}", c.name, Self::cell_to_sql_literal(v)),
-            })
-            .collect();
-
-        let sql = format!(
-            "UPDATE {table_name}\nSET\n{}\nWHERE\n    {};",
-            sets.join(",\n"),
-            where_parts.join("\n    AND ")
+        let Some(row) = row_at_visible_position(rows, &visible, position) else {
+            return;
+        };
+        let sql = update_row_sql(&table_name_sql(origin.source_table.as_ref()), columns, row);
+        let text = format!(
+            "-- Edit the values below and execute with Cmd+Enter\n\
+             -- Original row #{}\n\
+             -- (Also copied to clipboard)\n\n{sql}",
+            position + 1
         );
-
-        cx.write_to_clipboard(ClipboardItem::new_string(sql.clone()));
-
-        let source_table = tab.source_table.clone();
-        let session = tab.session.clone();
-        let runtime = tab.runtime.clone();
-        let tab_id = self.allocate_tab_id();
-        self.tabs.push(ResultTab {
-            id: tab_id,
-            label: format!("Edit Row {}", row_idx + 1),
-            state: ResultState::Ddl(format!(
-                "-- Edit the values below and execute with Cmd+Enter\n\
-                 -- Original row #{}\n\
-                 -- (Also copied to clipboard)\n\n{}",
-                row_idx + 1,
-                sql
-            )),
-            sort_column: None,
-            sort_ascending: true,
-            source_table,
-            sql: None,
-            session,
-            runtime,
-            origin: QueryOrigin::User,
-            has_more: false,
-            grid_truncated: false,
-            pinned: false,
-        });
-        self.active_tab = self.tabs.len() - 1;
+        cx.write_to_clipboard(ClipboardItem::new_string(sql));
+        self.open_generated_tab(format!("Edit Row {}", position + 1), text);
         cx.notify();
     }
 
     /// Generate a DELETE statement for the selected row and open it in a new DDL tab.
     fn delete_selected_row(&mut self, cx: &mut Context<Self>) {
-        let Some(row_idx) = self.selected_row else {
+        let Some(position) = self.selected_row else {
             return;
         };
-        let Some(tab) = self.tabs.get(self.active_tab) else {
+        let Some(origin) = self.tabs.get(self.active_tab) else {
             return;
         };
-        let ResultState::Success { columns, rows, .. } = &tab.state else {
+        let ResultState::Success { columns, rows, .. } = &origin.state else {
             return;
         };
-        let sorted = self.sorted_rows(rows);
-        let filtered = self.filtered_rows(&sorted);
-        let Some(row) = filtered.get(row_idx) else {
+        let Some(visible) = origin.visible_indices(&self.filter_text) else {
             return;
         };
-
-        let table_name = tab
-            .source_table
-            .as_ref()
-            .map(|(s, t)| format!("\"{s}\".\"{t}\""))
-            .unwrap_or_else(|| "your_table".to_string());
-
-        let where_parts: Vec<String> = columns
-            .iter()
-            .enumerate()
-            .map(|(i, c)| match &row[i] {
-                CellValue::Null => format!("\"{}\" IS NULL", c.name),
-                v => format!("\"{}\" = {}", c.name, Self::cell_to_sql_literal(v)),
-            })
-            .collect();
-
-        let sql = format!(
-            "DELETE FROM {table_name}\nWHERE\n    {};",
-            where_parts.join("\n    AND ")
+        let Some(row) = row_at_visible_position(rows, &visible, position) else {
+            return;
+        };
+        let sql = delete_row_sql(&table_name_sql(origin.source_table.as_ref()), columns, row);
+        let text = format!(
+            "-- Review the DELETE below and execute with Cmd+Enter\n\
+             -- Original row #{}\n\
+             -- (Also copied to clipboard)\n\n{sql}",
+            position + 1
         );
-
-        cx.write_to_clipboard(ClipboardItem::new_string(sql.clone()));
-
-        let source_table = tab.source_table.clone();
-        let session = tab.session.clone();
-        let runtime = tab.runtime.clone();
-        let tab_id = self.allocate_tab_id();
-        self.tabs.push(ResultTab {
-            id: tab_id,
-            label: format!("Delete Row {}", row_idx + 1),
-            state: ResultState::Ddl(format!(
-                "-- Review the DELETE below and execute with Cmd+Enter\n\
-                 -- Original row #{}\n\
-                 -- (Also copied to clipboard)\n\n{}",
-                row_idx + 1,
-                sql
-            )),
-            sort_column: None,
-            sort_ascending: true,
-            source_table,
-            sql: None,
-            session,
-            runtime,
-            origin: QueryOrigin::User,
-            has_more: false,
-            grid_truncated: false,
-            pinned: false,
-        });
-        self.active_tab = self.tabs.len() - 1;
+        cx.write_to_clipboard(ClipboardItem::new_string(sql));
+        self.open_generated_tab(format!("Delete Row {}", position + 1), text);
         cx.notify();
     }
 
+    /// Opens generated SQL in a new DDL tab that keeps the active tab's table and connection.
+    fn open_generated_tab(&mut self, label: String, text: String) {
+        let Some(origin) = self.tabs.get(self.active_tab) else {
+            return;
+        };
+        let source_table = origin.source_table.clone();
+        let session = origin.session.clone();
+        let runtime = origin.runtime.clone();
+        let tab_id = self.allocate_tab_id();
+        let mut tab = ResultTab::new(tab_id, label, ResultState::Ddl(text));
+        tab.source_table = source_table;
+        tab.session = session;
+        tab.runtime = runtime;
+        self.push_tab(tab);
+    }
+
+    /// The active tab's visible row indices, cached on the tab and refreshed when stale.
+    fn refresh_active_visible_rows(&mut self) -> Arc<Vec<usize>> {
+        self.tabs
+            .get_mut(self.active_tab)
+            .and_then(|tab| tab.refresh_visible_indices(&self.filter_text))
+            .unwrap_or_default()
+    }
+
+    /// Columns and the visible (filtered and sorted) rows of the active grid, for copy and export.
+    fn active_visible_grid(&self) -> Option<(&[ColumnMeta], Vec<&Vec<CellValue>>)> {
+        let tab = self.tabs.get(self.active_tab)?;
+        let ResultState::Success { columns, rows, .. } = &tab.state else {
+            return None;
+        };
+        let visible = tab.visible_indices(&self.filter_text)?;
+        Some((columns.as_slice(), visible_row_refs(rows, &visible)))
+    }
+
     /// Build CSV content from columns and rows.
-    fn build_csv(columns: &[ColumnMeta], rows: &[Vec<CellValue>]) -> String {
+    fn build_csv(columns: &[ColumnMeta], rows: &[&Vec<CellValue>]) -> String {
         let mut csv = String::new();
 
         // Header row
@@ -1161,7 +1160,7 @@ impl ResultPanel {
     }
 
     /// Build JSON content from columns and rows.
-    fn build_json(columns: &[ColumnMeta], rows: &[Vec<CellValue>]) -> String {
+    fn build_json(columns: &[ColumnMeta], rows: &[&Vec<CellValue>]) -> String {
         let json_rows: Vec<serde_json::Value> = rows
             .iter()
             .map(|row| {
@@ -1184,30 +1183,30 @@ impl ResultPanel {
         serde_json::to_string_pretty(&json_rows).unwrap_or_default()
     }
 
-    /// Export current result set as CSV to clipboard.
+    /// Export the visible rows as CSV to clipboard.
     fn export_csv(&self, cx: &mut Context<Self>) {
-        let Some(ResultState::Success { columns, rows, .. }) = self.active_state() else {
+        let Some((columns, rows)) = self.active_visible_grid() else {
             return;
         };
-        let csv = Self::build_csv(columns, rows);
+        let csv = Self::build_csv(columns, &rows);
         cx.write_to_clipboard(ClipboardItem::new_string(csv));
     }
 
-    /// Export current result set as JSON to clipboard.
+    /// Export the visible rows as JSON to clipboard.
     fn export_json(&self, cx: &mut Context<Self>) {
-        let Some(ResultState::Success { columns, rows, .. }) = self.active_state() else {
+        let Some((columns, rows)) = self.active_visible_grid() else {
             return;
         };
-        let json = Self::build_json(columns, rows);
+        let json = Self::build_json(columns, &rows);
         cx.write_to_clipboard(ClipboardItem::new_string(json));
     }
 
-    /// Export current result set as CSV to a file in ~/Downloads.
+    /// Export the visible rows as CSV to a file in ~/Downloads.
     fn export_csv_to_file(&self, _cx: &mut Context<Self>) {
-        let Some(ResultState::Success { columns, rows, .. }) = self.active_state() else {
+        let Some((columns, rows)) = self.active_visible_grid() else {
             return;
         };
-        let csv = Self::build_csv(columns, rows);
+        let csv = Self::build_csv(columns, &rows);
         let filename = format!(
             "pgblade_export_{}.csv",
             chrono::Utc::now().format("%Y%m%d_%H%M%S")
@@ -1226,12 +1225,12 @@ impl ResultPanel {
         }
     }
 
-    /// Export current result set as JSON to a file in ~/Downloads.
+    /// Export the visible rows as JSON to a file in ~/Downloads.
     fn export_json_to_file(&self, _cx: &mut Context<Self>) {
-        let Some(ResultState::Success { columns, rows, .. }) = self.active_state() else {
+        let Some((columns, rows)) = self.active_visible_grid() else {
             return;
         };
-        let json = Self::build_json(columns, rows);
+        let json = Self::build_json(columns, &rows);
         let filename = format!(
             "pgblade_export_{}.json",
             chrono::Utc::now().format("%Y%m%d_%H%M%S")
@@ -1250,46 +1249,21 @@ impl ResultPanel {
         }
     }
 
-    /// Export current result set as INSERT statements to clipboard.
+    /// Export the visible rows as INSERT statements to clipboard.
     fn export_insert(&self, cx: &mut Context<Self>) {
-        let Some(ResultState::Success { columns, rows, .. }) = self.active_state() else {
+        let Some((columns, rows)) = self.active_visible_grid() else {
             return;
         };
 
         let col_names = columns
             .iter()
-            .map(|c| format!("\"{}\"", c.name))
+            .map(|c| quote_identifier(&c.name))
             .collect::<Vec<_>>()
             .join(", ");
 
         let mut sql = String::new();
         for row in rows {
-            let values: Vec<String> = row
-                .iter()
-                .map(|cell| match cell {
-                    CellValue::Null => "NULL".to_string(),
-                    CellValue::Boolean(b) => b.to_string(),
-                    CellValue::Integer(n) => n.to_string(),
-                    CellValue::Float(f) => f.to_string(),
-                    CellValue::Text(s) => format!("'{}'", s.replace('\'', "''")),
-                    CellValue::Json(s) => format!("'{}'", s.replace('\'', "''")),
-                    CellValue::Bytes(b) => {
-                        let hex: String = b.iter().map(|byte| format!("{byte:02x}")).collect();
-                        format!("'\\x{hex}'")
-                    }
-                    CellValue::Timestamp(s)
-                    | CellValue::Date(s)
-                    | CellValue::Time(s)
-                    | CellValue::Uuid(s)
-                    | CellValue::Numeric(s)
-                    | CellValue::Interval(s) => format!("'{}'", s.replace('\'', "''")),
-                    CellValue::Unsupported { type_name } => format!("NULL /* {type_name} */"),
-                    CellValue::Array(items) => {
-                        let inner: Vec<String> = items.iter().map(|v| v.display()).collect();
-                        format!("'{{{}}}'", inner.join(","))
-                    }
-                })
-                .collect();
+            let values: Vec<String> = row.iter().map(cell_to_sql_literal).collect();
             sql.push_str(&format!(
                 "INSERT INTO your_table ({col_names}) VALUES ({});\n",
                 values.join(", ")
@@ -1299,20 +1273,9 @@ impl ResultPanel {
         cx.write_to_clipboard(ClipboardItem::new_string(sql));
     }
 
-    /// Format a CellValue as a SQL literal for use in generated statements.
-    fn cell_to_sql_literal(cell: &CellValue) -> String {
-        match cell {
-            CellValue::Null => "NULL".to_string(),
-            CellValue::Boolean(b) => b.to_string(),
-            CellValue::Integer(n) => n.to_string(),
-            CellValue::Float(f) => f.to_string(),
-            v => format!("'{}'", v.display().replace('\'', "''")),
-        }
-    }
-
-    /// Export current result set as UPDATE statements to clipboard.
+    /// Export the visible rows as UPDATE statements to clipboard.
     fn export_update(&self, cx: &mut Context<Self>) {
-        let Some(ResultState::Success { columns, rows, .. }) = self.active_state() else {
+        let Some((columns, rows)) = self.active_visible_grid() else {
             return;
         };
 
@@ -1321,10 +1284,13 @@ impl ResultPanel {
         for row in rows {
             let sets: Vec<String> = columns
                 .iter()
-                .enumerate()
-                .map(|(i, c)| {
-                    let val = Self::cell_to_sql_literal(&row[i]);
-                    format!("    \"{}\" = {}", c.name, val)
+                .zip(row.iter())
+                .map(|(column, cell)| {
+                    format!(
+                        "    {} = {}",
+                        quote_identifier(&column.name),
+                        cell_to_sql_literal(cell)
+                    )
                 })
                 .collect();
             sql.push_str(&format!(
@@ -1335,84 +1301,30 @@ impl ResultPanel {
         cx.write_to_clipboard(ClipboardItem::new_string(sql));
     }
 
-    /// Export current result set as DELETE statements to clipboard.
+    /// Export the visible rows as DELETE statements to clipboard.
     fn export_delete(&self, cx: &mut Context<Self>) {
-        let Some(ResultState::Success { columns, rows, .. }) = self.active_state() else {
+        let Some((columns, rows)) = self.active_visible_grid() else {
             return;
         };
 
         let mut sql = String::new();
         for row in rows {
-            let where_parts: Vec<String> = columns
-                .iter()
-                .enumerate()
-                .map(|(i, c)| match &row[i] {
-                    CellValue::Null => format!("\"{}\" IS NULL", c.name),
-                    v => format!("\"{}\" = '{}'", c.name, v.display().replace('\'', "''")),
-                })
-                .collect();
             sql.push_str(&format!(
                 "DELETE FROM your_table\nWHERE\n    {};\n\n",
-                where_parts.join("\n    AND ")
+                row_predicate(columns, row)
             ));
         }
         cx.write_to_clipboard(ClipboardItem::new_string(sql));
     }
 
-    /// Return rows sorted by the currently selected column, or in original
-    /// order when no sort column is active.
-    fn sorted_rows(&self, rows: &[Vec<CellValue>]) -> Vec<Vec<CellValue>> {
-        let Some(tab) = self.tabs.get(self.active_tab) else {
-            return rows.to_vec();
-        };
-        let Some(col_idx) = tab.sort_column else {
-            return rows.to_vec();
-        };
-        let ascending = tab.sort_ascending;
-        let mut sorted = rows.to_vec();
-        sorted.sort_by(|a, b| {
-            let cell_a = a.get(col_idx).map(|c| c.display()).unwrap_or_default();
-            let cell_b = b.get(col_idx).map(|c| c.display()).unwrap_or_default();
-
-            // Try numeric comparison first
-            if let (Ok(na), Ok(nb)) = (cell_a.parse::<f64>(), cell_b.parse::<f64>()) {
-                let cmp = na.partial_cmp(&nb).unwrap_or(std::cmp::Ordering::Equal);
-                return if ascending { cmp } else { cmp.reverse() };
-            }
-
-            // Fall back to string comparison
-            let cmp = cell_a.cmp(&cell_b);
-            if ascending { cmp } else { cmp.reverse() }
-        });
-        sorted
-    }
-
-    /// Filter rows by the current filter text (case-insensitive substring match on any column).
-    fn filtered_rows(&self, rows: &[Vec<CellValue>]) -> Vec<Vec<CellValue>> {
-        if self.filter_text.is_empty() {
-            return rows.to_vec();
-        }
-        let filter_lower = self.filter_text.to_lowercase();
-        rows.iter()
-            .filter(|row| {
-                row.iter()
-                    .any(|cell| cell.display().to_lowercase().contains(&filter_lower))
-            })
-            .cloned()
-            .collect()
-    }
-
-    /// Copy all visible results as tab-separated values to the clipboard.
+    /// Copy the visible rows as tab-separated values to the clipboard.
     fn copy_results_tsv(&self, cx: &mut Context<Self>) {
         if self.tabs.is_empty() {
             return;
         }
-        let Some(ResultState::Success { columns, rows, .. }) = self.active_state() else {
+        let Some((columns, rows)) = self.active_visible_grid() else {
             return;
         };
-
-        let sorted = self.sorted_rows(rows);
-        let filtered = self.filtered_rows(&sorted);
 
         let mut tsv = String::new();
         // Header
@@ -1425,7 +1337,7 @@ impl ResultPanel {
         );
         tsv.push('\n');
         // Rows
-        for row in &filtered {
+        for row in rows {
             tsv.push_str(
                 &row.iter()
                     .map(|c| c.display())
@@ -1878,7 +1790,8 @@ impl ResultPanel {
     fn render_results(
         &self,
         columns: &[ColumnMeta],
-        rows: &[Vec<CellValue>],
+        rows: &Arc<Vec<Vec<CellValue>>>,
+        visible: Arc<Vec<usize>>,
         duration_ms: u128,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
@@ -1932,10 +1845,7 @@ impl ResultPanel {
             );
         }
 
-        // Sort and filter rows
-        let sorted = self.sorted_rows(rows);
-        let filtered = self.filtered_rows(&sorted);
-        let row_count = filtered.len();
+        let row_count = visible.len();
         let total_row_count = rows.len();
         let selected_row = self.selected_row;
         let this = cx.entity().downgrade();
@@ -1949,10 +1859,14 @@ impl ResultPanel {
             .striped()
             .uniform_list("result-data", row_count, {
                 let columns = columns.to_vec();
-                let filtered = filtered.clone();
+                let rows = Arc::clone(rows);
+                let visible = Arc::clone(&visible);
                 move |range, _window, _cx| {
-                    filtered[range.clone()]
+                    visible
+                        .get(range.clone())
+                        .unwrap_or_default()
                         .iter()
+                        .filter_map(|&row_index| rows.get(row_index))
                         .enumerate()
                         .map(|(local_idx, row)| {
                             let _idx = range.start + local_idx;
@@ -2288,7 +2202,7 @@ async fn run_script(this: WeakEntity<ResultPanel>, cx: &mut AsyncApp, script: Sc
                 let label = ResultPanel::smart_label(statement);
                 let state = ResultState::Success {
                     columns,
-                    rows,
+                    rows: Arc::new(rows),
                     duration_ms: elapsed,
                 };
                 let context = script.context.clone();
@@ -2442,7 +2356,8 @@ fn append_to_grid(previous: ResultState, rows: Vec<Vec<CellValue>>) -> ResultSta
             rows: mut grid_rows,
             duration_ms,
         } => {
-            grid_rows.extend(rows);
+            // The caller cleared the tab's own handle, so make_mut appends in place.
+            Arc::make_mut(&mut grid_rows).extend(rows);
             ResultState::Success {
                 columns,
                 rows: grid_rows,
@@ -2545,6 +2460,288 @@ fn mask_cell_display(value: &str, column_name: &str, masking_enabled: bool) -> S
     }
 }
 
+/// Which column the grid is ordered by, and in which direction.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct SortSpec {
+    column: usize,
+    ascending: bool,
+}
+
+/// Row indices in display order: the rows matching `filter` (case-insensitive substring of any
+/// cell), sorted by `sort`. Ties keep their original order in both directions.
+fn visible_row_indices(
+    rows: &[Vec<CellValue>],
+    filter: &str,
+    sort: Option<SortSpec>,
+) -> Vec<usize> {
+    let needle = filter.to_lowercase();
+    let matching: Vec<(usize, &Vec<CellValue>)> = rows
+        .iter()
+        .enumerate()
+        .filter(|(_, row)| needle.is_empty() || row_matches(row, &needle))
+        .collect();
+    let Some(SortSpec { column, ascending }) = sort else {
+        return matching.into_iter().map(|(index, _)| index).collect();
+    };
+
+    // Keys are built once per row, so the comparator does no parsing or allocation.
+    let mut keyed: Vec<(SortKey, usize)> = matching
+        .into_iter()
+        .map(|(index, row)| (sort_key(row.get(column)), index))
+        .collect();
+    keyed.sort_by(|(left, _), (right, _)| {
+        let ordering = compare_sort_keys(left, right);
+        if ascending {
+            ordering
+        } else {
+            ordering.reverse()
+        }
+    });
+    keyed.into_iter().map(|(_, index)| index).collect()
+}
+
+/// The row at `position` in the visible order, or None when out of range.
+fn row_at_visible_position<'a>(
+    rows: &'a [Vec<CellValue>],
+    visible: &[usize],
+    position: usize,
+) -> Option<&'a Vec<CellValue>> {
+    visible.get(position).and_then(|&index| rows.get(index))
+}
+
+fn visible_row_refs<'a>(rows: &'a [Vec<CellValue>], visible: &[usize]) -> Vec<&'a Vec<CellValue>> {
+    visible
+        .iter()
+        .filter_map(|&index| rows.get(index))
+        .collect()
+}
+
+fn row_matches(row: &[CellValue], needle: &str) -> bool {
+    row.iter()
+        .any(|cell| cell.display().to_lowercase().contains(needle))
+}
+
+/// A cell reduced to what the grid sorts by.
+enum SortKey {
+    Boolean(bool),
+    Integer(i64),
+    /// Float and Numeric values. `text` breaks ties between equal numbers.
+    Decimal {
+        value: f64,
+        text: String,
+    },
+    Text(String),
+    /// Ranks after every other key, so NULLs come last ascending and first descending.
+    Null,
+}
+
+fn sort_key(cell: Option<&CellValue>) -> SortKey {
+    match cell {
+        None | Some(CellValue::Null) => SortKey::Null,
+        Some(CellValue::Boolean(value)) => SortKey::Boolean(*value),
+        Some(CellValue::Integer(value)) => SortKey::Integer(*value),
+        Some(CellValue::Float(value)) => SortKey::Decimal {
+            value: *value,
+            text: value.to_string(),
+        },
+        Some(CellValue::Numeric(text)) => match text.parse::<f64>() {
+            Ok(value) => SortKey::Decimal {
+                value,
+                text: text.clone(),
+            },
+            Err(_) => SortKey::Text(text.clone()),
+        },
+        Some(other) => SortKey::Text(other.display()),
+    }
+}
+
+fn compare_sort_keys(left: &SortKey, right: &SortKey) -> Ordering {
+    match (left, right) {
+        (SortKey::Null, SortKey::Null) => Ordering::Equal,
+        (SortKey::Null, _) => Ordering::Greater,
+        (_, SortKey::Null) => Ordering::Less,
+        (SortKey::Boolean(a), SortKey::Boolean(b)) => a.cmp(b),
+        (SortKey::Integer(a), SortKey::Integer(b)) => a.cmp(b),
+        (SortKey::Text(a), SortKey::Text(b)) => a.cmp(b),
+        (
+            SortKey::Integer(_) | SortKey::Decimal { .. },
+            SortKey::Integer(_) | SortKey::Decimal { .. },
+        ) => number_value(left)
+            .total_cmp(&number_value(right))
+            .then_with(|| number_text(left).cmp(&number_text(right))),
+        _ => sort_rank(left).cmp(&sort_rank(right)),
+    }
+}
+
+fn sort_rank(key: &SortKey) -> u8 {
+    match key {
+        SortKey::Boolean(_) => 0,
+        SortKey::Integer(_) | SortKey::Decimal { .. } => 1,
+        SortKey::Text(_) => 2,
+        SortKey::Null => 3,
+    }
+}
+
+fn number_value(key: &SortKey) -> f64 {
+    match key {
+        SortKey::Integer(value) => *value as f64,
+        SortKey::Decimal { value, .. } => *value,
+        _ => f64::NAN,
+    }
+}
+
+fn number_text(key: &SortKey) -> String {
+    match key {
+        SortKey::Integer(value) => value.to_string(),
+        SortKey::Decimal { text, .. } => text.clone(),
+        _ => String::new(),
+    }
+}
+
+/// A double-quoted identifier. Only embedded double quotes need escaping.
+fn quote_identifier(name: &str) -> String {
+    format!("\"{}\"", escape_sql_identifier(name))
+}
+
+/// A single-quoted text literal. Only quotes are escaped: backslashes are literal under
+/// standard_conforming_strings, the server default.
+fn quote_text(text: &str) -> String {
+    format!("'{}'", text.replace('\'', "''"))
+}
+
+/// The literal for a cell in generated SQL. Unsupported types become a bare NULL, never the
+/// server-supplied type name, which could otherwise break out of a comment.
+fn cell_to_sql_literal(cell: &CellValue) -> String {
+    match cell {
+        CellValue::Null | CellValue::Unsupported { .. } => "NULL".to_string(),
+        CellValue::Boolean(value) => value.to_string(),
+        CellValue::Integer(value) => value.to_string(),
+        CellValue::Float(value) => float_literal(*value),
+        CellValue::Numeric(text) => numeric_literal(text),
+        CellValue::Bytes(bytes) => {
+            let hex: String = bytes.iter().map(|byte| format!("{byte:02x}")).collect();
+            format!("'\\x{hex}'::bytea")
+        }
+        CellValue::Json(text) => format!("{}::jsonb", quote_text(text)),
+        CellValue::Array(items) => quote_text(&array_literal(items)),
+        CellValue::Text(text)
+        | CellValue::Timestamp(text)
+        | CellValue::Date(text)
+        | CellValue::Time(text)
+        | CellValue::Uuid(text)
+        | CellValue::Interval(text) => quote_text(text),
+    }
+}
+
+/// Non-finite floats have no bare SQL spelling, so they are quoted with PostgreSQL's names.
+fn float_literal(value: f64) -> String {
+    if value.is_nan() {
+        "'NaN'".to_string()
+    } else if value.is_infinite() {
+        if value.is_sign_positive() {
+            "'Infinity'".to_string()
+        } else {
+            "'-Infinity'".to_string()
+        }
+    } else {
+        value.to_string()
+    }
+}
+
+/// Only plain decimals go unquoted. Anything else (NaN, Infinity, exponents) is quoted so the
+/// server parses it as a string literal rather than a column reference.
+fn numeric_literal(text: &str) -> String {
+    if is_plain_decimal(text) {
+        text.to_string()
+    } else {
+        quote_text(text)
+    }
+}
+
+fn is_plain_decimal(text: &str) -> bool {
+    let unsigned = text.strip_prefix('-').unwrap_or(text);
+    let all_digits =
+        |part: &str| !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit());
+    match unsigned.split_once('.') {
+        Some((whole, fraction)) => all_digits(whole) && all_digits(fraction),
+        None => all_digits(unsigned),
+    }
+}
+
+/// A PostgreSQL array literal. Elements are double-quoted with `\` and `"` escaped, and nested
+/// arrays keep their braces. Null and Unsupported elements become the unquoted NULL.
+fn array_literal(items: &[CellValue]) -> String {
+    let elements: Vec<String> = items.iter().map(array_element).collect();
+    format!("{{{}}}", elements.join(","))
+}
+
+fn array_element(cell: &CellValue) -> String {
+    match cell {
+        CellValue::Null | CellValue::Unsupported { .. } => "NULL".to_string(),
+        CellValue::Array(items) => array_literal(items),
+        other => {
+            let escaped = other.display().replace('\\', "\\\\").replace('"', "\\\"");
+            format!("\"{escaped}\"")
+        }
+    }
+}
+
+/// The WHERE condition that identifies `row`. Columns whose values compare unreliably
+/// (Unsupported, Json, Bytes) are skipped. When no column is left, the condition is FALSE so
+/// the statement can never match every row.
+fn row_predicate(columns: &[ColumnMeta], row: &[CellValue]) -> String {
+    let parts: Vec<String> = columns
+        .iter()
+        .zip(row)
+        .filter_map(|(column, cell)| match cell {
+            CellValue::Unsupported { .. } | CellValue::Json(_) | CellValue::Bytes(_) => None,
+            CellValue::Null => Some(format!("{} IS NULL", quote_identifier(&column.name))),
+            value => Some(format!(
+                "{} = {}",
+                quote_identifier(&column.name),
+                cell_to_sql_literal(value)
+            )),
+        })
+        .collect();
+    if parts.is_empty() {
+        "/* no column can identify this row */ FALSE".to_string()
+    } else {
+        parts.join("\n    AND ")
+    }
+}
+
+fn table_name_sql(source_table: Option<&(String, String)>) -> String {
+    source_table
+        .map(|(schema, table)| format!("{}.{}", quote_identifier(schema), quote_identifier(table)))
+        .unwrap_or_else(|| "your_table".to_string())
+}
+
+fn update_row_sql(table_name: &str, columns: &[ColumnMeta], row: &[CellValue]) -> String {
+    let sets: Vec<String> = columns
+        .iter()
+        .zip(row)
+        .map(|(column, cell)| {
+            format!(
+                "    {} = {}",
+                quote_identifier(&column.name),
+                cell_to_sql_literal(cell)
+            )
+        })
+        .collect();
+    format!(
+        "UPDATE {table_name}\nSET\n{}\nWHERE\n    {};",
+        sets.join(",\n"),
+        row_predicate(columns, row)
+    )
+}
+
+fn delete_row_sql(table_name: &str, columns: &[ColumnMeta], row: &[CellValue]) -> String {
+    format!(
+        "DELETE FROM {table_name}\nWHERE\n    {};",
+        row_predicate(columns, row)
+    )
+}
+
 impl Focusable for ResultPanel {
     fn focus_handle(&self, _cx: &App) -> FocusHandle {
         self.focus_handle.clone()
@@ -2610,6 +2807,7 @@ impl Render for ResultPanel {
             // Tab was removed between the empty check and here (shouldn't happen, but be safe)
             return panel.child(self.render_empty(cx));
         };
+        let visible = self.refresh_active_visible_rows();
         let content = match state {
             ResultState::Loading => self.render_loading(cx).into_any_element(),
             ResultState::Error(msg) => self.render_error(&msg, cx).into_any_element(),
@@ -2621,7 +2819,7 @@ impl Render for ResultPanel {
                 rows,
                 duration_ms,
             } => self
-                .render_results(&columns, &rows, duration_ms, cx)
+                .render_results(&columns, &rows, visible, duration_ms, cx)
                 .into_any_element(),
         };
 
