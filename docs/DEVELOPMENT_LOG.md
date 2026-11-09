@@ -141,3 +141,19 @@ PgBlade started as a standalone Rust/GPUI application (pgblade-standalone), then
 - [ ] Graphical query plan visualization (boxes + arrows, not text)
 - [ ] Column resizing in result grid (drag column borders)
 - [ ] PgBlade as a Zed extension (instead of fork, long-term)
+
+## Phase 8: PgBlade IDE — M1 Core execution (2026-11-09) -- COMPLETED
+Spec: `docs/pgblade-ide-spec.md`, plan: `docs/pgblade-plans/m1-core-execution.md`. Branch `pgblade-ide`.
+- [x] Upstream Zed merged (d2a4fb6ded, 2026-11-08; Rust 1.98.1); panel activation priorities made unique
+- [x] Seeded local test database (`script/pgblade-test-db`): schemas, enums, jsonb, arrays, partitions, 200k-row table, `$$` functions, read-only role, second database
+- [x] Correct values: numeric (exact), date/time/timestamp(tz)/interval, inet/cidr/macaddr, enums, arrays, ranges, "char", reg*, xid, pg_lsn, bit — never NULL for non-NULL values
+- [x] Statement splitter (strings, E-strings, dollar quotes, nested comments, BEGIN ATOMIC, CREATE RULE parentheses)
+- [x] Cmd+Enter runs the statement at the cursor or the selection; Ctrl+Cmd+Enter runs the script; SQL files are never rewritten; code files need a selection
+- [x] Separate metadata and user connections; server-side cursor paging (Load more / Load all up to 1M rows); writes and DDL report rows affected; no injected LIMIT
+- [x] Explicit transaction tracking; stacked statements rejected; cancellation-safe user operations; Cancel button + CancelQuery action
+- [x] Output tab for scripts; stop at first error; per-statement timings
+- [x] Confirmation before: production writes, UPDATE/DELETE without WHERE, TRUNCATE, EXPLAIN ANALYZE of writes, multi-statement SQL from code files, CSV import, table actions
+- [x] Fast grid: Arc-backed rows, index-based typed sort/filter
+- [x] Generated SQL: identifiers always quoted, literals safe under any `standard_conforming_strings`, no untrusted text in comments; exact-match WHERE (json text, bytea)
+- [x] Health check via ping with timeouts; admin/catalog queries on the metadata connection with schema filters
+- [x] CSV import: RFC 4180 parser, one atomic multi-row INSERT
