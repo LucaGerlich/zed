@@ -4,6 +4,9 @@ use pgblade_core::error::{ConnectionError, QueryError};
 /// into our domain QueryError type.
 pub fn map_query_error(e: tokio_postgres::Error) -> QueryError {
     if let Some(db_err) = e.as_db_error() {
+        if db_err.code() == &tokio_postgres::error::SqlState::QUERY_CANCELED {
+            return QueryError::Cancelled;
+        }
         QueryError::Postgres {
             code: db_err.code().code().to_string(),
             severity: db_err.severity().to_string(),

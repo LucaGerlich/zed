@@ -2,7 +2,7 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use tokio::runtime::Runtime;
-use tokio_postgres::NoTls;
+use tokio_postgres::{Client, NoTls};
 
 use pgblade_core::connection::{ConnectionProfile, SslMode};
 use pgblade_core::driver::DatabaseDriver;
@@ -14,7 +14,7 @@ use crate::session::PostgresSession;
 /// PostgreSQL driver implementation.
 ///
 /// Holds a reference to the tokio runtime where the background
-/// connection task runs.
+/// connection tasks run. Each session opens a metadata and a user connection.
 #[derive(Clone)]
 pub struct PostgresDriver {
     runtime: Arc<Runtime>,
@@ -47,6 +47,31 @@ impl PostgresDriver {
     }
 }
 
+impl PostgresDriver {
+    /// Open one connection and run its I/O task on the tokio runtime.
+    async fn open_connection(
+        runtime: &Arc<Runtime>,
+        conn_string: String,
+        profile: &ConnectionProfile,
+    ) -> Result<Client, ConnectionError> {
+        let (client, connection) = runtime
+            .spawn(async move { tokio_postgres::connect(&conn_string, NoTls).await })
+            .await
+            .map_err(|e| ConnectionError::Other {
+                message: format!("runtime error: {e}"),
+            })?
+            .map_err(|e| map_connection_error(e, profile))?;
+
+        runtime.spawn(async move {
+            if let Err(e) = connection.await {
+                tracing::error!("postgres connection task error: {e}");
+            }
+        });
+
+        Ok(client)
+    }
+}
+
 #[async_trait]
 impl DatabaseDriver for PostgresDriver {
     async fn connect(
@@ -58,45 +83,29 @@ impl DatabaseDriver for PostgresDriver {
         let read_only = profile.read_only_default;
         let runtime = self.runtime.clone();
 
-        // Connect to Postgres — this must run on the tokio runtime
-        // because it performs TCP I/O.
-        let (client, connection) = runtime
-            .spawn(async move { tokio_postgres::connect(&conn_string, NoTls).await })
-            .await
-            .map_err(|e| ConnectionError::Other {
-                message: format!("runtime error: {e}"),
-            })?
-            .map_err(|e| map_connection_error(e, profile))?;
+        let (metadata, user) = futures::try_join!(
+            Self::open_connection(&runtime, conn_string.clone(), profile),
+            Self::open_connection(&runtime, conn_string, profile),
+        )?;
 
-        // Spawn the background connection task on the tokio runtime.
-        // This task handles all socket I/O for this connection.
-        runtime.spawn(async move {
-            if let Err(e) = connection.await {
-                tracing::error!("postgres connection task error: {e}");
-            }
-        });
-
-        // Get server version
-        let server_version = client
+        let server_version = metadata
             .query_one("SELECT version()", &[])
             .await
             .map(|row| row.get::<_, String>(0))
             .unwrap_or_else(|_| "unknown".to_string());
 
-        // Set read-only mode if profile requires it
         if read_only {
-            client
-                .batch_execute("SET default_transaction_read_only = on")
-                .await
-                .map_err(|e| ConnectionError::Other {
-                    message: format!("failed to set read-only mode: {e}"),
-                })?;
+            for client in [&metadata, &user] {
+                client
+                    .batch_execute("SET SESSION CHARACTERISTICS AS TRANSACTION READ ONLY")
+                    .await
+                    .map_err(|e| ConnectionError::Other {
+                        message: format!("failed to set read-only mode: {e}"),
+                    })?;
+            }
         }
 
-        let cancel_token = client.cancel_token();
-
-        let session =
-            PostgresSession::new(client, cancel_token, runtime, server_version, read_only);
+        let session = PostgresSession::new(metadata, user, runtime, server_version);
 
         Ok(Box::new(session))
     }

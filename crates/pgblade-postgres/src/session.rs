@@ -1,43 +1,286 @@
 use std::pin::pin;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use async_trait::async_trait;
 use futures::StreamExt;
 use tokio::runtime::Runtime;
-use tokio_postgres::{CancelToken, Client, NoTls};
+use tokio::sync::Mutex;
+use tokio_postgres::types::ToSql;
+use tokio_postgres::{CancelToken, Client, NoTls, Statement};
 
+use pgblade_core::classifier::{TransactionEffect, is_cursor_eligible, transaction_effect};
 use pgblade_core::driver::DatabaseSession;
 use pgblade_core::error::QueryError;
-use pgblade_core::result::ResultSet;
+use pgblade_core::result::{CellValue, ExecutionOutcome, ResultSet};
+use pgblade_core::sql_split::leading_keyword;
 
 use crate::error_map::map_query_error;
 use crate::row_convert::{convert_row, extract_columns};
 
 const DEFAULT_PAGE_SIZE: usize = 500;
+const METADATA_MAX_ROWS: usize = DEFAULT_PAGE_SIZE * 10;
+const STREAMED_MAX_ROWS: usize = 10_000;
+const CURSOR_NAME: &str = "pgblade_cursor";
 
-/// A live PostgreSQL session wrapping a tokio-postgres Client.
+type NoParams = Vec<&'static (dyn ToSql + Sync)>;
+
+/// A live PostgreSQL session.
+///
+/// Introspection and `execute` run on the metadata connection so they stay
+/// responsive while the user connection holds a transaction or open cursor.
 pub struct PostgresSession {
-    client: Client,
-    cancel_token: CancelToken,
+    metadata: Client,
+    user: Client,
+    user_cancel_token: CancelToken,
+    user_state: Mutex<UserState>,
+    in_transaction: AtomicBool,
     runtime: Arc<Runtime>,
     server_version: String,
-    _read_only: bool,
+}
+
+#[derive(Default)]
+struct UserState {
+    cursor: Option<OpenCursor>,
+}
+
+struct OpenCursor {
+    /// Whether the `DECLARE` succeeded; a cursor can be recorded before that
+    /// so an interrupted `execute_user` still gets cleaned up by the next call.
+    declared: bool,
+    /// The cursor lives in a transaction this session opened, not the user's.
+    owns_transaction: bool,
+    /// Rows fetched ahead of the page that was returned, so `has_more` is exact.
+    lookahead: Vec<Vec<CellValue>>,
+}
+
+struct CollectedRows {
+    rows: Vec<Vec<CellValue>>,
+    truncated: bool,
 }
 
 impl PostgresSession {
     pub fn new(
-        client: Client,
-        cancel_token: CancelToken,
+        metadata: Client,
+        user: Client,
         runtime: Arc<Runtime>,
         server_version: String,
-        read_only: bool,
     ) -> Self {
+        let user_cancel_token = user.cancel_token();
         Self {
-            client,
-            cancel_token,
+            metadata,
+            user,
+            user_cancel_token,
+            user_state: Mutex::new(UserState::default()),
+            in_transaction: AtomicBool::new(false),
             runtime,
             server_version,
-            _read_only: read_only,
+        }
+    }
+
+    async fn collect_rows(
+        client: &Client,
+        statement: &Statement,
+        max_rows: Option<usize>,
+    ) -> Result<CollectedRows, QueryError> {
+        let no_params: NoParams = Vec::new();
+        let stream = client
+            .query_raw(statement, no_params)
+            .await
+            .map_err(map_query_error)?;
+        let mut stream = pin!(stream);
+
+        let mut rows = Vec::new();
+        let mut truncated = false;
+        while let Some(result) = stream.next().await {
+            let row = result.map_err(map_query_error)?;
+            if max_rows.is_some_and(|max| rows.len() >= max) {
+                truncated = true;
+                continue;
+            }
+            rows.push(convert_row(&row));
+        }
+        Ok(CollectedRows { rows, truncated })
+    }
+
+    async fn batch(&self, sql: &str) -> Result<(), QueryError> {
+        self.user.batch_execute(sql).await.map_err(map_query_error)
+    }
+
+    /// Closes the open cursor and commits the transaction this session opened for it.
+    ///
+    /// With `strict` false, failures are logged instead of returned; used before
+    /// running the next statement, which must not fail because of an old cursor
+    /// (for example when the user's own transaction was aborted).
+    async fn close_cursor_locked(
+        &self,
+        state: &mut UserState,
+        strict: bool,
+    ) -> Result<(), QueryError> {
+        let Some(cursor) = state.cursor.take() else {
+            return Ok(());
+        };
+        let result = self.finish_cursor(&cursor).await;
+        match result {
+            Ok(()) => Ok(()),
+            Err(error) if strict => Err(error),
+            Err(error) => {
+                tracing::warn!(%error, "failed to close result cursor");
+                Ok(())
+            }
+        }
+    }
+
+    async fn finish_cursor(&self, cursor: &OpenCursor) -> Result<(), QueryError> {
+        let result = async {
+            if cursor.declared {
+                self.batch(&format!("CLOSE {CURSOR_NAME}")).await?;
+            }
+            if cursor.owns_transaction {
+                self.batch("COMMIT").await?;
+            }
+            Ok(())
+        }
+        .await;
+        if result.is_err() {
+            self.rollback_owned(cursor).await;
+        }
+        result
+    }
+
+    async fn rollback_owned(&self, cursor: &OpenCursor) {
+        if !cursor.owns_transaction {
+            return;
+        }
+        if let Err(error) = self.batch("ROLLBACK").await {
+            tracing::warn!(%error, "failed to roll back cursor transaction");
+        }
+    }
+
+    /// Drops the cursor after a failure, rolling back a transaction this session opened.
+    async fn abort_cursor(&self, state: &mut UserState) {
+        if let Some(cursor) = state.cursor.take() {
+            self.rollback_owned(&cursor).await;
+        }
+    }
+
+    async fn execute_cursor(
+        &self,
+        state: &mut UserState,
+        sql: &str,
+        page_size: usize,
+    ) -> Result<ExecutionOutcome, QueryError> {
+        let owns_transaction = !self.in_transaction.load(Ordering::SeqCst);
+        if owns_transaction {
+            self.batch("BEGIN").await?;
+        }
+        state.cursor = Some(OpenCursor {
+            declared: false,
+            owns_transaction,
+            lookahead: Vec::new(),
+        });
+
+        let result = self.declare_and_read(state, sql, page_size).await;
+        if result.is_err() {
+            self.abort_cursor(state).await;
+        }
+        result
+    }
+
+    async fn declare_and_read(
+        &self,
+        state: &mut UserState,
+        sql: &str,
+        page_size: usize,
+    ) -> Result<ExecutionOutcome, QueryError> {
+        let statement = sql.trim_end_matches(|c: char| c.is_whitespace() || c == ';');
+        self.batch(&format!(
+            "DECLARE {CURSOR_NAME} NO SCROLL CURSOR FOR {statement}"
+        ))
+        .await?;
+        if let Some(cursor) = state.cursor.as_mut() {
+            cursor.declared = true;
+        }
+        self.read_page(state, page_size).await
+    }
+
+    /// Reads one page from the open cursor, closing the cursor once it is exhausted.
+    async fn read_page(
+        &self,
+        state: &mut UserState,
+        page_size: usize,
+    ) -> Result<ExecutionOutcome, QueryError> {
+        let page_size = page_size.max(1);
+        let Some(cursor) = state.cursor.as_mut() else {
+            return Err(QueryError::Other {
+                message: "no open result cursor".to_string(),
+            });
+        };
+
+        let wanted = page_size + 1 - cursor.lookahead.len().min(page_size);
+        let statement = self
+            .user
+            .prepare(&format!("FETCH FORWARD {wanted} FROM {CURSOR_NAME}"))
+            .await
+            .map_err(map_query_error)?;
+        let columns = extract_columns(statement.columns());
+        let fetched = Self::collect_rows(&self.user, &statement, None).await?;
+
+        let mut rows = std::mem::take(&mut cursor.lookahead);
+        rows.extend(fetched.rows);
+        let has_more = rows.len() > page_size;
+        if has_more {
+            cursor.lookahead = rows.split_off(page_size);
+        } else {
+            self.close_cursor_locked(state, true).await?;
+        }
+
+        Ok(ExecutionOutcome::Rows {
+            columns,
+            rows,
+            has_more,
+            truncated: false,
+        })
+    }
+
+    async fn execute_direct(&self, sql: &str) -> Result<ExecutionOutcome, QueryError> {
+        let statement = self.user.prepare(sql).await.map_err(map_query_error)?;
+
+        if statement.columns().is_empty() {
+            let no_params: NoParams = Vec::new();
+            let affected = self
+                .user
+                .execute_raw(&statement, no_params)
+                .await
+                .map_err(map_query_error)?;
+            let reports_rows = matches!(
+                leading_keyword(sql).as_deref(),
+                Some("INSERT" | "UPDATE" | "DELETE" | "MERGE" | "COPY")
+            );
+            return Ok(ExecutionOutcome::Command {
+                rows_affected: reports_rows.then_some(affected),
+            });
+        }
+
+        let collected = Self::collect_rows(&self.user, &statement, Some(STREAMED_MAX_ROWS)).await?;
+        Ok(ExecutionOutcome::Rows {
+            columns: extract_columns(statement.columns()),
+            rows: collected.rows,
+            has_more: false,
+            truncated: collected.truncated,
+        })
+    }
+
+    fn apply_transaction_effect(&self, effect: TransactionEffect, succeeded: bool) {
+        match effect {
+            TransactionEffect::Begin if succeeded => {
+                self.in_transaction.store(true, Ordering::SeqCst)
+            }
+            TransactionEffect::End => self.in_transaction.store(false, Ordering::SeqCst),
+            TransactionEffect::EndOnSuccess if succeeded => {
+                self.in_transaction.store(false, Ordering::SeqCst)
+            }
+            _ => {}
         }
     }
 }
@@ -46,33 +289,28 @@ impl PostgresSession {
 impl DatabaseSession for PostgresSession {
     async fn execute(&self, sql: &str) -> Result<ResultSet, QueryError> {
         // Prepare the statement to get column metadata
-        let stmt = self.client.prepare(sql).await.map_err(map_query_error)?;
-
+        let stmt = self.metadata.prepare(sql).await.map_err(map_query_error)?;
         let columns = extract_columns(stmt.columns());
 
-        // Execute and stream results
-        let params: Vec<String> = vec![];
-        let param_refs: Vec<&(dyn tokio_postgres::types::ToSql + Sync)> =
-            params.iter().map(|p| p as _).collect();
-
+        let no_params: NoParams = Vec::new();
         let stream = self
-            .client
-            .query_raw(&stmt, param_refs)
+            .metadata
+            .query_raw(&stmt, no_params)
             .await
             .map_err(map_query_error)?;
-
         let mut stream = pin!(stream);
 
-        // Collect rows up to a reasonable limit
-        let max_rows = DEFAULT_PAGE_SIZE * 10; // 5000 rows max for M2
         let mut rows = Vec::new();
-
         while let Some(result) = stream.next().await {
             let row = result.map_err(map_query_error)?;
             rows.push(convert_row(&row));
 
-            if rows.len() >= max_rows {
-                tracing::warn!(max_rows, "result set truncated at {} rows", rows.len());
+            if rows.len() >= METADATA_MAX_ROWS {
+                tracing::warn!(
+                    max_rows = METADATA_MAX_ROWS,
+                    "result set truncated at {} rows",
+                    rows.len()
+                );
                 break;
             }
         }
@@ -86,10 +324,57 @@ impl DatabaseSession for PostgresSession {
         })
     }
 
+    async fn execute_user(
+        &self,
+        sql: &str,
+        page_size: usize,
+    ) -> Result<ExecutionOutcome, QueryError> {
+        let mut state = self.user_state.lock().await;
+        self.close_cursor_locked(&mut state, false).await?;
+
+        if is_cursor_eligible(sql) {
+            return self.execute_cursor(&mut state, sql, page_size).await;
+        }
+
+        let result = self.execute_direct(sql).await;
+        self.apply_transaction_effect(transaction_effect(sql), result.is_ok());
+        result
+    }
+
+    async fn fetch_more(&self, page_size: usize) -> Result<ExecutionOutcome, QueryError> {
+        let mut state = self.user_state.lock().await;
+        let result = self.read_page(&mut state, page_size).await;
+        if result.is_err() {
+            self.abort_cursor(&mut state).await;
+        }
+        result
+    }
+
+    async fn close_cursor(&self) -> Result<(), QueryError> {
+        let mut state = self.user_state.lock().await;
+        self.close_cursor_locked(&mut state, true).await
+    }
+
+    fn in_transaction(&self) -> bool {
+        self.in_transaction.load(Ordering::SeqCst)
+    }
+
+    async fn ping(&self) -> Result<(), QueryError> {
+        self.metadata
+            .simple_query("SELECT 1")
+            .await
+            .map(|_| ())
+            .map_err(map_query_error)
+    }
+
+    fn is_closed(&self) -> bool {
+        self.metadata.is_closed() || self.user.is_closed()
+    }
+
     async fn cancel(&self) -> Result<(), QueryError> {
         // Cancel must run on the tokio runtime because it opens
         // a new TCP connection to send the cancel signal.
-        let token = self.cancel_token.clone();
+        let token = self.user_cancel_token.clone();
         self.runtime
             .spawn(async move { token.cancel_query(NoTls).await })
             .await
@@ -108,14 +393,14 @@ impl DatabaseSession for PostgresSession {
     }
 
     async fn list_schemas(&self) -> Result<Vec<pgblade_core::schema::SchemaInfo>, QueryError> {
-        crate::introspection::fetch_schemas(&self.client).await
+        crate::introspection::fetch_schemas(&self.metadata).await
     }
 
     async fn list_tables(
         &self,
         schema: &str,
     ) -> Result<Vec<pgblade_core::schema::TableInfo>, QueryError> {
-        crate::introspection::fetch_tables(&self.client, schema).await
+        crate::introspection::fetch_tables(&self.metadata, schema).await
     }
 
     async fn list_columns(
@@ -123,7 +408,7 @@ impl DatabaseSession for PostgresSession {
         schema: &str,
         table: &str,
     ) -> Result<Vec<pgblade_core::schema::ColumnInfo>, QueryError> {
-        crate::introspection::fetch_columns(&self.client, schema, table).await
+        crate::introspection::fetch_columns(&self.metadata, schema, table).await
     }
 
     async fn list_constraints(
@@ -131,7 +416,7 @@ impl DatabaseSession for PostgresSession {
         schema: &str,
         table: &str,
     ) -> Result<Vec<pgblade_core::schema::ConstraintInfo>, QueryError> {
-        crate::introspection::fetch_constraints(&self.client, schema, table).await
+        crate::introspection::fetch_constraints(&self.metadata, schema, table).await
     }
 
     async fn list_foreign_keys(
@@ -139,7 +424,7 @@ impl DatabaseSession for PostgresSession {
         schema: &str,
         table: &str,
     ) -> Result<Vec<pgblade_core::schema::ForeignKeyInfo>, QueryError> {
-        crate::introspection::fetch_foreign_keys(&self.client, schema, table).await
+        crate::introspection::fetch_foreign_keys(&self.metadata, schema, table).await
     }
 
     async fn list_indexes(
@@ -147,7 +432,7 @@ impl DatabaseSession for PostgresSession {
         schema: &str,
         table: &str,
     ) -> Result<Vec<pgblade_core::schema::IndexInfo>, QueryError> {
-        crate::introspection::fetch_indexes(&self.client, schema, table).await
+        crate::introspection::fetch_indexes(&self.metadata, schema, table).await
     }
 
     async fn list_triggers(
@@ -155,20 +440,20 @@ impl DatabaseSession for PostgresSession {
         schema: &str,
         table: &str,
     ) -> Result<Vec<pgblade_core::schema::TriggerInfo>, QueryError> {
-        crate::introspection::fetch_triggers(&self.client, schema, table).await
+        crate::introspection::fetch_triggers(&self.metadata, schema, table).await
     }
 
     async fn list_functions(
         &self,
         schema: &str,
     ) -> Result<Vec<pgblade_core::schema::FunctionInfo>, QueryError> {
-        crate::introspection::fetch_functions(&self.client, schema).await
+        crate::introspection::fetch_functions(&self.metadata, schema).await
     }
 
     async fn list_sequences(
         &self,
         schema: &str,
     ) -> Result<Vec<pgblade_core::schema::SequenceInfo>, QueryError> {
-        crate::introspection::fetch_sequences(&self.client, schema).await
+        crate::introspection::fetch_sequences(&self.metadata, schema).await
     }
 }

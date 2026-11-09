@@ -1,7 +1,11 @@
+use sqlparser::ast::{Query, SetExpr, Statement};
 use sqlparser::dialect::PostgreSqlDialect;
+use sqlparser::keywords::Keyword;
 use sqlparser::parser::Parser;
+use sqlparser::tokenizer::{Token, Tokenizer};
 
 use crate::query::QueryClassification;
+use crate::sql_split::leading_keyword;
 
 /// Classifies a SQL statement into a `QueryClassification` category.
 ///
@@ -17,8 +21,6 @@ pub fn classify_sql(sql: &str) -> QueryClassification {
     let Some(statement) = statements.first() else {
         return QueryClassification::Unknown;
     };
-
-    use sqlparser::ast::Statement;
 
     match statement {
         // Read operations
@@ -58,6 +60,110 @@ pub fn classify_sql(sql: &str) -> QueryClassification {
         // Everything else
         _ => QueryClassification::Unknown,
     }
+}
+
+/// Effect of a statement on the session's explicit transaction state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TransactionEffect {
+    None,
+    /// Opens a transaction block once the statement succeeds.
+    Begin,
+    /// Leaves the transaction block even when the statement fails
+    /// (a failed `COMMIT` rolls back).
+    End,
+    /// Leaves the transaction block only when the statement succeeds.
+    EndOnSuccess,
+}
+
+pub fn transaction_effect(sql: &str) -> TransactionEffect {
+    let words = leading_words(sql, 3);
+    let word = |index: usize| words.get(index).map(String::as_str);
+    match word(0) {
+        Some("BEGIN" | "START") => TransactionEffect::Begin,
+        Some("COMMIT" | "END" | "ABORT" | "ROLLBACK") => match word(1) {
+            Some("TO" | "PREPARED") => TransactionEffect::None,
+            Some("AND") if word(2) != Some("NO") => TransactionEffect::None,
+            _ => TransactionEffect::End,
+        },
+        Some("PREPARE") if word(1) == Some("TRANSACTION") => TransactionEffect::EndOnSuccess,
+        _ => TransactionEffect::None,
+    }
+}
+
+/// Whether the statement can be wrapped in `DECLARE ... CURSOR FOR` so its
+/// result can be paged from the server.
+pub fn is_cursor_eligible(sql: &str) -> bool {
+    match leading_keyword(sql).as_deref() {
+        Some("SELECT" | "VALUES" | "TABLE") => !has_top_level_into(sql),
+        Some("WITH") => with_query_is_cursor_eligible(sql),
+        _ => false,
+    }
+}
+
+fn has_top_level_into(sql: &str) -> bool {
+    let dialect = PostgreSqlDialect {};
+    let Ok(tokens) = Tokenizer::new(&dialect, sql).tokenize() else {
+        return true;
+    };
+    let mut depth = 0usize;
+    for token in tokens {
+        match token {
+            Token::LParen => depth += 1,
+            Token::RParen => depth = depth.saturating_sub(1),
+            Token::Word(word) if depth == 0 && word.keyword == Keyword::INTO => return true,
+            _ => {}
+        }
+    }
+    false
+}
+
+fn with_query_is_cursor_eligible(sql: &str) -> bool {
+    let dialect = PostgreSqlDialect {};
+    match Parser::parse_sql(&dialect, sql) {
+        Ok(statements) => match statements.as_slice() {
+            [Statement::Query(query)] => query_is_cursor_eligible(query),
+            _ => false,
+        },
+        Err(_) => false,
+    }
+}
+
+fn query_is_cursor_eligible(query: &Query) -> bool {
+    let ctes_eligible = query.with.as_ref().is_none_or(|with| {
+        with.cte_tables
+            .iter()
+            .all(|cte| query_is_cursor_eligible(&cte.query))
+    });
+    ctes_eligible && set_expr_is_cursor_eligible(&query.body)
+}
+
+fn set_expr_is_cursor_eligible(body: &SetExpr) -> bool {
+    match body {
+        SetExpr::Select(select) => select.into.is_none(),
+        SetExpr::Query(query) => query_is_cursor_eligible(query),
+        SetExpr::SetOperation { left, right, .. } => {
+            set_expr_is_cursor_eligible(left) && set_expr_is_cursor_eligible(right)
+        }
+        SetExpr::Values(_) | SetExpr::Table(_) => true,
+        _ => false,
+    }
+}
+
+/// Up to `count` uppercased leading words, skipping whitespace and comments.
+fn leading_words(sql: &str, count: usize) -> Vec<String> {
+    let dialect = PostgreSqlDialect {};
+    let Ok(tokens) = Tokenizer::new(&dialect, sql).tokenize() else {
+        return Vec::new();
+    };
+    tokens
+        .into_iter()
+        .filter(|token| !matches!(token, Token::Whitespace(_)))
+        .map_while(|token| match token {
+            Token::Word(word) => Some(word.value.to_ascii_uppercase()),
+            _ => None,
+        })
+        .take(count)
+        .collect()
 }
 
 #[cfg(test)]
@@ -160,5 +266,58 @@ mod tests {
     #[test]
     fn classifies_empty_string_as_unknown() {
         assert_eq!(classify_sql(""), QueryClassification::Unknown);
+    }
+
+    #[test]
+    fn cursor_eligibility() {
+        assert!(is_cursor_eligible("SELECT 1"));
+        assert!(is_cursor_eligible("  -- c\n (select 1) union (select 2)"));
+        assert!(is_cursor_eligible("VALUES (1), (2)"));
+        assert!(is_cursor_eligible("TABLE users"));
+        assert!(is_cursor_eligible(
+            "WITH x AS (SELECT 1 AS a) SELECT * FROM x"
+        ));
+        assert!(!is_cursor_eligible("SELECT * INTO newtable FROM t"));
+        assert!(!is_cursor_eligible("UPDATE t SET a = 1 RETURNING a"));
+        assert!(!is_cursor_eligible("SHOW server_version"));
+        assert!(!is_cursor_eligible("EXPLAIN SELECT 1"));
+        assert!(!is_cursor_eligible(
+            "WITH d AS (DELETE FROM t RETURNING *) SELECT * FROM d"
+        ));
+        assert!(!is_cursor_eligible(
+            "WITH i AS (INSERT INTO t VALUES (1) RETURNING *) SELECT * FROM i"
+        ));
+        assert!(!is_cursor_eligible(
+            "WITH x AS (SELECT 1) INSERT INTO t SELECT * FROM x"
+        ));
+        assert!(!is_cursor_eligible(
+            "WITH x AS (SELECT 1) SELECT * INTO n FROM x"
+        ));
+    }
+
+    #[test]
+    fn transaction_effects() {
+        use TransactionEffect::*;
+        assert_eq!(transaction_effect("BEGIN"), Begin);
+        assert_eq!(
+            transaction_effect("begin isolation level serializable"),
+            Begin
+        );
+        assert_eq!(transaction_effect("/* c */ START TRANSACTION"), Begin);
+        assert_eq!(transaction_effect("COMMIT"), End);
+        assert_eq!(transaction_effect("END"), End);
+        assert_eq!(transaction_effect("ROLLBACK"), End);
+        assert_eq!(transaction_effect("ABORT"), End);
+        assert_eq!(transaction_effect("ROLLBACK WORK"), End);
+        assert_eq!(transaction_effect("ROLLBACK TO SAVEPOINT a"), None);
+        assert_eq!(transaction_effect("ROLLBACK TO a"), None);
+        assert_eq!(transaction_effect("COMMIT PREPARED 'x'"), None);
+        assert_eq!(transaction_effect("ROLLBACK PREPARED 'x'"), None);
+        assert_eq!(transaction_effect("COMMIT AND CHAIN"), None);
+        assert_eq!(transaction_effect("COMMIT AND NO CHAIN"), End);
+        assert_eq!(transaction_effect("PREPARE TRANSACTION 'x'"), EndOnSuccess);
+        assert_eq!(transaction_effect("PREPARE stmt AS SELECT 1"), None);
+        assert_eq!(transaction_effect("SELECT 1"), None);
+        assert_eq!(transaction_effect(""), None);
     }
 }

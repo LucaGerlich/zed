@@ -77,3 +77,19 @@ pub struct ResultSet {
     pub rows: Vec<Vec<CellValue>>,
     pub total_rows: u64,
 }
+
+/// Outcome of executing a statement on the user connection.
+#[derive(Debug, Clone)]
+pub enum ExecutionOutcome {
+    Rows {
+        columns: Vec<ColumnMeta>,
+        rows: Vec<Vec<CellValue>>,
+        /// More rows can be fetched with `fetch_more`.
+        has_more: bool,
+        /// Rows were dropped because a non-cursor statement exceeded the cap.
+        truncated: bool,
+    },
+    Command {
+        rows_affected: Option<u64>,
+    },
+}

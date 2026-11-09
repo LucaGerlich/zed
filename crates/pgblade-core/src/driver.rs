@@ -2,7 +2,7 @@ use async_trait::async_trait;
 
 use crate::connection::ConnectionProfile;
 use crate::error::{ConnectionError, QueryError};
-use crate::result::ResultSet;
+use crate::result::{ExecutionOutcome, ResultSet};
 use crate::schema::{
     ColumnInfo, ConstraintInfo, ForeignKeyInfo, FunctionInfo, IndexInfo, SchemaInfo, SequenceInfo,
     TableInfo, TriggerInfo,
@@ -30,10 +30,34 @@ pub trait DatabaseDriver: Send + Sync + 'static {
 /// Dropping the session closes the underlying connection.
 #[async_trait]
 pub trait DatabaseSession: Send + Sync {
-    /// Execute a SQL statement and return the full result set.
+    /// Execute a SQL statement on the metadata connection and return the
+    /// result set (capped at 5,000 rows).
     async fn execute(&self, sql: &str) -> Result<ResultSet, QueryError>;
 
-    /// Cancel any currently running query on this session.
+    /// Execute a user statement on the user connection. Plain queries are
+    /// paged through a server-side cursor; use `fetch_more` for further pages.
+    async fn execute_user(
+        &self,
+        sql: &str,
+        page_size: usize,
+    ) -> Result<ExecutionOutcome, QueryError>;
+
+    /// Fetch the next page of the open result cursor.
+    async fn fetch_more(&self, page_size: usize) -> Result<ExecutionOutcome, QueryError>;
+
+    /// Close the open result cursor, if any.
+    async fn close_cursor(&self) -> Result<(), QueryError>;
+
+    /// Whether the user connection is inside an explicit transaction.
+    fn in_transaction(&self) -> bool;
+
+    /// Check that the metadata connection responds.
+    async fn ping(&self) -> Result<(), QueryError>;
+
+    /// Whether either underlying connection has closed.
+    fn is_closed(&self) -> bool;
+
+    /// Cancel the query currently running on the user connection.
     async fn cancel(&self) -> Result<(), QueryError>;
 
     /// The server version string (e.g., "PostgreSQL 16.2").
