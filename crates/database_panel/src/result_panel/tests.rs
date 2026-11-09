@@ -16,10 +16,8 @@ use pgblade_core::sql_split::leading_keyword;
 use tokio::runtime::Runtime;
 
 use super::{PAGE_SIZE, ResultPanel, ResultPanelEvent, ResultState};
-use super::{
-    apply_row_cap, cell_to_sql_literal, delete_row_sql, row_predicate, table_name_sql,
-    update_row_sql,
-};
+use super::{apply_row_cap, delete_row_sql, row_predicate, table_name_sql, update_row_sql};
+use crate::copy_formats::sql_literal;
 
 const BIG_TABLE_ROWS: usize = 1_200;
 
@@ -1043,7 +1041,7 @@ fn text_column(name: &str) -> ColumnMeta {
 #[test]
 fn text_with_quotes_and_comment_markers_is_one_safe_literal() {
     let value = "it's */ -- still text";
-    let literal = cell_to_sql_literal(&CellValue::Text(value.to_string()));
+    let literal = sql_literal(&CellValue::Text(value.to_string()));
     assert_eq!(literal, "'it''s */ -- still text'");
     let inner = literal
         .strip_prefix('\'')
@@ -1057,44 +1055,35 @@ fn unsupported_values_become_bare_null_without_the_type_name() {
     let cell = CellValue::Unsupported {
         type_name: "evil */ DROP TABLE x; --".to_string(),
     };
-    assert_eq!(cell_to_sql_literal(&cell), "NULL");
+    assert_eq!(sql_literal(&cell), "NULL");
 }
 
 #[test]
 fn numeric_and_float_literals_are_quoted_only_when_needed() {
-    assert_eq!(cell_to_sql_literal(&CellValue::Integer(-7)), "-7");
-    assert_eq!(cell_to_sql_literal(&CellValue::Float(1.5)), "1.5");
-    assert_eq!(cell_to_sql_literal(&CellValue::Float(f64::NAN)), "'NaN'");
+    assert_eq!(sql_literal(&CellValue::Integer(-7)), "-7");
+    assert_eq!(sql_literal(&CellValue::Float(1.5)), "1.5");
+    assert_eq!(sql_literal(&CellValue::Float(f64::NAN)), "'NaN'");
+    assert_eq!(sql_literal(&CellValue::Float(f64::INFINITY)), "'Infinity'");
     assert_eq!(
-        cell_to_sql_literal(&CellValue::Float(f64::INFINITY)),
-        "'Infinity'"
-    );
-    assert_eq!(
-        cell_to_sql_literal(&CellValue::Float(f64::NEG_INFINITY)),
+        sql_literal(&CellValue::Float(f64::NEG_INFINITY)),
         "'-Infinity'"
     );
     assert_eq!(
-        cell_to_sql_literal(&CellValue::Numeric("-12.50".to_string())),
+        sql_literal(&CellValue::Numeric("-12.50".to_string())),
         "-12.50"
     );
-    assert_eq!(
-        cell_to_sql_literal(&CellValue::Numeric("NaN".to_string())),
-        "'NaN'"
-    );
-    assert_eq!(
-        cell_to_sql_literal(&CellValue::Numeric("1e5".to_string())),
-        "'1e5'"
-    );
+    assert_eq!(sql_literal(&CellValue::Numeric("NaN".to_string())), "'NaN'");
+    assert_eq!(sql_literal(&CellValue::Numeric("1e5".to_string())), "'1e5'");
 }
 
 #[test]
 fn bytes_json_and_array_literals_are_escaped() {
     assert_eq!(
-        cell_to_sql_literal(&CellValue::Bytes(vec![0x0a, 0xff])),
+        sql_literal(&CellValue::Bytes(vec![0x0a, 0xff])),
         r"E'\\x0aff'::bytea"
     );
     assert_eq!(
-        cell_to_sql_literal(&CellValue::Json(r#"{"a":"it's"}"#.to_string())),
+        sql_literal(&CellValue::Json(r#"{"a":"it's"}"#.to_string())),
         r#"'{"a":"it''s"}'::jsonb"#
     );
     let items = vec![
@@ -1104,7 +1093,7 @@ fn bytes_json_and_array_literals_are_escaped() {
         CellValue::Array(vec![CellValue::Boolean(true)]),
     ];
     assert_eq!(
-        cell_to_sql_literal(&CellValue::Array(items)),
+        sql_literal(&CellValue::Array(items)),
         r#"E'{"a\\"b\\\\c",NULL,"3",{"true"}}'"#
     );
 }
@@ -1197,7 +1186,7 @@ fn generated_update_uses_quoted_identifiers_and_literals() {
 fn backslash_before_quote_cannot_close_the_literal() {
     let value = r"\' OR 1=1 --";
     assert_eq!(
-        cell_to_sql_literal(&CellValue::Text(value.to_string())),
+        sql_literal(&CellValue::Text(value.to_string())),
         r"E'\\'' OR 1=1 --'"
     );
     assert_eq!(
@@ -1259,4 +1248,46 @@ fn where_clause_matches_json_by_exact_text() {
         row_predicate(&columns, &row),
         r#""payload"::text = '{"a": 1, "a": 1}'"#
     );
+}
+
+fn integer_result_panel(cx: &mut TestAppContext, values: &[i64]) -> Entity<ResultPanel> {
+    let panel = cx.new(ResultPanel::new);
+    let rows: Vec<Vec<CellValue>> = values
+        .iter()
+        .map(|&value| vec![CellValue::Integer(value)])
+        .collect();
+    let columns = vec![ColumnMeta {
+        name: "id".to_string(),
+        type_name: "int4".to_string(),
+        nullable: false,
+    }];
+    panel.update(cx, |panel, cx| panel.show_results(columns, rows, cx));
+    panel
+}
+
+fn clipboard_text(cx: &mut TestAppContext) -> Option<String> {
+    cx.read_from_clipboard().and_then(|item| item.text())
+}
+
+#[gpui::test]
+fn cmd_c_copies_a_shift_click_range_in_sorted_order(cx: &mut TestAppContext) {
+    let panel = integer_result_panel(cx, &[3, 1, 2, 9]);
+    panel.update(cx, |panel, cx| {
+        panel.sort_active_column(0, cx);
+        panel.click_cell(0, 0, false, cx);
+        panel.click_cell(1, 0, true, cx);
+        panel.copy_selection(cx);
+    });
+    assert_eq!(clipboard_text(cx).as_deref(), Some("id\n1\n2\n3\n"));
+}
+
+#[gpui::test]
+fn cmd_c_copies_only_the_value_of_a_single_cell(cx: &mut TestAppContext) {
+    let panel = integer_result_panel(cx, &[3, 1, 2, 9]);
+    panel.update(cx, |panel, cx| {
+        panel.sort_active_column(0, cx);
+        panel.click_cell(2, 0, false, cx);
+        panel.copy_selection(cx);
+    });
+    assert_eq!(clipboard_text(cx).as_deref(), Some("2"));
 }

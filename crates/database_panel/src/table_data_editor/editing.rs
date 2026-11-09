@@ -4,10 +4,13 @@
 use std::collections::HashMap;
 
 use editor::Editor;
-use gpui::{AppContext, Context, Entity, Focusable, Window};
+use gpui::{AppContext, ClipboardItem, Context, Entity, Focusable, Window};
 
 use pgblade_core::data_edit::{CellEdit, CellTarget, DataEditError, TableRef, seed_text};
 use pgblade_core::result::CellValue;
+
+use crate::copy_formats::CopyFormat;
+use crate::data_grid::{CellClick, CellMenuAction};
 
 use super::TableDataEditor;
 use super::pending::{key_for_row, key_text, needs_viewer, new_pending, primary_key_positions};
@@ -224,18 +227,89 @@ impl TableDataEditor {
         cx.notify();
     }
 
+    /// A shift-click extends the grid selection without moving the editing target. Any other
+    /// click selects the cell and focuses the grid, and a double click starts an edit.
     pub(super) fn cell_clicked(
         &mut self,
         row_index: usize,
         column: usize,
-        double_click: bool,
+        click: CellClick,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.select_cell(row_index, column, cx);
         window.focus(&self.grid_focus, cx);
-        if double_click {
+        if click.shift {
+            if let Some(grid) = self.grid.as_mut() {
+                grid.extend_selection(row_index, column, "");
+            }
+            cx.notify();
+            return;
+        }
+        self.select_cell(row_index, column, cx);
+        if click.double {
             self.begin_inline_edit(window, cx);
+        }
+    }
+
+    /// Cmd+C. Copies the loaded values of the selected rows, or of a single selected cell.
+    /// Pending edits are not copied, and an open inline edit keeps its own copy.
+    pub(super) fn copy_selection(&self, cx: &mut Context<Self>) {
+        if self.inline_edit.is_some() {
+            return;
+        }
+        let Some(grid) = self.grid.as_ref() else {
+            return;
+        };
+        if let Some(text) = grid.copy_selection_text("", self.base_row_count) {
+            cx.write_to_clipboard(ClipboardItem::new_string(text));
+        }
+    }
+
+    /// "Copy as" over the loaded values. Without a selection it covers every loaded row.
+    pub(super) fn copy_as(
+        &self,
+        format: CopyFormat,
+        column: Option<usize>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(grid) = self.grid.as_ref() else {
+            return;
+        };
+        let source_table = (self.target.schema.clone(), self.target.table.clone());
+        if let Some(text) =
+            grid.copy_as_text(format, column, "", Some(&source_table), self.base_row_count)
+        {
+            cx.write_to_clipboard(ClipboardItem::new_string(text));
+        }
+    }
+
+    /// A context-menu choice on a cell. A cell outside the selection becomes the selection, and
+    /// viewing always targets the clicked cell.
+    pub(super) fn cell_menu_action(
+        &mut self,
+        row_index: usize,
+        column: usize,
+        action: CellMenuAction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let keeps_selection = action != CellMenuAction::ViewValue
+            && self
+                .grid
+                .as_ref()
+                .is_some_and(|grid| grid.is_row_selected(row_index, ""));
+        if !keeps_selection {
+            self.select_cell(row_index, column, cx);
+        }
+        match action {
+            CellMenuAction::Copy => self.copy_selection(cx),
+            CellMenuAction::CopyAs(format) => self.copy_as(format, Some(column), cx),
+            CellMenuAction::ViewValue => {
+                if let Err(message) = self.open_cell_viewer(window, cx) {
+                    self.edit_message = Some(message);
+                    cx.notify();
+                }
+            }
         }
     }
 

@@ -313,3 +313,91 @@ fn selected_cell_follows_its_row_through_sorting() {
         Some(CellValue::Integer(3))
     ));
 }
+
+fn id_grid(values: &[i64]) -> DataGrid {
+    let rows = values
+        .iter()
+        .map(|&value| vec![CellValue::Integer(value)])
+        .collect();
+    let mut grid = DataGrid::new(vec![integer_column("id")], rows);
+    grid.toggle_sort(0);
+    grid
+}
+
+#[test]
+fn shift_click_range_copies_the_visible_order_of_a_sorted_grid() {
+    let mut grid = id_grid(&[3, 1, 2, 9]);
+    grid.select_cell(0, 0);
+    grid.extend_selection(1, 0, "");
+    assert_eq!(
+        grid.copy_selection_text("", 4).as_deref(),
+        Some("id\n1\n2\n3\n")
+    );
+}
+
+#[test]
+fn a_single_selected_cell_copies_only_its_value() {
+    let mut grid = id_grid(&[3, 1, 2, 9]);
+    grid.select_cell(2, 0);
+    assert_eq!(grid.copy_selection_text("", 4).as_deref(), Some("2"));
+}
+
+#[test]
+fn copy_as_on_a_single_cell_covers_its_whole_row() {
+    let rows = vec![
+        vec![CellValue::Integer(1), CellValue::Text("a".to_string())],
+        vec![CellValue::Integer(2), CellValue::Text("b".to_string())],
+    ];
+    let mut grid = DataGrid::new(vec![integer_column("id"), text_column("name")], rows);
+    grid.select_cell(1, 1);
+    assert_eq!(
+        grid.copy_as_text(CopyFormat::Csv, None, "", None, 2)
+            .as_deref(),
+        Some("id,name\r\n2,b\r\n")
+    );
+}
+
+#[test]
+fn nothing_selected_copies_nothing_but_copy_as_covers_every_visible_row() {
+    let grid = id_grid(&[3, 1, 2]);
+    assert_eq!(grid.copy_selection_text("", 3), None);
+    assert_eq!(
+        grid.copy_as_text(CopyFormat::Tsv, None, "", None, 3)
+            .as_deref(),
+        Some("id\n1\n2\n3\n")
+    );
+}
+
+#[test]
+fn extending_skips_rows_hidden_by_the_filter_and_restarts_from_a_hidden_anchor() {
+    let rows = vec![
+        vec![CellValue::Text("alpha".to_string())],
+        vec![CellValue::Text("beta".to_string())],
+        vec![CellValue::Text("alpha two".to_string())],
+    ];
+    let mut grid = DataGrid::new(vec![text_column("name")], rows);
+    grid.select_cell(0, 0);
+    grid.extend_selection(2, 0, "alpha");
+    assert_eq!(
+        grid.copy_scope("alpha", 3),
+        Some(CopyScope::Rows(vec![0, 2]))
+    );
+    grid.extend_selection(1, 0, "beta");
+    assert_eq!(
+        grid.copy_scope("beta", 3),
+        Some(CopyScope::Cell { row: 1, column: 0 })
+    );
+}
+
+#[test]
+fn rows_past_the_loaded_count_are_not_copied() {
+    let mut grid = id_grid(&[1, 2, 3]);
+    grid.select_cell(0, 0);
+    grid.extend_selection(2, 0, "");
+    assert_eq!(
+        grid.copy_selection_text("", 2).as_deref(),
+        Some("id\n1\n2\n")
+    );
+    assert_eq!(grid.copy_selection_text("", 1).as_deref(), Some("1"));
+    assert_eq!(grid.copy_selection_text("", 0), None);
+}

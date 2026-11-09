@@ -1,6 +1,7 @@
 use super::*;
 
 use crate::cell_viewer::{CellViewer, ViewerWrite, focused_cell_request};
+use crate::data_grid::CellClick;
 
 #[gpui::test]
 async fn editing_a_cell_and_saving_sends_the_update(cx: &mut TestAppContext) {
@@ -415,7 +416,7 @@ async fn a_click_on_a_cell_without_a_key_opens_the_full_value_read_only(cx: &mut
     let (editor, cx) =
         loaded_editor(cx, session.clone(), &keyless_tree(), Environment::Local).await;
     editor.update_in(cx, |editor, window, cx| {
-        editor.cell_clicked(0, 1, false, window, cx);
+        editor.cell_clicked(0, 1, CellClick::default(), window, cx);
         let request = editor
             .cell_viewer_request(window, cx)
             .expect("a read-only request for the clicked cell");
@@ -453,7 +454,7 @@ async fn view_cell_on_a_table_without_a_key_opens_the_read_only_viewer(cx: &mut 
                 .next()
                 .expect("an open data editor");
             editor.update(cx, |editor, cx| {
-                editor.cell_clicked(0, 1, false, window, cx)
+                editor.cell_clicked(0, 1, CellClick::default(), window, cx)
             });
             let request = focused_cell_request(workspace, window, cx)
                 .expect("a read-only request for the clicked cell");

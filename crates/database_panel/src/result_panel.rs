@@ -13,11 +13,15 @@ use workspace::Workspace;
 use workspace::dock::{DockPosition, Panel, PanelEvent};
 
 use crate::cell_viewer::{CellViewerRequest, grid_cell_request};
-use crate::connection_panel::{escape_sql_identifier, sql_string_literal};
+use crate::copy_formats::{CopyFormat, sql_literal};
 use crate::data_grid::{
-    CellCallback, DataGrid, GridCallback, SortSpec, TableOptions, render_table,
+    CellCallback, CellClick, CellMenuAction, CellMenuCallback, DataGrid, GridCallback, SortSpec,
+    TableOptions, copy_as_popover, render_table,
 };
-use crate::{PERFORMANCE_ITERATIONS, PERFORMANCE_PAGE_SIZE, PerformanceSample, performance_report};
+use crate::{
+    CopySelection, PERFORMANCE_ITERATIONS, PERFORMANCE_PAGE_SIZE, PerformanceSample, ViewCell,
+    performance_report,
+};
 use pgblade_core::classifier::classify_sql;
 use pgblade_core::driver::DatabaseSession;
 use pgblade_core::error::QueryError;
@@ -25,6 +29,7 @@ use pgblade_core::query::QueryClassification;
 use pgblade_core::result::{
     CellValue, ColumnMeta, CursorToken, ExecutionOutcome, METADATA_ROW_CAP, ResultSet,
 };
+use pgblade_core::sql_quote::{quote_identifier, string_literal};
 use pgblade_core::sql_split::leading_keyword;
 
 /// Rows requested per round trip for the first page and each "Load more".
@@ -1191,14 +1196,6 @@ impl ResultPanel {
         cx.notify();
     }
 
-    /// Select a cell by its row and column index, for the cell viewer and cell actions.
-    fn select_cell(&mut self, row_index: usize, column_index: usize, cx: &mut Context<Self>) {
-        if let Some(grid) = self.active_grid_mut() {
-            grid.select_cell(row_index, column_index);
-        }
-        cx.notify();
-    }
-
     /// The request for the selected cell of the active result, read from the grid's full values.
     pub(crate) fn cell_viewer_request(&self) -> Result<CellViewerRequest, String> {
         let grid = self
@@ -1302,153 +1299,118 @@ impl ResultPanel {
         }
     }
 
-    /// Columns and the visible (filtered and sorted) rows of the active grid, for copy and export.
+    /// Columns and the visible (filtered and sorted) rows of the active grid, for the UPDATE and
+    /// DELETE generators.
     fn active_visible_grid(&self) -> Option<(&[ColumnMeta], Vec<&Vec<CellValue>>)> {
         let grid = self.active_grid()?;
         Some((grid.columns(), grid.visible_rows(&self.filter_text)))
     }
 
-    /// Build CSV content from columns and rows.
-    fn build_csv(columns: &[ColumnMeta], rows: &[&Vec<CellValue>]) -> String {
-        let mut csv = String::new();
-
-        // Header row
-        let header: Vec<&str> = columns.iter().map(|c| c.name.as_str()).collect();
-        csv.push_str(&header.join(","));
-        csv.push('\n');
-
-        // Data rows
-        for row in rows {
-            let line: Vec<String> = row
-                .iter()
-                .map(|cell| {
-                    let val = cell.display();
-                    if val.contains(',') || val.contains('"') || val.contains('\n') {
-                        format!("\"{}\"", val.replace('"', "\"\""))
-                    } else {
-                        val
-                    }
-                })
-                .collect();
-            csv.push_str(&line.join(","));
-            csv.push('\n');
+    /// Cmd+C: the selected rows as TSV with a header, or the raw value of a single selected cell.
+    pub(crate) fn copy_selection(&self, cx: &mut Context<Self>) {
+        let Some(grid) = self.active_grid() else {
+            return;
+        };
+        if let Some(text) = grid.copy_selection_text(&self.filter_text, grid.row_count()) {
+            cx.write_to_clipboard(ClipboardItem::new_string(text));
         }
-
-        csv
     }
 
-    /// Build JSON content from columns and rows.
-    fn build_json(columns: &[ColumnMeta], rows: &[&Vec<CellValue>]) -> String {
-        let json_rows: Vec<serde_json::Value> = rows
-            .iter()
-            .map(|row| {
-                let mut obj = serde_json::Map::new();
-                for (i, cell) in row.iter().enumerate() {
-                    let key = columns.get(i).map(|c| c.name.as_str()).unwrap_or("?");
-                    let val = match cell {
-                        CellValue::Null => serde_json::Value::Null,
-                        CellValue::Boolean(b) => serde_json::Value::Bool(*b),
-                        CellValue::Integer(n) => serde_json::json!(*n),
-                        CellValue::Float(f) => serde_json::json!(*f),
-                        _ => serde_json::Value::String(cell.display()),
-                    };
-                    obj.insert(key.to_string(), val);
-                }
-                serde_json::Value::Object(obj)
-            })
-            .collect();
-
-        serde_json::to_string_pretty(&json_rows).unwrap_or_default()
-    }
-
-    /// Export the visible rows as CSV to clipboard.
-    fn export_csv(&self, cx: &mut Context<Self>) {
-        let Some((columns, rows)) = self.active_visible_grid() else {
+    /// "Copy as": the selected rows, or every visible row when nothing is selected.
+    fn copy_as(&self, format: CopyFormat, column: Option<usize>, cx: &mut Context<Self>) {
+        let Some(origin) = self.tabs.get(self.active_tab) else {
             return;
         };
-        let csv = Self::build_csv(columns, &rows);
-        cx.write_to_clipboard(ClipboardItem::new_string(csv));
-    }
-
-    /// Export the visible rows as JSON to clipboard.
-    fn export_json(&self, cx: &mut Context<Self>) {
-        let Some((columns, rows)) = self.active_visible_grid() else {
+        let ResultState::Success { grid, .. } = &origin.state else {
             return;
         };
-        let json = Self::build_json(columns, &rows);
-        cx.write_to_clipboard(ClipboardItem::new_string(json));
+        let text = grid.copy_as_text(
+            format,
+            column,
+            &self.filter_text,
+            origin.source_table.as_ref(),
+            grid.row_count(),
+        );
+        if let Some(text) = text {
+            cx.write_to_clipboard(ClipboardItem::new_string(text));
+        }
+    }
+
+    /// A click selects the cell. Shift-click extends the selection from its anchor instead.
+    fn click_cell(
+        &mut self,
+        row_index: usize,
+        column_index: usize,
+        shift: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let filter = self.filter_text.clone();
+        if let Some(grid) = self.active_grid_mut() {
+            if shift {
+                grid.extend_selection(row_index, column_index, &filter);
+            } else {
+                grid.select_cell(row_index, column_index);
+            }
+        }
+        cx.notify();
+    }
+
+    /// A context-menu choice on a cell. A cell outside the selection becomes the selection, so the
+    /// choice applies to it alone. Viewing always targets the clicked cell.
+    fn cell_menu_action(
+        &mut self,
+        row_index: usize,
+        column_index: usize,
+        action: CellMenuAction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let filter = self.filter_text.clone();
+        let keeps_selection = action != CellMenuAction::ViewValue
+            && self
+                .active_grid()
+                .is_some_and(|grid| grid.is_row_selected(row_index, &filter));
+        if !keeps_selection {
+            self.click_cell(row_index, column_index, false, cx);
+        }
+        match action {
+            CellMenuAction::Copy => self.copy_selection(cx),
+            CellMenuAction::CopyAs(format) => self.copy_as(format, Some(column_index), cx),
+            CellMenuAction::ViewValue => window.dispatch_action(ViewCell.boxed_clone(), cx),
+        }
     }
 
     /// Export the visible rows as CSV to a file in ~/Downloads.
     fn export_csv_to_file(&self, _cx: &mut Context<Self>) {
-        let Some((columns, rows)) = self.active_visible_grid() else {
-            return;
-        };
-        let csv = Self::build_csv(columns, &rows);
-        let filename = format!(
-            "pgblade_export_{}.csv",
-            chrono::Utc::now().format("%Y%m%d_%H%M%S")
-        );
-        let path = dirs::download_dir()
-            .unwrap_or_else(|| dirs::home_dir().unwrap_or_default())
-            .join(&filename);
-
-        match std::fs::write(&path, csv) {
-            Ok(_) => {
-                tracing::info!("Exported CSV to {}", path.display());
-            }
-            Err(e) => {
-                tracing::error!("CSV export failed: {e}");
-            }
-        }
+        self.save_visible_rows(CopyFormat::Csv, "csv", "CSV");
     }
 
     /// Export the visible rows as JSON to a file in ~/Downloads.
     fn export_json_to_file(&self, _cx: &mut Context<Self>) {
-        let Some((columns, rows)) = self.active_visible_grid() else {
+        self.save_visible_rows(CopyFormat::Json, "json", "JSON");
+    }
+
+    fn save_visible_rows(&self, format: CopyFormat, extension: &str, label: &str) {
+        let Some(grid) = self.active_grid() else {
             return;
         };
-        let json = Self::build_json(columns, &rows);
+        let content = grid.format_visible(format, &self.filter_text);
         let filename = format!(
-            "pgblade_export_{}.json",
+            "pgblade_export_{}.{extension}",
             chrono::Utc::now().format("%Y%m%d_%H%M%S")
         );
         let path = dirs::download_dir()
             .unwrap_or_else(|| dirs::home_dir().unwrap_or_default())
             .join(&filename);
 
-        match std::fs::write(&path, json) {
+        match std::fs::write(&path, content) {
             Ok(_) => {
-                tracing::info!("Exported JSON to {}", path.display());
+                tracing::info!("Exported {label} to {}", path.display());
             }
-            Err(e) => {
-                tracing::error!("JSON export failed: {e}");
+            Err(error) => {
+                tracing::error!("{label} export failed: {error}");
             }
         }
-    }
-
-    /// Export the visible rows as INSERT statements to clipboard.
-    fn export_insert(&self, cx: &mut Context<Self>) {
-        let Some((columns, rows)) = self.active_visible_grid() else {
-            return;
-        };
-
-        let col_names = columns
-            .iter()
-            .map(|c| quote_identifier(&c.name))
-            .collect::<Vec<_>>()
-            .join(", ");
-
-        let mut sql = String::new();
-        for row in rows {
-            let values: Vec<String> = row.iter().map(cell_to_sql_literal).collect();
-            sql.push_str(&format!(
-                "INSERT INTO your_table ({col_names}) VALUES ({});\n",
-                values.join(", ")
-            ));
-        }
-
-        cx.write_to_clipboard(ClipboardItem::new_string(sql));
     }
 
     /// Export the visible rows as UPDATE statements to clipboard.
@@ -1486,39 +1448,6 @@ impl ResultPanel {
             ));
         }
         cx.write_to_clipboard(ClipboardItem::new_string(sql));
-    }
-
-    /// Copy the visible rows as tab-separated values to the clipboard.
-    fn copy_results_tsv(&self, cx: &mut Context<Self>) {
-        if self.tabs.is_empty() {
-            return;
-        }
-        let Some((columns, rows)) = self.active_visible_grid() else {
-            return;
-        };
-
-        let mut tsv = String::new();
-        // Header
-        tsv.push_str(
-            &columns
-                .iter()
-                .map(|c| c.name.as_str())
-                .collect::<Vec<_>>()
-                .join("\t"),
-        );
-        tsv.push('\n');
-        // Rows
-        for row in rows {
-            tsv.push_str(
-                &row.iter()
-                    .map(|c| c.display())
-                    .collect::<Vec<_>>()
-                    .join("\t"),
-            );
-            tsv.push('\n');
-        }
-
-        cx.write_to_clipboard(ClipboardItem::new_string(tsv));
     }
 
     fn render_tab_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -1978,11 +1907,26 @@ impl ResultPanel {
             Rc::new(
                 move |row_index: usize,
                       column_index: usize,
-                      _double_click: bool,
+                      click: CellClick,
                       _window: &mut Window,
                       cx: &mut App| {
                     this.update(cx, |panel, cx| {
-                        panel.select_cell(row_index, column_index, cx)
+                        panel.click_cell(row_index, column_index, click.shift, cx)
+                    })
+                    .ok();
+                },
+            )
+        };
+        let on_cell_menu: CellMenuCallback = {
+            let this = this.clone();
+            Rc::new(
+                move |row_index: usize,
+                      column_index: usize,
+                      action: CellMenuAction,
+                      window: &mut Window,
+                      cx: &mut App| {
+                    this.update(cx, |panel, cx| {
+                        panel.cell_menu_action(row_index, column_index, action, window, cx)
                     })
                     .ok();
                 },
@@ -2003,6 +1947,7 @@ impl ResultPanel {
                 on_sort,
                 on_select,
                 on_cell_click: Some(on_cell_click),
+                on_cell_menu: Some(on_cell_menu),
             },
             cx,
         );
@@ -2018,6 +1963,16 @@ impl ResultPanel {
                 grid.visible_selection(&self.filter_text),
                 cx,
             ))
+    }
+
+    fn render_copy_as_menu(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        copy_as_popover(
+            "copy-as-menu",
+            cx.entity().downgrade(),
+            |panel, format, cx| {
+                panel.copy_as(format, None, cx);
+            },
+        )
     }
 
     fn render_footer(
@@ -2199,20 +2154,7 @@ impl ResultPanel {
                     .tooltip(Tooltip::text("Clear All Tabs"))
                     .on_click(cx.listener(|this, _, _window, cx| this.clear_all(cx))),
             )
-            .child(
-                Button::new("export-csv", "CSV")
-                    .style(ButtonStyle::Subtle)
-                    .label_size(LabelSize::XSmall)
-                    .tooltip(Tooltip::text("Copy as CSV"))
-                    .on_click(cx.listener(|this, _, _window, cx| this.export_csv(cx))),
-            )
-            .child(
-                Button::new("export-json", "JSON")
-                    .style(ButtonStyle::Subtle)
-                    .label_size(LabelSize::XSmall)
-                    .tooltip(Tooltip::text("Copy as JSON"))
-                    .on_click(cx.listener(|this, _, _window, cx| this.export_json(cx))),
-            )
+            .child(self.render_copy_as_menu(cx))
             .child(
                 Button::new("save-csv", "Save CSV")
                     .style(ButtonStyle::Subtle)
@@ -2226,13 +2168,6 @@ impl ResultPanel {
                     .label_size(LabelSize::XSmall)
                     .tooltip(Tooltip::text("Save JSON to ~/Downloads"))
                     .on_click(cx.listener(|this, _, _window, cx| this.export_json_to_file(cx))),
-            )
-            .child(
-                Button::new("export-insert", "INS")
-                    .style(ButtonStyle::Subtle)
-                    .label_size(LabelSize::XSmall)
-                    .tooltip(Tooltip::text("Copy as INSERT"))
-                    .on_click(cx.listener(|this, _, _window, cx| this.export_insert(cx))),
             )
             .child(
                 Button::new("export-update", "UPD")
@@ -2575,88 +2510,6 @@ pub(crate) fn format_query_error(error: &QueryError) -> String {
     lines.join("\n")
 }
 
-/// A double-quoted identifier. Only embedded double quotes need escaping.
-fn quote_identifier(name: &str) -> String {
-    format!("\"{}\"", escape_sql_identifier(name))
-}
-
-/// The literal for a cell in generated SQL. Unsupported types become a bare NULL, never the
-/// server-supplied type name, which could otherwise break out of a comment.
-fn cell_to_sql_literal(cell: &CellValue) -> String {
-    match cell {
-        CellValue::Null | CellValue::Unsupported { .. } => "NULL".to_string(),
-        CellValue::Boolean(value) => value.to_string(),
-        CellValue::Integer(value) => value.to_string(),
-        CellValue::Float(value) => float_literal(*value),
-        CellValue::Numeric(text) => numeric_literal(text),
-        CellValue::Bytes(bytes) => {
-            let hex: String = bytes.iter().map(|byte| format!("{byte:02x}")).collect();
-            format!(r"E'\\x{hex}'::bytea")
-        }
-        CellValue::Json(text) => format!("{}::jsonb", sql_string_literal(text)),
-        CellValue::Array(items) => sql_string_literal(&array_literal(items)),
-        CellValue::Text(text)
-        | CellValue::Timestamp(text)
-        | CellValue::Date(text)
-        | CellValue::Time(text)
-        | CellValue::Uuid(text)
-        | CellValue::Interval(text) => sql_string_literal(text),
-    }
-}
-
-/// Non-finite floats have no bare SQL spelling, so they are quoted with PostgreSQL's names.
-fn float_literal(value: f64) -> String {
-    if value.is_nan() {
-        "'NaN'".to_string()
-    } else if value.is_infinite() {
-        if value.is_sign_positive() {
-            "'Infinity'".to_string()
-        } else {
-            "'-Infinity'".to_string()
-        }
-    } else {
-        value.to_string()
-    }
-}
-
-/// Only plain decimals go unquoted. Anything else (NaN, Infinity, exponents) is quoted so the
-/// server parses it as a string literal rather than a column reference.
-fn numeric_literal(text: &str) -> String {
-    if is_plain_decimal(text) {
-        text.to_string()
-    } else {
-        sql_string_literal(text)
-    }
-}
-
-fn is_plain_decimal(text: &str) -> bool {
-    let unsigned = text.strip_prefix('-').unwrap_or(text);
-    let all_digits =
-        |part: &str| !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit());
-    match unsigned.split_once('.') {
-        Some((whole, fraction)) => all_digits(whole) && all_digits(fraction),
-        None => all_digits(unsigned),
-    }
-}
-
-/// A PostgreSQL array literal. Elements are double-quoted with `\` and `"` escaped, and nested
-/// arrays keep their braces. Null and Unsupported elements become the unquoted NULL.
-fn array_literal(items: &[CellValue]) -> String {
-    let elements: Vec<String> = items.iter().map(array_element).collect();
-    format!("{{{}}}", elements.join(","))
-}
-
-fn array_element(cell: &CellValue) -> String {
-    match cell {
-        CellValue::Null | CellValue::Unsupported { .. } => "NULL".to_string(),
-        CellValue::Array(items) => array_literal(items),
-        other => {
-            let escaped = other.display().replace('\\', "\\\\").replace('"', "\\\"");
-            format!("\"{escaped}\"")
-        }
-    }
-}
-
 /// The WHERE condition that identifies `row`. Unsupported columns cannot be compared, so they are
 /// skipped and named in a leading comment. json is compared as its exact text: jsonb equality
 /// would also match rows that differ only in whitespace, key order or duplicate keys, so a Delete
@@ -2670,10 +2523,8 @@ fn row_predicate(columns: &[ColumnMeta], row: &[CellValue]) -> String {
         match cell {
             CellValue::Unsupported { .. } => skipped.push(name),
             CellValue::Null => parts.push(format!("{name} IS NULL")),
-            CellValue::Json(text) => {
-                parts.push(format!("{name}::text = {}", sql_string_literal(text)))
-            }
-            value => parts.push(format!("{name} = {}", cell_to_sql_literal(value))),
+            CellValue::Json(text) => parts.push(format!("{name}::text = {}", string_literal(text))),
+            value => parts.push(format!("{name} = {}", sql_literal(value))),
         }
     }
     let condition = if parts.is_empty() {
@@ -2716,7 +2567,7 @@ fn set_clauses(columns: &[ColumnMeta], row: &[CellValue]) -> Vec<String> {
             format!(
                 "    {} = {}",
                 quote_identifier(&column.name),
-                cell_to_sql_literal(cell)
+                sql_literal(cell)
             )
         })
         .collect()
@@ -2760,12 +2611,10 @@ impl Render for ResultPanel {
             .flex()
             .flex_col()
             .overflow_hidden()
+            .on_action(cx.listener(|this, _: &CopySelection, _window, cx| {
+                this.copy_selection(cx);
+            }))
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, _window, cx| {
-                // Cmd+C: copy TSV
-                if event.keystroke.key == "c" && event.keystroke.modifiers.platform {
-                    this.copy_results_tsv(cx);
-                    return;
-                }
                 // Escape: clear filter
                 if event.keystroke.key == "escape" {
                     this.filter_text.clear();

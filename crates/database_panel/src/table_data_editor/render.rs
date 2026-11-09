@@ -7,7 +7,12 @@ use gpui::{App, Context, Entity, EventEmitter, FocusHandle, Focusable, KeyDownEv
 use ui::prelude::*;
 use ui::{Button, ButtonStyle, Label, LabelSize};
 
-use crate::data_grid::{CellCallback, DataGrid, GridCallback, TableOptions, render_table};
+use crate::CopySelection;
+use crate::copy_formats::CopyFormat;
+use crate::data_grid::{
+    CellCallback, CellClick, CellMenuAction, CellMenuCallback, DataGrid, GridCallback,
+    TableOptions, copy_as_popover, render_table,
+};
 
 use super::TableDataEditor;
 use super::pending::off_page_note;
@@ -105,6 +110,13 @@ impl TableDataEditor {
                 action("data-editor-save", "Save", has_pending && idle)
                     .on_click(cx.listener(|this, _, window, cx| this.save(window, cx))),
             )
+            .child(copy_as_popover(
+                "data-editor-copy-as",
+                cx.entity().downgrade(),
+                |editor: &mut TableDataEditor, format: CopyFormat, cx| {
+                    editor.copy_as(format, None, cx);
+                },
+            ))
             .child(div().flex_1())
             .child(
                 Label::new(status)
@@ -185,14 +197,29 @@ impl TableDataEditor {
         let on_cell_click: CellCallback = Rc::new(
             move |row_index: usize,
                   column: usize,
-                  double_click: bool,
+                  click: CellClick,
                   window: &mut Window,
                   cx: &mut App| {
                 let clicked = weak_cells.update(cx, |editor, cx| {
-                    editor.cell_clicked(row_index, column, double_click, window, cx);
+                    editor.cell_clicked(row_index, column, click, window, cx);
                 });
                 if let Err(error) = clicked {
                     tracing::warn!(%error, "table editor closed before a cell click");
+                }
+            },
+        );
+        let weak_menu = cx.entity().downgrade();
+        let on_cell_menu: CellMenuCallback = Rc::new(
+            move |row_index: usize,
+                  column: usize,
+                  action: CellMenuAction,
+                  window: &mut Window,
+                  cx: &mut App| {
+                let chosen = weak_menu.update(cx, |editor, cx| {
+                    editor.cell_menu_action(row_index, column, action, window, cx);
+                });
+                if let Err(error) = chosen {
+                    tracing::warn!(%error, "table editor closed before a cell menu choice");
                 }
             },
         );
@@ -207,6 +234,7 @@ impl TableDataEditor {
                 on_sort,
                 on_select,
                 on_cell_click: Some(on_cell_click),
+                on_cell_menu: Some(on_cell_menu),
             },
             cx,
         )
@@ -267,6 +295,9 @@ impl Render for TableDataEditor {
             .size_full()
             .key_context("PgTableDataEditor")
             .track_focus(&self.focus_handle)
+            .on_action(cx.listener(|this, _: &CopySelection, _window, cx| {
+                this.copy_selection(cx);
+            }))
             .child(self.render_toolbar(cx))
             .when_some(banner, |column, (text, color)| {
                 column.child(

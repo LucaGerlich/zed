@@ -1736,12 +1736,14 @@
     "context": "PgResultGrid",
     "bindings": {
       "enter": "database_panel::ViewCell",
+      "ctrl-c": "database_panel::CopySelection",
     },
   },
   {
     "context": "PgTableDataEditor",
     "bindings": {
       "shift-enter": "database_panel::ViewCell",
+      "ctrl-c": "database_panel::CopySelection",
     },
   },
 ]

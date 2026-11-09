@@ -6,10 +6,16 @@ use std::cmp::Ordering;
 use std::rc::Rc;
 use std::sync::Arc;
 
+mod menus;
+
 use gpui::{AnyElement, App, Entity, FontWeight, SharedString, Window, div};
 use ui::prelude::*;
-use ui::{Label, LabelCommon, LabelSize, Table, TableInteractionState};
+use ui::{Label, LabelCommon, LabelSize, Table, TableInteractionState, right_click_menu};
 
+use crate::copy_formats::{CopyFormat, CopyInput, cell_text, format_rows};
+use menus::build_cell_menu;
+
+pub(crate) use menus::copy_as_popover;
 use pgblade_core::result::{CellValue, ColumnMeta};
 
 /// Longer cell text is cut to this many characters before it is drawn.
@@ -26,13 +32,45 @@ pub(crate) struct CellOverride {
 /// Returns the override for a cell, given its row index in `DataGrid::rows` and its column index.
 pub(crate) type CellOverrides = Rc<dyn Fn(usize, usize) -> Option<CellOverride>>;
 
-/// Invoked from a cell click with the row index, the column index, and whether the click was a
-/// double click. The row click handler does not run for cell clicks.
-pub(crate) type CellCallback = Rc<dyn Fn(usize, usize, bool, &mut Window, &mut App)>;
+/// How a cell was clicked. The row click handler does not run for cell clicks.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct CellClick {
+    pub(crate) double: bool,
+    pub(crate) shift: bool,
+}
+
+/// Invoked from a cell click with the row index and the column index.
+pub(crate) type CellCallback = Rc<dyn Fn(usize, usize, CellClick, &mut Window, &mut App)>;
 
 /// Invoked from a header click with the column index, or from a row click with the row's index
 /// into `rows`.
 pub(crate) type GridCallback = Rc<dyn Fn(usize, &mut Window, &mut App)>;
+
+/// A choice in a cell's context menu, with the cell's row index and column index.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CellMenuAction {
+    Copy,
+    CopyAs(CopyFormat),
+    ViewValue,
+}
+
+pub(crate) type CellMenuCallback = Rc<dyn Fn(usize, usize, CellMenuAction, &mut Window, &mut App)>;
+
+/// What Cmd+C copies: whole rows, or the raw value of one cell.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum CopyScope {
+    Rows(Vec<usize>),
+    Cell { row: usize, column: usize },
+}
+
+/// The selection, as indices into `rows`. `anchor` is where it started and `extent` is the row
+/// it was extended to. `column` is set for a cell selection and None for a row selection.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct GridSelection {
+    anchor: usize,
+    extent: usize,
+    column: Option<usize>,
+}
 
 /// Rows shared behind an `Arc`, plus the view state over them. Cloning shares the rows.
 #[derive(Clone)]
@@ -40,10 +78,8 @@ pub(crate) struct DataGrid {
     columns: Vec<ColumnMeta>,
     rows: Arc<Vec<Vec<CellValue>>>,
     sort: Option<SortSpec>,
-    /// Index into `rows`, so the selection follows its row through sorting and filtering.
-    selected: Option<usize>,
-    /// Set only with a cell selection; a row selection leaves it None.
-    selected_column: Option<usize>,
+    /// Indices into `rows`, so the selection follows its rows through sorting and filtering.
+    selection: Option<GridSelection>,
     visible: Option<VisibleRows>,
 }
 
@@ -61,8 +97,7 @@ impl DataGrid {
             columns,
             rows: Arc::new(rows),
             sort: None,
-            selected: None,
-            selected_column: None,
+            selection: None,
             visible: None,
         }
     }
@@ -93,13 +128,16 @@ impl DataGrid {
         self.sort
     }
 
-    /// The selected row's index into `rows`.
+    /// The selected row's index into `rows`, when exactly one row is selected.
     pub(crate) fn selected(&self) -> Option<usize> {
-        self.selected
+        let selection = self.selection?;
+        (selection.anchor == selection.extent).then_some(selection.anchor)
     }
 
+    /// The cell that started the selection, when the selection is a cell selection.
     pub(crate) fn selected_cell(&self) -> Option<(usize, usize)> {
-        Some((self.selected?, self.selected_column?))
+        let selection = self.selection?;
+        Some((selection.anchor, selection.column?))
     }
 
     pub(crate) fn visible_selected_cell(&self, filter: &str) -> Option<(usize, usize)> {
@@ -110,14 +148,134 @@ impl DataGrid {
     }
 
     pub(crate) fn select_cell(&mut self, row_index: usize, column_index: usize) {
-        self.selected = Some(row_index);
-        self.selected_column = Some(column_index);
+        self.selection = Some(GridSelection {
+            anchor: row_index,
+            extent: row_index,
+            column: Some(column_index),
+        });
     }
 
     /// The selected row's index into `rows` when the row is visible under `filter`, else None.
     pub(crate) fn visible_selection(&self, filter: &str) -> Option<usize> {
-        let row = self.selected?;
+        let row = self.selected()?;
         self.visible_indices(filter).contains(&row).then_some(row)
+    }
+
+    /// Extends the selection from its anchor to `row_index`, over the visible rows between them.
+    /// Without a usable anchor under `filter`, the clicked cell starts a new selection.
+    pub(crate) fn extend_selection(&mut self, row_index: usize, column_index: usize, filter: &str) {
+        let visible = self.refresh_visible_indices(filter);
+        let anchor = self
+            .selection
+            .map(|selection| selection.anchor)
+            .filter(|anchor| visible.contains(anchor));
+        let Some(anchor) = anchor else {
+            self.select_cell(row_index, column_index);
+            return;
+        };
+        let column = self.selection.and_then(|selection| selection.column);
+        self.selection = Some(GridSelection {
+            anchor,
+            extent: row_index,
+            column,
+        });
+    }
+
+    /// The visible span `(first, last)` of positions in `visible` that the selection covers.
+    fn selected_span(&self, visible: &[usize]) -> Option<(usize, usize)> {
+        let selection = self.selection?;
+        let anchor = visible.iter().position(|&row| row == selection.anchor)?;
+        let extent = visible.iter().position(|&row| row == selection.extent)?;
+        Some((anchor.min(extent), anchor.max(extent)))
+    }
+
+    /// The selected rows in visible order, under `filter`.
+    fn selected_rows(&self, filter: &str) -> Vec<usize> {
+        let visible = self.visible_indices(filter);
+        match self.selected_span(&visible) {
+            Some((first, last)) => visible[first..=last].to_vec(),
+            None => Vec::new(),
+        }
+    }
+
+    /// What Cmd+C copies: a range of two or more rows copies those rows, and a single cell copies
+    /// its value. Rows at or past `loaded_rows` are left out, as they have no loaded values.
+    pub(crate) fn copy_scope(&self, filter: &str, loaded_rows: usize) -> Option<CopyScope> {
+        let rows: Vec<usize> = self
+            .selected_rows(filter)
+            .into_iter()
+            .filter(|&row| row < loaded_rows)
+            .collect();
+        match (rows.as_slice(), self.selection.and_then(|s| s.column)) {
+            ([], _) => None,
+            ([row], Some(column)) => Some(CopyScope::Cell { row: *row, column }),
+            _ => Some(CopyScope::Rows(rows)),
+        }
+    }
+
+    /// The text Cmd+C puts on the clipboard for the current selection.
+    pub(crate) fn copy_selection_text(&self, filter: &str, loaded_rows: usize) -> Option<String> {
+        match self.copy_scope(filter, loaded_rows)? {
+            CopyScope::Rows(rows) => Some(self.format_indices(CopyFormat::Tsv, &rows, None, None)),
+            CopyScope::Cell { row, column } => self
+                .rows
+                .get(row)
+                .and_then(|cells| cells.get(column))
+                .map(cell_text),
+        }
+    }
+
+    /// The text a "Copy as" choice puts on the clipboard. Without a selection it covers every
+    /// visible row. `column` matters only for `CopyFormat::SqlInList`.
+    pub(crate) fn copy_as_text(
+        &self,
+        format: CopyFormat,
+        column: Option<usize>,
+        filter: &str,
+        source_table: Option<&(String, String)>,
+        loaded_rows: usize,
+    ) -> Option<String> {
+        let rows: Vec<usize> = match self.selection {
+            Some(_) => self.selected_rows(filter),
+            None => self.visible_indices(filter).to_vec(),
+        }
+        .into_iter()
+        .filter(|&row| row < loaded_rows)
+        .collect();
+        if rows.is_empty() {
+            return None;
+        }
+        Some(self.format_indices(format, &rows, column, source_table))
+    }
+
+    /// Every visible row in `format`, ignoring the selection. Used by the file exports.
+    pub(crate) fn format_visible(&self, format: CopyFormat, filter: &str) -> String {
+        let rows = self.visible_indices(filter);
+        self.format_indices(format, &rows, None, None)
+    }
+
+    fn format_indices(
+        &self,
+        format: CopyFormat,
+        row_indices: &[usize],
+        column: Option<usize>,
+        source_table: Option<&(String, String)>,
+    ) -> String {
+        format_rows(
+            format,
+            &CopyInput {
+                columns: &self.columns,
+                rows: &self.rows,
+                row_indices,
+                column,
+                source_table,
+            },
+        )
+    }
+
+    /// Whether `row_index` is in the selection under `filter`.
+    pub(crate) fn is_row_selected(&self, row_index: usize, filter: &str) -> bool {
+        self.selected_rows(filter).contains(&row_index)
     }
 
     /// Sorts by `column`, or flips the direction when it already is the sort column.
@@ -137,17 +295,19 @@ impl DataGrid {
     /// Selects the row at `row_index` in `rows`, or clears the selection when it is already
     /// selected.
     pub(crate) fn toggle_selection(&mut self, row_index: usize) {
-        if self.selected == Some(row_index) {
+        if self.selected() == Some(row_index) {
             self.clear_selection();
         } else {
-            self.selected = Some(row_index);
-            self.selected_column = None;
+            self.selection = Some(GridSelection {
+                anchor: row_index,
+                extent: row_index,
+                column: None,
+            });
         }
     }
 
     pub(crate) fn clear_selection(&mut self) {
-        self.selected = None;
-        self.selected_column = None;
+        self.selection = None;
     }
 
     /// Replaces the rows and keeps the sort and selection.
@@ -243,6 +403,8 @@ pub(crate) struct TableOptions {
     pub(crate) on_select: GridCallback,
     /// When set, cells are clickable and a click on a cell does not select its row.
     pub(crate) on_cell_click: Option<CellCallback>,
+    /// When set, each cell has a context menu that reports its choice through this callback.
+    pub(crate) on_cell_menu: Option<CellMenuCallback>,
 }
 
 /// Draws the header and the visible rows of `grid`. `visible` must be the grid's visible indices
@@ -260,10 +422,11 @@ pub(crate) fn render_table(
         on_sort,
         on_select,
         on_cell_click,
+        on_cell_menu,
     } = options;
     let columns = grid.columns();
     let sort = grid.sort_spec();
-    let selected = grid.selected();
+    let selected_span = grid.selected_span(&visible);
     let selected_cell = grid.selected_cell();
     let selection_bg = cx.theme().colors().element_selected;
 
@@ -310,6 +473,7 @@ pub(crate) fn render_table(
             let columns = columns.to_vec();
             let rows = grid.rows_handle();
             let on_cell_click = on_cell_click.clone();
+            let on_cell_menu = on_cell_menu.clone();
             move |range, _window, _cx| {
                 visible
                     .get(range.clone())
@@ -346,7 +510,7 @@ pub(crate) fn render_table(
                                 label
                             };
                             let highlighted = selected_cell == Some((row_index, column_index));
-                            cells.push(match &on_cell_click {
+                            let cell_element = match &on_cell_click {
                                 Some(on_click) => {
                                     let on_click = Rc::clone(on_click);
                                     div()
@@ -355,8 +519,11 @@ pub(crate) fn render_table(
                                         )))
                                         .cursor_pointer()
                                         .on_click(move |event, window, cx| {
-                                            let double = event.click_count() >= 2;
-                                            on_click(row_index, column_index, double, window, cx);
+                                            let click = CellClick {
+                                                double: event.click_count() >= 2,
+                                                shift: event.modifiers().shift,
+                                            };
+                                            on_click(row_index, column_index, click, window, cx);
                                             cx.stop_propagation();
                                         })
                                         .child(label)
@@ -367,6 +534,26 @@ pub(crate) fn render_table(
                                     .child(label)
                                     .when(highlighted, |cell| cell.bg(selection_bg))
                                     .into_any_element(),
+                            };
+                            cells.push(match &on_cell_menu {
+                                Some(on_menu) => {
+                                    let on_menu = Rc::clone(on_menu);
+                                    right_click_menu(SharedString::from(format!(
+                                        "cell-menu-{row_index}-{column_index}"
+                                    )))
+                                    .trigger(move |_, _, _| cell_element)
+                                    .menu(move |window, cx| {
+                                        build_cell_menu(
+                                            Rc::clone(&on_menu),
+                                            row_index,
+                                            column_index,
+                                            window,
+                                            cx,
+                                        )
+                                    })
+                                    .into_any_element()
+                                }
+                                None => cell_element,
                             });
                         }
                         cells
@@ -381,8 +568,10 @@ pub(crate) fn render_table(
                     return row_div.into_any_element();
                 };
                 let on_select = Rc::clone(&on_select);
+                let in_selection =
+                    selected_span.is_some_and(|(first, last)| (first..=last).contains(&position));
                 row_div
-                    .when(selected == Some(row_index), |row| row.bg(selection_bg))
+                    .when(in_selection, |row| row.bg(selection_bg))
                     .cursor_pointer()
                     .on_click(move |_, window, cx| on_select(row_index, window, cx))
                     .into_any_element()

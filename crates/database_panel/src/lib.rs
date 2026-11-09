@@ -3,6 +3,7 @@ mod connection_form;
 mod connection_panel;
 mod connection_picker;
 mod connection_registry;
+mod copy_formats;
 mod data_grid;
 mod database_status;
 mod derived_connection;
@@ -80,6 +81,7 @@ actions!(
         ViewDependencies,
         ConnectionStats,
         ViewCell,
+        CopySelection,
         WalStatus,
         TableBloat,
         UnusedIndexes,
