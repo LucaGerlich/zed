@@ -2623,25 +2623,26 @@ fn generate_alter_table_action(
         return;
     };
     let table_name = selected.trim();
+    let table_sql = connection_panel::quoted_identifier(table_name);
 
     let sql = format!(
         "-- Add column\n\
-         ALTER TABLE {table_name} ADD COLUMN new_column VARCHAR(255);\n\n\
+         ALTER TABLE {table_sql} ADD COLUMN new_column VARCHAR(255);\n\n\
          -- Modify column type\n\
-         ALTER TABLE {table_name} ALTER COLUMN column_name TYPE INTEGER USING column_name::integer;\n\n\
+         ALTER TABLE {table_sql} ALTER COLUMN column_name TYPE INTEGER USING column_name::integer;\n\n\
          -- Set/drop NOT NULL\n\
-         ALTER TABLE {table_name} ALTER COLUMN column_name SET NOT NULL;\n\
-         ALTER TABLE {table_name} ALTER COLUMN column_name DROP NOT NULL;\n\n\
+         ALTER TABLE {table_sql} ALTER COLUMN column_name SET NOT NULL;\n\
+         ALTER TABLE {table_sql} ALTER COLUMN column_name DROP NOT NULL;\n\n\
          -- Set default\n\
-         ALTER TABLE {table_name} ALTER COLUMN column_name SET DEFAULT 'value';\n\n\
+         ALTER TABLE {table_sql} ALTER COLUMN column_name SET DEFAULT 'value';\n\n\
          -- Drop column\n\
-         ALTER TABLE {table_name} DROP COLUMN column_name;\n\n\
+         ALTER TABLE {table_sql} DROP COLUMN column_name;\n\n\
          -- Rename column\n\
-         ALTER TABLE {table_name} RENAME COLUMN old_name TO new_name;\n\n\
+         ALTER TABLE {table_sql} RENAME COLUMN old_name TO new_name;\n\n\
          -- Add constraint\n\
-         ALTER TABLE {table_name} ADD CONSTRAINT constraint_name UNIQUE (column_name);\n\n\
+         ALTER TABLE {table_sql} ADD CONSTRAINT constraint_name UNIQUE (column_name);\n\n\
          -- Add foreign key\n\
-         ALTER TABLE {table_name} ADD CONSTRAINT fk_name FOREIGN KEY (column_name) REFERENCES other_table(id);"
+         ALTER TABLE {table_sql} ADD CONSTRAINT fk_name FOREIGN KEY (column_name) REFERENCES other_table(id);"
     );
 
     insert_into_editor(workspace, &sql, window, cx);
@@ -2828,15 +2829,16 @@ fn snippet_group_summary_action(
         return;
     };
     let table = table_name.trim();
+    let table_sql = connection_panel::quoted_identifier(table);
 
     let sql = format!(
-        "-- Summary statistics for {table}\nSELECT\n    \
+        "-- Summary statistics for {table_sql}\nSELECT\n    \
         COUNT(*) AS total_rows,\n    \
         COUNT(DISTINCT column_name) AS distinct_values,\n    \
         MIN(column_name) AS min_value,\n    \
         MAX(column_name) AS max_value,\n    \
         AVG(numeric_column::numeric) AS avg_value\n\
-        FROM {table}\n-- GROUP BY grouping_column\n-- HAVING COUNT(*) > 1\n\
+        FROM {table_sql}\n-- GROUP BY grouping_column\n-- HAVING COUNT(*) > 1\n\
         ORDER BY total_rows DESC;"
     );
     insert_into_editor(workspace, &sql, window, cx);
@@ -2938,18 +2940,22 @@ fn generate_grant_action(
         return;
     };
     let table = selected.trim();
-
-    let sql = format!(
-        "-- Grant permissions on {table}\n\
-         GRANT SELECT ON {table} TO role_name;\n\
-         GRANT INSERT, UPDATE, DELETE ON {table} TO role_name;\n\
-         GRANT ALL PRIVILEGES ON {table} TO role_name;\n\n\
-         -- Revoke permissions\n\
-         REVOKE ALL PRIVILEGES ON {table} FROM role_name;\n\n\
-         -- Grant with grant option\n\
-         GRANT SELECT ON {table} TO role_name WITH GRANT OPTION;"
-    );
+    let sql = grant_template(&connection_panel::quoted_identifier(table));
     insert_into_editor(workspace, &sql, window, cx);
+}
+
+/// Grant and revoke statements for an already quoted table reference.
+fn grant_template(table_sql: &str) -> String {
+    format!(
+        "-- Grant permissions on {table_sql}\n\
+         GRANT SELECT ON {table_sql} TO role_name;\n\
+         GRANT INSERT, UPDATE, DELETE ON {table_sql} TO role_name;\n\
+         GRANT ALL PRIVILEGES ON {table_sql} TO role_name;\n\n\
+         -- Revoke permissions\n\
+         REVOKE ALL PRIVILEGES ON {table_sql} FROM role_name;\n\n\
+         -- Grant with grant option\n\
+         GRANT SELECT ON {table_sql} TO role_name WITH GRANT OPTION;"
+    )
 }
 
 /// Insert common PostgreSQL admin commands into the active editor.
@@ -3885,6 +3891,7 @@ fn generate_data_profile_action(
         return;
     };
     let table = selected.trim().to_string();
+    let table_sql = connection_panel::quoted_identifier(&table);
 
     // Try to get columns from schema
     let columns = workspace.panel::<ConnectionPanel>(cx).and_then(|cp| {
@@ -3900,9 +3907,9 @@ fn generate_data_profile_action(
         None
     });
 
-    let mut sql = format!("-- Data Profile for {table}\n\n");
+    let mut sql = format!("-- Data Profile for {table_sql}\n\n");
     sql.push_str(&format!(
-        "-- 1. Row count\nSELECT COUNT(*) AS total_rows FROM {table};\n\n"
+        "-- 1. Row count\nSELECT COUNT(*) AS total_rows FROM {table_sql};\n\n"
     ));
 
     if let Some(cols) = &columns {
@@ -3919,7 +3926,7 @@ fn generate_data_profile_action(
             })
             .collect();
         sql.push_str(&null_exprs.join(",\n"));
-        sql.push_str(&format!("\nFROM {table};\n\n"));
+        sql.push_str(&format!("\nFROM {table_sql};\n\n"));
 
         // Distinct counts
         sql.push_str("-- 3. Distinct value counts\nSELECT\n");
@@ -3933,7 +3940,7 @@ fn generate_data_profile_action(
             })
             .collect();
         sql.push_str(&distinct_exprs.join(",\n"));
-        sql.push_str(&format!("\nFROM {table};\n\n"));
+        sql.push_str(&format!("\nFROM {table_sql};\n\n"));
     } else {
         sql.push_str(
             "-- 2. Null percentages (replace with actual column names)\n\
@@ -3945,7 +3952,7 @@ fn generate_data_profile_action(
     }
 
     sql.push_str(&format!(
-        "-- 4. Sample data\nSELECT * FROM {table} ORDER BY RANDOM() LIMIT 10;\n"
+        "-- 4. Sample data\nSELECT * FROM {table_sql} ORDER BY RANDOM() LIMIT 10;\n"
     ));
 
     insert_into_editor(workspace, &sql, window, cx);
@@ -3986,23 +3993,24 @@ fn alter_role_action(workspace: &mut Workspace, window: &mut Window, cx: &mut Co
         return;
     };
     let role = selected.trim();
+    let role_sql = connection_panel::quoted_identifier(role);
 
     let sql = format!(
-        "-- Alter role {role}\n\
-         ALTER ROLE {role} WITH PASSWORD 'new_password';\n\
-         ALTER ROLE {role} WITH CONNECTION LIMIT 20;\n\
-         ALTER ROLE {role} WITH VALID UNTIL '2027-12-31';\n\n\
+        "-- Alter role {role_sql}\n\
+         ALTER ROLE {role_sql} WITH PASSWORD 'new_password';\n\
+         ALTER ROLE {role_sql} WITH CONNECTION LIMIT 20;\n\
+         ALTER ROLE {role_sql} WITH VALID UNTIL '2027-12-31';\n\n\
          -- Grant/revoke capabilities\n\
-         ALTER ROLE {role} CREATEDB;\n\
-         ALTER ROLE {role} NOCREATEDB;\n\
-         ALTER ROLE {role} CREATEROLE;\n\
-         ALTER ROLE {role} NOCREATEROLE;\n\n\
+         ALTER ROLE {role_sql} CREATEDB;\n\
+         ALTER ROLE {role_sql} NOCREATEDB;\n\
+         ALTER ROLE {role_sql} CREATEROLE;\n\
+         ALTER ROLE {role_sql} NOCREATEROLE;\n\n\
          -- Rename\n\
-         ALTER ROLE {role} RENAME TO new_name;\n\n\
+         ALTER ROLE {role_sql} RENAME TO new_name;\n\n\
          -- Drop (must reassign owned objects first)\n\
-         -- REASSIGN OWNED BY {role} TO postgres;\n\
-         -- DROP OWNED BY {role};\n\
-         -- DROP ROLE {role};"
+         -- REASSIGN OWNED BY {role_sql} TO postgres;\n\
+         -- DROP OWNED BY {role_sql};\n\
+         -- DROP ROLE {role_sql};"
     );
     insert_into_editor(workspace, &sql, window, cx);
 }
@@ -4172,11 +4180,12 @@ fn transfer_ownership_action(
         return;
     };
     let role = selected.trim();
+    let role_sql = connection_panel::quoted_identifier(role);
 
     let sql = format!(
-        "-- Transfer all objects owned by {role}\n\n\
+        "-- Transfer all objects owned by {role_sql}\n\n\
          -- Reassign all objects to a new owner\n\
-         REASSIGN OWNED BY {role} TO new_owner;\n\n\
+         REASSIGN OWNED BY {role_sql} TO new_owner;\n\n\
          -- Or transfer specific objects:\n\
          -- ALTER TABLE table_name OWNER TO new_owner;\n\
          -- ALTER VIEW view_name OWNER TO new_owner;\n\
@@ -4204,25 +4213,26 @@ fn rls_template_action(
         return;
     };
     let table = selected.trim();
+    let table_sql = connection_panel::quoted_identifier(table);
 
     let sql = format!(
-        "-- Row Level Security for {table}\n\n\
+        "-- Row Level Security for {table_sql}\n\n\
          -- Enable RLS\n\
-         ALTER TABLE {table} ENABLE ROW LEVEL SECURITY;\n\n\
+         ALTER TABLE {table_sql} ENABLE ROW LEVEL SECURITY;\n\n\
          -- Policy: users can only see their own rows\n\
-         CREATE POLICY user_isolation ON {table}\n\
+         CREATE POLICY user_isolation ON {table_sql}\n\
          \tFOR ALL\n\
          \tUSING (user_id = current_user_id())\n\
          \tWITH CHECK (user_id = current_user_id());\n\n\
          -- Policy: read-only for specific role\n\
-         CREATE POLICY readonly_access ON {table}\n\
+         CREATE POLICY readonly_access ON {table_sql}\n\
          \tFOR SELECT\n\
          \tTO readonly_role\n\
          \tUSING (true);\n\n\
          -- View policies\n\
          SELECT * FROM pg_policies WHERE tablename = '{table}';\n\n\
          -- Disable RLS\n\
-         -- ALTER TABLE {table} DISABLE ROW LEVEL SECURITY;"
+         -- ALTER TABLE {table_sql} DISABLE ROW LEVEL SECURITY;"
     );
     insert_into_editor(workspace, &sql, window, cx);
 }
@@ -4445,34 +4455,36 @@ fn generate_index_patterns_action(
         return;
     };
     let table = selected.trim();
+    let table_sql = connection_panel::quoted_identifier(table);
     let table_short = table
         .split('.')
         .next_back()
         .unwrap_or(table)
         .trim_matches('"');
+    let table_short = connection_panel::sanitized_name_part(table_short);
 
     let sql = format!(
-        "-- Index patterns for {table}\n\n\
+        "-- Index patterns for {table_sql}\n\n\
          -- B-tree index (default, good for equality and range queries)\n\
-         CREATE INDEX idx_{table_short}_column ON {table} (column_name);\n\n\
+         CREATE INDEX idx_{table_short}_column ON {table_sql} (column_name);\n\n\
          -- Composite index (for multi-column WHERE clauses)\n\
-         CREATE INDEX idx_{table_short}_multi ON {table} (col1, col2);\n\n\
+         CREATE INDEX idx_{table_short}_multi ON {table_sql} (col1, col2);\n\n\
          -- Partial index (only index rows matching a condition)\n\
-         CREATE INDEX idx_{table_short}_active ON {table} (column_name) WHERE active = true;\n\n\
+         CREATE INDEX idx_{table_short}_active ON {table_sql} (column_name) WHERE active = true;\n\n\
          -- Unique index\n\
-         CREATE UNIQUE INDEX idx_{table_short}_unique ON {table} (column_name);\n\n\
+         CREATE UNIQUE INDEX idx_{table_short}_unique ON {table_sql} (column_name);\n\n\
          -- GIN index (for JSONB, arrays, full-text search)\n\
-         CREATE INDEX idx_{table_short}_gin ON {table} USING gin (jsonb_column);\n\n\
+         CREATE INDEX idx_{table_short}_gin ON {table_sql} USING gin (jsonb_column);\n\n\
          -- GiST index (for geometric, range, full-text)\n\
-         CREATE INDEX idx_{table_short}_gist ON {table} USING gist (tsv_column);\n\n\
+         CREATE INDEX idx_{table_short}_gist ON {table_sql} USING gist (tsv_column);\n\n\
          -- BRIN index (for naturally ordered data like timestamps)\n\
-         CREATE INDEX idx_{table_short}_brin ON {table} USING brin (created_at);\n\n\
+         CREATE INDEX idx_{table_short}_brin ON {table_sql} USING brin (created_at);\n\n\
          -- Expression index\n\
-         CREATE INDEX idx_{table_short}_lower ON {table} (LOWER(email));\n\n\
+         CREATE INDEX idx_{table_short}_lower ON {table_sql} (LOWER(email));\n\n\
          -- Covering index (INCLUDE for index-only scans)\n\
-         CREATE INDEX idx_{table_short}_covering ON {table} (id) INCLUDE (name, email);\n\n\
+         CREATE INDEX idx_{table_short}_covering ON {table_sql} (id) INCLUDE (name, email);\n\n\
          -- Concurrent index creation (doesn't lock writes)\n\
-         CREATE INDEX CONCURRENTLY idx_{table_short}_concurrent ON {table} (column_name);"
+         CREATE INDEX CONCURRENTLY idx_{table_short}_concurrent ON {table_sql} (column_name);"
     );
     insert_into_editor(workspace, &sql, window, cx);
 }
@@ -4727,30 +4739,36 @@ fn partition_template_action(
         return;
     };
     let table = selected.trim();
+    let table_sql = connection_panel::quoted_identifier(table);
+    let partitioned = connection_panel::quoted_identifier(&format!("{table}_partitioned"));
+    let q1 = connection_panel::quoted_identifier(&format!("{table}_2026_q1"));
+    let q2 = connection_panel::quoted_identifier(&format!("{table}_2026_q2"));
+    let list = connection_panel::quoted_identifier(&format!("{table}_list"));
+    let us = connection_panel::quoted_identifier(&format!("{table}_us"));
 
     let sql = format!(
-        "-- Partition management for {table}\n\n\
+        "-- Partition management for {table_sql}\n\n\
          -- Create partitioned table (range)\n\
-         CREATE TABLE {table}_partitioned (\n\
+         CREATE TABLE {partitioned} (\n\
          \tid SERIAL,\n\
          \tcreated_at TIMESTAMPTZ NOT NULL,\n\
          \tdata TEXT\n\
          ) PARTITION BY RANGE (created_at);\n\n\
          -- Create partitions\n\
-         CREATE TABLE {table}_2026_q1 PARTITION OF {table}_partitioned\n\
+         CREATE TABLE {q1} PARTITION OF {partitioned}\n\
          \tFOR VALUES FROM ('2026-01-01') TO ('2026-04-01');\n\
-         CREATE TABLE {table}_2026_q2 PARTITION OF {table}_partitioned\n\
+         CREATE TABLE {q2} PARTITION OF {partitioned}\n\
          \tFOR VALUES FROM ('2026-04-01') TO ('2026-07-01');\n\n\
          -- Create partition (list)\n\
-         -- CREATE TABLE {table}_list (\n\
+         -- CREATE TABLE {list} (\n\
          --     region TEXT NOT NULL,\n\
          --     data TEXT\n\
          -- ) PARTITION BY LIST (region);\n\
-         -- CREATE TABLE {table}_us PARTITION OF {table}_list FOR VALUES IN ('us-east', 'us-west');\n\n\
+         -- CREATE TABLE {us} PARTITION OF {list} FOR VALUES IN ('us-east', 'us-west');\n\n\
          -- Detach partition\n\
-         -- ALTER TABLE {table}_partitioned DETACH PARTITION {table}_2026_q1;\n\n\
+         -- ALTER TABLE {partitioned} DETACH PARTITION {q1};\n\n\
          -- Attach partition\n\
-         -- ALTER TABLE {table}_partitioned ATTACH PARTITION {table}_2026_q1\n\
+         -- ALTER TABLE {partitioned} ATTACH PARTITION {q1}\n\
          --     FOR VALUES FROM ('2026-01-01') TO ('2026-04-01');"
     );
     insert_into_editor(workspace, &sql, window, cx);
@@ -4901,6 +4919,14 @@ mod tests {
         );
         assert_eq!(empty_run_message(false, true), "No SQL statement at cursor");
         assert_eq!(empty_run_message(true, false), "No SQL statement at cursor");
+    }
+
+    #[test]
+    fn grant_template_uses_the_quoted_table_reference() {
+        let table_sql = connection_panel::qualified_table_name("pub\"lic", "we\"ird");
+        let sql = grant_template(&table_sql);
+        assert!(sql.contains("GRANT SELECT ON \"pub\"\"lic\".\"we\"\"ird\" TO role_name;"));
+        assert!(!sql.contains("ON \"pub\"lic\""), "sql was: {sql}");
     }
 
     #[test]

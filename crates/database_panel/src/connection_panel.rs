@@ -71,7 +71,7 @@ pub(crate) fn qualified_table_name(schema: &str, table: &str) -> String {
 }
 
 /// Replaces characters that are unsafe in a generated object name. The result is still quoted.
-fn sanitized_name_part(name: &str) -> String {
+pub(crate) fn sanitized_name_part(name: &str) -> String {
     name.chars()
         .map(|c| {
             if c.is_ascii_alphanumeric() || c == '_' {
