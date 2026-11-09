@@ -46,22 +46,120 @@ pub(crate) fn escape_sql_identifier(s: &str) -> String {
     s.replace('"', "\"\"")
 }
 
+/// Double-quoted SQL identifier with embedded quotes escaped.
+fn quoted_identifier(name: &str) -> String {
+    format!("\"{}\"", escape_sql_identifier(name))
+}
+
 /// Schema-qualified, quoted table name for generated SQL.
 fn qualified_table_name(schema: &str, table: &str) -> String {
+    format!("{}.{}", quoted_identifier(schema), quoted_identifier(table))
+}
+
+/// Replaces characters that are unsafe in a generated object name. The result is still quoted.
+fn sanitized_name_part(name: &str) -> String {
+    name.chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect()
+}
+
+fn select_preview_sql(schema: &str, table: &str) -> String {
     format!(
-        "\"{}\".\"{}\"",
-        escape_sql_identifier(schema),
-        escape_sql_identifier(table)
+        "SELECT *\nFROM {}\nLIMIT 100;\n",
+        qualified_table_name(schema, table)
     )
 }
 
+fn insert_template_sql(schema: &str, table: &str, columns: &[String]) -> String {
+    let column_list = columns
+        .iter()
+        .map(|column| quoted_identifier(column))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let placeholders = (1..=columns.len())
+        .map(|index| format!("${index}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    format!(
+        "INSERT INTO {} ({column_list})\nVALUES ({placeholders});",
+        qualified_table_name(schema, table)
+    )
+}
+
+fn update_template_sql(schema: &str, table: &str, columns: &[String]) -> String {
+    let assignments = columns
+        .iter()
+        .enumerate()
+        .map(|(index, column)| format!("    {} = ${}", quoted_identifier(column), index + 1))
+        .collect::<Vec<_>>()
+        .join(",\n");
+    format!(
+        "UPDATE {}\nSET\n{assignments}\nWHERE /* condition */;",
+        qualified_table_name(schema, table)
+    )
+}
+
+fn create_index_template_sql(schema: &str, table: &str, columns: &[String]) -> String {
+    let column = columns.first().map_or("column_name", String::as_str);
+    let index_name = format!(
+        "idx_{}_{}",
+        sanitized_name_part(table),
+        sanitized_name_part(column)
+    );
+    format!(
+        "CREATE INDEX IF NOT EXISTS {}\n    ON {} ({});",
+        quoted_identifier(&index_name),
+        qualified_table_name(schema, table),
+        quoted_identifier(column)
+    )
+}
+
+/// How long one health check ping may take before it counts as a timeout. A half-open TCP
+/// connection never answers, so without a bound the check would stall forever.
+const HEALTH_PING_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// Consecutive ping timeouts after which the connection is treated as lost.
+const MAX_CONSECUTIVE_PING_TIMEOUTS: u32 = 2;
+
 /// Result of one health check ping on the metadata connection.
+#[derive(Debug, PartialEq, Eq)]
 enum HealthOutcome {
     Healthy,
-    /// The server rejected the ping, the connection itself still works.
+    /// The server rejected the ping or the statement was cancelled, the connection still works.
     ServerError(String),
+    /// The ping did not answer in time. The connection is kept until the timeout repeats.
+    TimedOut,
     /// The connection is closed or the ping failed at the transport level.
     Lost,
+}
+
+/// Decides what one health check ping means.
+///
+/// `ping` is `None` when the ping timed out. `consecutive_timeouts` counts timeouts up to
+/// and including this attempt.
+fn classify_ping(
+    ping: Option<Result<(), QueryError>>,
+    is_closed: bool,
+    consecutive_timeouts: u32,
+) -> HealthOutcome {
+    if is_closed {
+        return HealthOutcome::Lost;
+    }
+    match ping {
+        None if consecutive_timeouts >= MAX_CONSECUTIVE_PING_TIMEOUTS => HealthOutcome::Lost,
+        None => HealthOutcome::TimedOut,
+        Some(Ok(())) => HealthOutcome::Healthy,
+        Some(Err(error @ (QueryError::Postgres(_) | QueryError::Cancelled))) => {
+            HealthOutcome::ServerError(error.to_string())
+        }
+        Some(Err(_)) => HealthOutcome::Lost,
+    }
 }
 
 actions!(database_panel, [ToggleFocus, AddConnection]);
@@ -113,6 +211,8 @@ pub struct ConnectionPanel {
     editing_connection_id: Option<pgblade_core::connection::ConnectionId>,
     // Timestamp when the current connection was established
     connected_at: Option<std::time::Instant>,
+    // Background health check loop; dropping it cancels the loop
+    health_check_task: Option<Task<()>>,
     // SQL completion provider shared with editors for inline completions
     sql_completion_provider: Rc<SqlCompletionProvider>,
 }
@@ -229,6 +329,7 @@ impl ConnectionPanel {
             error_message: None,
             editing_connection_id: None,
             connected_at: None,
+            health_check_task: None,
             sql_completion_provider,
         }
     }
@@ -661,7 +762,9 @@ impl ConnectionPanel {
     fn start_health_check(&mut self, cx: &mut Context<Self>) {
         let runtime = self.runtime.clone();
 
-        cx.spawn(async move |this, cx| {
+        // Assigning replaces and cancels any loop left over from an earlier connection.
+        self.health_check_task = Some(cx.spawn(async move |this, cx| {
+            let mut consecutive_timeouts: u32 = 0;
             loop {
                 cx.background_executor()
                     .timer(std::time::Duration::from_secs(30))
@@ -679,29 +782,39 @@ impl ConnectionPanel {
                 };
 
                 let rt = runtime.clone();
-                let outcome = rt
+                let probe = rt
                     .spawn(async move {
-                        if session.is_closed() {
-                            return HealthOutcome::Lost;
-                        }
-                        match session.ping().await {
-                            Ok(()) => HealthOutcome::Healthy,
-                            // The server answered with an error (e.g. a statement timeout), so the
-                            // connection itself is still usable.
-                            Err(error @ QueryError::Postgres(_)) => {
-                                HealthOutcome::ServerError(error.to_string())
-                            }
-                            Err(_) => HealthOutcome::Lost,
-                        }
+                        let is_closed = session.is_closed();
+                        let ping = tokio::time::timeout(HEALTH_PING_TIMEOUT, session.ping())
+                            .await
+                            .ok();
+                        (ping, is_closed)
                     })
                     .await;
 
+                let outcome = match probe {
+                    Ok((ping, is_closed)) => {
+                        consecutive_timeouts = if ping.is_none() {
+                            consecutive_timeouts.saturating_add(1)
+                        } else {
+                            0
+                        };
+                        classify_ping(ping, is_closed, consecutive_timeouts)
+                    }
+                    Err(_) => HealthOutcome::Lost,
+                };
+
                 match outcome {
-                    Ok(HealthOutcome::Healthy) => {}
-                    Ok(HealthOutcome::ServerError(message)) => {
+                    HealthOutcome::Healthy => {}
+                    HealthOutcome::ServerError(message) => {
                         tracing::warn!("health check returned a server error: {message}");
                     }
-                    Ok(HealthOutcome::Lost) | Err(_) => {
+                    HealthOutcome::TimedOut => {
+                        tracing::warn!(
+                            "health check ping timed out ({consecutive_timeouts} in a row)"
+                        );
+                    }
+                    HealthOutcome::Lost => {
                         tracing::warn!("health check failed, marking connection as lost");
                         this.update(cx, |panel, cx| {
                             panel.error_message = Some(
@@ -715,8 +828,7 @@ impl ConnectionPanel {
                     }
                 }
             }
-        })
-        .detach();
+        }));
     }
 
     /// Returns true if there are saved connections in storage.
@@ -784,6 +896,7 @@ impl ConnectionPanel {
     /// Disconnect from the current database session and reset state.
     pub fn disconnect(&mut self, cx: &mut Context<Self>) {
         self.session = None;
+        self.health_check_task = None;
         self.connected_profile = None;
         self.connected_at = None;
         self.ssh_tunnel = None;
@@ -881,7 +994,7 @@ impl ConnectionPanel {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let sql = format!("SELECT *\nFROM \"{schema}\".\"{table}\"\nLIMIT 100;\n");
+        let sql = select_preview_sql(schema, table);
 
         if let Some(workspace) = self.workspace.upgrade() {
             workspace.update(cx, |workspace, cx| {
@@ -912,10 +1025,7 @@ impl ConnectionPanel {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let cols = columns.join(", ");
-        let placeholders: Vec<String> = (1..=columns.len()).map(|i| format!("${i}")).collect();
-        let vals = placeholders.join(", ");
-        let sql = format!("INSERT INTO \"{schema}\".\"{table}\" ({cols})\nVALUES ({vals});");
+        let sql = insert_template_sql(schema, table, columns);
         self.insert_sql_into_editor(&sql, window, cx);
     }
 
@@ -928,15 +1038,7 @@ impl ConnectionPanel {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let sets: Vec<String> = columns
-            .iter()
-            .enumerate()
-            .map(|(i, c)| format!("    {c} = ${}", i + 1))
-            .collect();
-        let sql = format!(
-            "UPDATE \"{schema}\".\"{table}\"\nSET\n{}\nWHERE /* condition */;",
-            sets.join(",\n")
-        );
+        let sql = update_template_sql(schema, table, columns);
         self.insert_sql_into_editor(&sql, window, cx);
     }
 
@@ -949,14 +1051,7 @@ impl ConnectionPanel {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let first_col = columns
-            .first()
-            .map(|c| c.trim_matches('"'))
-            .unwrap_or("column_name");
-        let safe_col = first_col.replace('"', "");
-        let sql = format!(
-            "CREATE INDEX IF NOT EXISTS idx_{table}_{safe_col}\n    ON \"{schema}\".\"{table}\" ({first_col});"
-        );
+        let sql = create_index_template_sql(schema, table, columns);
         self.insert_sql_into_editor(&sql, window, cx);
     }
 
@@ -1327,22 +1422,18 @@ impl ConnectionPanel {
             table.info.kind,
             TableKind::View | TableKind::MaterializedView
         ) {
-            // For views we don't have the SELECT definition, show a placeholder
+            // For views we don't have the SELECT definition, show a placeholder. The name stays out
+            // of the comment line, where a newline in it would turn the rest into live SQL.
             return format!(
-                "-- DDL for {} \"{}\".\"{}\" (view definition not available via introspection)\n\
-                 CREATE {} \"{}\".\"{}\" AS\n  SELECT ...;\n",
-                kind_keyword,
-                table.info.schema,
-                table.info.name,
-                kind_keyword,
-                table.info.schema,
-                table.info.name,
+                "-- DDL for {kind_keyword} (view definition not available via introspection)\n\
+                 CREATE {kind_keyword} {qualified} AS\n  SELECT ...;\n",
+                qualified = qualified_table_name(&table.info.schema, &table.info.name),
             );
         }
 
         let mut ddl = format!(
-            "CREATE TABLE \"{}\".\"{}\" (\n",
-            table.info.schema, table.info.name
+            "CREATE TABLE {} (\n",
+            qualified_table_name(&table.info.schema, &table.info.name)
         );
 
         let col_count = table.columns.len();
@@ -1355,8 +1446,12 @@ impl ConnectionPanel {
                 .unwrap_or_default();
             let trailing_comma = if i + 1 < col_count { "," } else { "" };
             ddl.push_str(&format!(
-                "    \"{}\" {}{}{}{}\n",
-                col.name, col.data_type, not_null, default, trailing_comma
+                "    {} {}{}{}{}\n",
+                quoted_identifier(&col.name),
+                col.data_type,
+                not_null,
+                default,
+                trailing_comma
             ));
         }
 
@@ -1370,7 +1465,7 @@ impl ConnectionPanel {
         if !pk_cols.is_empty() {
             let pk_list = pk_cols
                 .iter()
-                .map(|c| format!("\"{}\"", c))
+                .map(|c| quoted_identifier(c))
                 .collect::<Vec<_>>()
                 .join(", ");
             // Add comma after last column if we have a PK
@@ -1386,8 +1481,9 @@ impl ConnectionPanel {
                 }
             }
             ddl.push_str(&format!(
-                "    CONSTRAINT \"{}_pkey\" PRIMARY KEY ({})\n",
-                table.info.name, pk_list
+                "    CONSTRAINT {} PRIMARY KEY ({})\n",
+                quoted_identifier(&format!("{}_pkey", table.info.name)),
+                pk_list
             ));
         }
 
@@ -1399,12 +1495,16 @@ impl ConnectionPanel {
             let cols = idx
                 .columns
                 .iter()
-                .map(|c| format!("\"{}\"", c))
+                .map(|c| quoted_identifier(c))
                 .collect::<Vec<_>>()
                 .join(", ");
             ddl.push_str(&format!(
-                "\nCREATE {}INDEX \"{}\" ON \"{}\".\"{}\" USING {} ({});",
-                unique, idx.name, table.info.schema, table.info.name, idx.index_type, cols
+                "\nCREATE {}INDEX {} ON {} USING {} ({});",
+                unique,
+                quoted_identifier(&idx.name),
+                qualified_table_name(&table.info.schema, &table.info.name),
+                idx.index_type,
+                cols
             ));
         }
 
@@ -1731,11 +1831,7 @@ impl ConnectionPanel {
     ) {
         let qualified = format!("{}.{}", schema_name, table.info.name);
         let table_id = format!("table:{qualified}");
-        let col_names: Vec<String> = table
-            .columns
-            .iter()
-            .map(|c| format!("\"{}\"", c.name))
-            .collect();
+        let col_names: Vec<String> = table.columns.iter().map(|c| c.name.clone()).collect();
         let row_estimate = table
             .info
             .row_estimate
@@ -3071,5 +3167,133 @@ impl Panel for ConnectionPanel {
 
     fn set_active(&mut self, active: bool, _window: &mut Window, _cx: &mut Context<Self>) {
         self.active = active;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use pgblade_core::error::{PostgresErrorDetails, QueryError};
+    use pgblade_core::schema::{ColumnInfo, IndexInfo, TableEntry, TableInfo, TableKind};
+
+    use super::{
+        ConnectionPanel, HealthOutcome, classify_ping, create_index_template_sql,
+        insert_template_sql, select_preview_sql, update_template_sql,
+    };
+
+    fn postgres_error() -> QueryError {
+        QueryError::Postgres(Box::new(PostgresErrorDetails {
+            code: "57014".to_string(),
+            severity: "ERROR".to_string(),
+            message: "canceling statement due to statement timeout".to_string(),
+            detail: None,
+            hint: None,
+            position: None,
+        }))
+    }
+
+    #[test]
+    fn successful_ping_is_healthy() {
+        assert_eq!(
+            classify_ping(Some(Ok(())), false, 0),
+            HealthOutcome::Healthy
+        );
+    }
+
+    #[test]
+    fn postgres_error_keeps_the_connection() {
+        let outcome = classify_ping(Some(Err(postgres_error())), false, 0);
+        assert!(matches!(outcome, HealthOutcome::ServerError(_)));
+    }
+
+    #[test]
+    fn cancelled_ping_keeps_the_connection() {
+        let outcome = classify_ping(Some(Err(QueryError::Cancelled)), false, 0);
+        assert!(matches!(outcome, HealthOutcome::ServerError(_)));
+    }
+
+    #[test]
+    fn transport_failure_marks_the_connection_lost() {
+        let outcome = classify_ping(Some(Err(QueryError::NotConnected)), false, 0);
+        assert_eq!(outcome, HealthOutcome::Lost);
+    }
+
+    #[test]
+    fn closed_session_is_lost_even_when_ping_succeeds() {
+        assert_eq!(classify_ping(Some(Ok(())), true, 0), HealthOutcome::Lost);
+    }
+
+    #[test]
+    fn first_ping_timeout_is_tolerated() {
+        assert_eq!(classify_ping(None, false, 1), HealthOutcome::TimedOut);
+    }
+
+    #[test]
+    fn second_consecutive_ping_timeout_marks_the_connection_lost() {
+        assert_eq!(classify_ping(None, false, 2), HealthOutcome::Lost);
+    }
+
+    fn hostile_columns() -> Vec<String> {
+        vec!["co\"l".to_string()]
+    }
+
+    #[test]
+    fn generated_sql_escapes_hostile_identifiers() {
+        let table = "we\"ird";
+        let columns = hostile_columns();
+
+        assert_eq!(
+            select_preview_sql("pub", table),
+            "SELECT *\nFROM \"pub\".\"we\"\"ird\"\nLIMIT 100;\n"
+        );
+        assert_eq!(
+            insert_template_sql("pub", table, &columns),
+            "INSERT INTO \"pub\".\"we\"\"ird\" (\"co\"\"l\")\nVALUES ($1);"
+        );
+        assert_eq!(
+            update_template_sql("pub", table, &columns),
+            "UPDATE \"pub\".\"we\"\"ird\"\nSET\n    \"co\"\"l\" = $1\nWHERE /* condition */;"
+        );
+        assert_eq!(
+            create_index_template_sql("pub", table, &columns),
+            "CREATE INDEX IF NOT EXISTS \"idx_we_ird_co_l\"\n    ON \"pub\".\"we\"\"ird\" (\"co\"\"l\");"
+        );
+    }
+
+    #[test]
+    fn generated_ddl_quotes_hostile_identifiers() {
+        let entry = TableEntry {
+            info: TableInfo {
+                schema: "pub".to_string(),
+                name: "we\"ird".to_string(),
+                kind: TableKind::Table,
+                row_estimate: None,
+            },
+            columns: vec![ColumnInfo {
+                name: "co\"l".to_string(),
+                data_type: "text".to_string(),
+                nullable: false,
+                is_primary_key: true,
+                default_value: None,
+                ordinal_position: 1,
+            }],
+            constraints: Vec::new(),
+            foreign_keys: Vec::new(),
+            indexes: vec![IndexInfo {
+                name: "ix\"x".to_string(),
+                columns: hostile_columns(),
+                is_unique: false,
+                index_type: "btree".to_string(),
+            }],
+            triggers: Vec::new(),
+        };
+
+        let ddl = ConnectionPanel::generate_ddl(&entry);
+
+        assert!(ddl.contains("CREATE TABLE \"pub\".\"we\"\"ird\" (\n"));
+        assert!(ddl.contains("    \"co\"\"l\" text NOT NULL,\n"));
+        assert!(ddl.contains("CONSTRAINT \"we\"\"ird_pkey\" PRIMARY KEY (\"co\"\"l\")"));
+        assert!(ddl.contains(
+            "CREATE INDEX \"ix\"\"x\" ON \"pub\".\"we\"\"ird\" USING btree (\"co\"\"l\");"
+        ));
     }
 }
