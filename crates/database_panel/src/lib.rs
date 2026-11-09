@@ -1112,7 +1112,7 @@ fn run_metadata_on(
 }
 
 /// The result tab label of an admin or DBA action, naming the connection it ran on.
-fn metadata_result_label(title: &str, connection_name: &str) -> String {
+pub(crate) fn metadata_result_label(title: &str, connection_name: &str) -> String {
     format!("{title} — {connection_name}")
 }
 

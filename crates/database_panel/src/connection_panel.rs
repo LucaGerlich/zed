@@ -2614,9 +2614,19 @@ impl ConnectionPanel {
     }
 
     /// Run a catalog or admin query on the metadata connection and show it in the result panel.
+    /// The result tab label for an admin action on the active connection.
+    fn admin_result_label(&self, title: &str) -> Option<String> {
+        let connection_id = self.active_connection_id()?;
+        Some(crate::metadata_result_label(
+            title,
+            &self.connection_name(connection_id),
+        ))
+    }
+
     fn execute_metadata_in_result_panel(
         &self,
         sql: &str,
+        label: Option<String>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -2630,7 +2640,7 @@ impl ConnectionPanel {
                 workspace.open_panel::<ResultPanel>(window, cx);
                 if let Some(result_panel) = workspace.panel::<ResultPanel>(cx) {
                     result_panel.update(cx, |panel, cx| {
-                        panel.run_metadata_query(sql, None, session, runtime, cx);
+                        panel.run_metadata_query(sql, label, session, runtime, cx);
                     });
                 }
             });
@@ -2672,7 +2682,7 @@ impl ConnectionPanel {
             "SELECT COUNT(*) AS row_count FROM {}",
             qualified_table_name(schema, table)
         );
-        self.execute_metadata_in_result_panel(&sql, window, cx);
+        self.execute_metadata_in_result_panel(&sql, None, window, cx);
     }
 
     /// Run TRUNCATE TABLE for a table.
@@ -2760,7 +2770,7 @@ impl ConnectionPanel {
              UNION ALL \
              SELECT definition FROM pg_matviews WHERE schemaname = {safe_schema} AND matviewname = {safe_name}"
         );
-        self.execute_metadata_in_result_panel(&sql, window, cx);
+        self.execute_metadata_in_result_panel(&sql, None, window, cx);
     }
 
     /// Show the source code of a stored function as DDL in the result panel.
@@ -3893,7 +3903,7 @@ impl ConnectionPanel {
                                 .child(Label::new(label.to_string()).size(LabelSize::Small)),
                         )
                         .on_click(cx.listener(move |this, _, window, cx| {
-                            this.execute_metadata_in_result_panel(&sql_owned, window, cx);
+                            this.execute_metadata_in_result_panel(&sql_owned, None, window, cx);
                         }))
                         .into_any_element(),
                 );
@@ -4013,6 +4023,7 @@ impl ConnectionPanel {
                                      CASE WHEN state = 'active' THEN (now() - query_start)::text ELSE '' END AS duration, \
                                      LEFT(query, 200) AS query \
                                      FROM pg_stat_activity WHERE datname IS NOT NULL ORDER BY state DESC, query_start",
+                                    this.admin_result_label("Active Sessions"),
                                     window,
                                     cx,
                                 );
@@ -4037,6 +4048,7 @@ impl ConnectionPanel {
                                          AND blocking_locks.pid != blocked_locks.pid \
                                      JOIN pg_catalog.pg_stat_activity blocking_activity ON blocking_activity.pid = blocking_locks.pid \
                                      WHERE NOT blocked_locks.granted",
+                                    this.admin_result_label("View Locks"),
                                     window,
                                     cx,
                                 );
@@ -4054,6 +4066,7 @@ impl ConnectionPanel {
                                      (SELECT c.reltuples::bigint FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = pg_tables.schemaname AND c.relname = pg_tables.tablename) AS est_rows \
                                      FROM pg_tables WHERE schemaname NOT IN ('pg_catalog', 'information_schema') \
                                      ORDER BY pg_total_relation_size(schemaname || '.' || tablename) DESC LIMIT 20",
+                                    this.admin_result_label("Table Sizes"),
                                     window,
                                     cx,
                                 );
@@ -4069,6 +4082,7 @@ impl ConnectionPanel {
                                     "SELECT pid, now() - query_start AS duration, usename, LEFT(query, 200) AS query \
                                      FROM pg_stat_activity WHERE state != 'idle' AND query NOT ILIKE '%pg_stat_activity%' \
                                      ORDER BY duration DESC LIMIT 10",
+                                    this.admin_result_label("Slow Queries"),
                                     window,
                                     cx,
                                 );
@@ -4085,6 +4099,7 @@ impl ConnectionPanel {
                                      n_dead_tup AS dead_rows, n_live_tup AS live_rows, \
                                      CASE WHEN n_live_tup > 0 THEN round(100.0 * n_dead_tup / n_live_tup, 1) ELSE 0 END AS bloat_pct \
                                      FROM pg_stat_user_tables WHERE n_dead_tup > 100 ORDER BY n_dead_tup DESC LIMIT 10",
+                                    this.admin_result_label("Table Bloat"),
                                     window,
                                     cx,
                                 );
@@ -4127,6 +4142,7 @@ impl ConnectionPanel {
                                      UNION ALL SELECT 'Cache Hit %', hit_pct::text FROM cache \
                                      UNION ALL SELECT 'Tables', total::text FROM tables \
                                      UNION ALL SELECT 'Dead Tuples', dead_tuples::text FROM tables",
+                                    this.admin_result_label("Health Check"),
                                     window,
                                     cx,
                                 );
@@ -4143,6 +4159,7 @@ impl ConnectionPanel {
                                      rolcreaterole AS can_create_role, rolcreatedb AS can_create_db, \
                                      rolcanlogin AS can_login, rolconnlimit AS conn_limit \
                                      FROM pg_roles WHERE rolname NOT LIKE 'pg_%' ORDER BY rolname",
+                                    this.admin_result_label("Roles & Users"),
                                     window,
                                     cx,
                                 );
@@ -4157,6 +4174,7 @@ impl ConnectionPanel {
                                 this.execute_metadata_in_result_panel(
                                     "SELECT name, setting, unit, short_desc \
                                      FROM pg_settings WHERE source != 'default' ORDER BY name",
+                                    this.admin_result_label("Server Settings"),
                                     window,
                                     cx,
                                 );
