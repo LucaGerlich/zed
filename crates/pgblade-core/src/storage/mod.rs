@@ -184,7 +184,8 @@ impl StorageManager {
     }
 
     /// Returns passwords still held in the legacy SQLite `password` column,
-    /// decoded from base64. Rows that cannot be decoded are logged and skipped.
+    /// decoded from base64. A row that cannot be decoded can never be migrated, so it is
+    /// logged once and its value cleared; otherwise every launch would log it again.
     pub fn load_legacy_passwords(&self) -> Result<Vec<LegacyPassword>, StorageError> {
         let mut statement = self
             .conn
@@ -207,8 +208,12 @@ impl StorageManager {
                     tracing::warn!(
                         rowid,
                         reason = %reason,
-                        "skipping undecodable legacy password"
+                        "discarding undecodable legacy password"
                     );
+                    self.conn.execute(
+                        "UPDATE connections SET password = '' WHERE rowid = ?1",
+                        rusqlite::params![rowid],
+                    )?;
                 }
             }
         }
@@ -382,6 +387,15 @@ mod tests {
             )
             .unwrap();
 
+        assert!(storage.load_legacy_passwords().unwrap().is_empty());
+        let column: String = storage
+            .connection()
+            .query_row("SELECT password FROM connections", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(
+            column, "",
+            "the undecodable value is discarded after it is logged"
+        );
         assert!(storage.load_legacy_passwords().unwrap().is_empty());
     }
 

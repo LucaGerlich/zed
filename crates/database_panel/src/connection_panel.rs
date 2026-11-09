@@ -346,14 +346,17 @@ struct LegacyPasswordMigration {
 }
 
 /// Pairs each legacy password with its saved profile. Entries without a
-/// profile, or with an empty password, need no migration.
+/// profile, with an empty password, or whose keychain password the user already
+/// wrote this session need no migration.
 fn legacy_password_migrations(
     profiles: &[ConnectionProfile],
     legacy: &[LegacyPassword],
+    user_written: &HashSet<ConnectionId>,
 ) -> Vec<LegacyPasswordMigration> {
     legacy
         .iter()
         .filter(|entry| !entry.password.is_empty())
+        .filter(|entry| !user_written.contains(&entry.id))
         .filter_map(|entry| {
             let profile = profiles.iter().find(|profile| profile.id == entry.id)?;
             Some(LegacyPasswordMigration {
@@ -720,7 +723,11 @@ impl ConnectionPanel {
     fn start_legacy_password_migration(&mut self, cx: &mut Context<Self>) {
         match self.storage.load_legacy_passwords() {
             Ok(legacy) => {
-                let migrations = legacy_password_migrations(&self.saved_connections, &legacy);
+                let migrations = legacy_password_migrations(
+                    &self.saved_connections,
+                    &legacy,
+                    &self.user_written_connection_ids,
+                );
                 if !migrations.is_empty() {
                     Self::spawn_legacy_password_migration(migrations, cx);
                 }
@@ -5865,6 +5872,7 @@ mod tests {
         ConnectionId, ConnectionProfile, Environment, SshConfig, SslMode,
     };
     use pgblade_core::storage::LegacyPassword;
+    use std::collections::HashSet;
 
     #[test]
     fn qualified_name_quotes_each_part_of_a_schema_table_pair() {
@@ -6099,7 +6107,7 @@ mod tests {
         }];
 
         assert_eq!(
-            legacy_password_migrations(&profiles, &legacy),
+            legacy_password_migrations(&profiles, &legacy, &HashSet::new()),
             vec![LegacyPasswordMigration {
                 id,
                 credentials_url: format!("pgblade://{}", id.0),
@@ -6118,7 +6126,7 @@ mod tests {
             password: String::new(),
         }];
 
-        assert!(legacy_password_migrations(&profiles, &legacy).is_empty());
+        assert!(legacy_password_migrations(&profiles, &legacy, &HashSet::new()).is_empty());
     }
 
     #[test]
@@ -6129,14 +6137,45 @@ mod tests {
             password: "s3cret".to_string(),
         }];
 
-        assert!(legacy_password_migrations(&profiles, &legacy).is_empty());
+        assert!(legacy_password_migrations(&profiles, &legacy, &HashSet::new()).is_empty());
+    }
+
+    #[test]
+    fn legacy_password_of_a_connection_the_user_rewrote_is_skipped() {
+        let rewritten = ConnectionId::new();
+        let other = ConnectionId::new();
+        let profiles = [
+            profile_with_id(rewritten, "alice"),
+            profile_with_id(other, "bob"),
+        ];
+        let legacy = [
+            LegacyPassword {
+                id: rewritten,
+                password: "stale".to_string(),
+            },
+            LegacyPassword {
+                id: other,
+                password: "kept".to_string(),
+            },
+        ];
+        let user_written = HashSet::from([rewritten]);
+
+        let migrations = legacy_password_migrations(&profiles, &legacy, &user_written);
+
+        assert_eq!(
+            migrations
+                .iter()
+                .map(|migration| migration.id)
+                .collect::<Vec<_>>(),
+            vec![other]
+        );
     }
 
     #[test]
     fn no_legacy_passwords_means_no_migrations() {
         let profiles = [profile_with_id(ConnectionId::new(), "alice")];
 
-        assert!(legacy_password_migrations(&profiles, &[]).is_empty());
+        assert!(legacy_password_migrations(&profiles, &[], &HashSet::new()).is_empty());
     }
 
     #[test]
