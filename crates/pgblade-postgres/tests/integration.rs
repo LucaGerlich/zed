@@ -875,6 +875,80 @@ fn cancel_interrupts_user_query_and_connection_stays_usable() {
 }
 
 #[test]
+fn cancel_without_a_running_statement_is_a_no_op() {
+    let runtime = test_runtime();
+    if !require_test_db(&runtime) {
+        return;
+    }
+    let session = connect_with(&runtime, &test_profile());
+
+    runtime.block_on(async {
+        session
+            .cancel()
+            .await
+            .expect("cancel with nothing running should succeed");
+
+        let next = session.execute_user("SELECT 2", 500).await.unwrap();
+        assert_eq!(integers(&rows_of(next).0), vec![2]);
+    });
+}
+
+#[test]
+fn cancel_during_pg_sleep_cancels_that_statement_only() {
+    let runtime = test_runtime();
+    if !require_test_db(&runtime) {
+        return;
+    }
+    let session = connect_with(&runtime, &test_profile());
+
+    runtime.block_on(async {
+        let running = session.clone();
+        let query =
+            tokio::spawn(async move { running.execute_user("SELECT pg_sleep(5)", 500).await });
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        session.cancel().await.unwrap();
+
+        let result = tokio::time::timeout(std::time::Duration::from_secs(3), query)
+            .await
+            .expect("cancel should finish the sleep well before 5s")
+            .unwrap();
+        assert!(
+            matches!(result, Err(QueryError::Cancelled)),
+            "got: {result:?}"
+        );
+
+        let next = session.execute_user("SELECT 3", 500).await.unwrap();
+        assert_eq!(integers(&rows_of(next).0), vec![3]);
+    });
+}
+
+#[test]
+fn cancel_over_tls_interrupts_a_statement_on_a_tls_session() {
+    let runtime = test_runtime();
+    if !require_ssl_test_db() {
+        return;
+    }
+    let session = connect_with(&runtime, &ssl_profile(SslMode::Require, None));
+
+    runtime.block_on(async {
+        let running = session.clone();
+        let query =
+            tokio::spawn(async move { running.execute_user("SELECT pg_sleep(5)", 500).await });
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        session.cancel().await.unwrap();
+
+        let result = tokio::time::timeout(std::time::Duration::from_secs(3), query)
+            .await
+            .expect("TLS cancel should finish the sleep well before 5s")
+            .unwrap();
+        assert!(
+            matches!(result, Err(QueryError::Cancelled)),
+            "got: {result:?}"
+        );
+    });
+}
+
+#[test]
 fn metadata_connection_works_while_cursor_is_open() {
     let runtime = test_runtime();
     if !require_test_db(&runtime) {

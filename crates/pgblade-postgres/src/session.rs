@@ -87,12 +87,62 @@ struct UserConnection {
     runtime: Arc<Runtime>,
     broken: AtomicBool,
     user_state: Mutex<UserState>,
+    operations: Arc<OperationTracker>,
     in_transaction: AtomicBool,
     /// When false, statements accumulate in one transaction until commit or rollback.
     auto_commit: AtomicBool,
     /// A statement failed inside the open transaction, so the server refuses every statement
     /// until the transaction ends. Only meaningful while `in_transaction` is set.
     transaction_failed: AtomicBool,
+}
+
+/// Numbers user operations so `cancel` can tell the statement it targeted from a later one.
+#[derive(Default)]
+struct OperationTracker {
+    last_generation: AtomicU64,
+    /// The generation of the running operation, or 0 while idle.
+    running: AtomicU64,
+}
+
+impl OperationTracker {
+    fn start(self: Arc<Self>) -> RunningOperation {
+        let generation = self.last_generation.fetch_add(1, Ordering::SeqCst) + 1;
+        self.running.store(generation, Ordering::SeqCst);
+        RunningOperation {
+            tracker: self,
+            generation,
+        }
+    }
+
+    fn running_generation(&self) -> Option<u64> {
+        match self.running.load(Ordering::SeqCst) {
+            0 => None,
+            generation => Some(generation),
+        }
+    }
+
+    fn is_running(&self, generation: u64) -> bool {
+        self.running.load(Ordering::SeqCst) == generation
+    }
+
+    fn finish(&self, generation: u64) {
+        // An operation that started after this one owns `running` now, so it is left alone.
+        self.running
+            .compare_exchange(generation, 0, Ordering::SeqCst, Ordering::SeqCst)
+            .ok();
+    }
+}
+
+/// Marks one user operation as running until it is dropped, including on panic or cancellation.
+struct RunningOperation {
+    tracker: Arc<OperationTracker>,
+    generation: u64,
+}
+
+impl Drop for RunningOperation {
+    fn drop(&mut self) {
+        self.tracker.finish(self.generation);
+    }
 }
 
 /// Shared by every connection, so a token names one cursor in the whole process: a token from one
@@ -140,6 +190,7 @@ impl PostgresSession {
                 runtime: runtime.clone(),
                 broken: AtomicBool::new(false),
                 user_state: Mutex::new(UserState::default()),
+                operations: Arc::new(OperationTracker::default()),
                 in_transaction: AtomicBool::new(false),
                 auto_commit: AtomicBool::new(true),
                 transaction_failed: AtomicBool::new(false),
@@ -159,7 +210,12 @@ impl PostgresSession {
     {
         let user = self.user.clone();
         user.reconnect_if_broken().await?;
-        let future = operation(user.clone());
+        let running = Arc::clone(&user.operations).start();
+        let operation = operation(user.clone());
+        let future = async move {
+            let _running = running;
+            operation.await
+        };
         match self.runtime.spawn(future).await {
             Ok(Ok(value)) => Ok(value),
             Ok(Err(error)) if user.is_closed() => {
@@ -257,9 +313,13 @@ impl DatabaseSession for PostgresSession {
             .map_err(|error| control_error("reconnect", ApplyErrorKind::Query(error)))?;
 
         let task_user = user.clone();
+        let running = Arc::clone(&user.operations).start();
         match self
             .runtime
-            .spawn(async move { task_user.apply_changes(&statements).await })
+            .spawn(async move {
+                let _running = running;
+                task_user.apply_changes(&statements).await
+            })
             .await
         {
             Ok(Ok(affected)) => Ok(affected),
@@ -315,11 +375,26 @@ impl DatabaseSession for PostgresSession {
     }
 
     async fn cancel(&self) -> Result<(), QueryError> {
+        let Some(generation) = self.user.operations.running_generation() else {
+            return Ok(());
+        };
+        let token = self.user.client()?.cancel_token();
+        let tls = self.user.connector.tls_connector();
+        // Narrows the window in which the statement can finish before the signal is sent.
+        // The server applies a cancel to whatever is running when it arrives, so this is
+        // best-effort; the check only prevents the common late cancel.
+        if !self.user.operations.is_running(generation) {
+            return Ok(());
+        }
         // Cancel must run on the tokio runtime because it opens
         // a new TCP connection to send the cancel signal.
-        let token = self.user.client()?.cancel_token();
         self.runtime
-            .spawn(async move { token.cancel_query(NoTls).await })
+            .spawn(async move {
+                match tls {
+                    Some(connector) => token.cancel_query(connector).await,
+                    None => token.cancel_query(NoTls).await,
+                }
+            })
             .await
             .map_err(|e| QueryError::Other {
                 message: format!("runtime error during cancel: {e}"),
@@ -449,6 +524,28 @@ mod tests {
             }
         });
         Some(client)
+    }
+
+    #[test]
+    fn cancel_target_is_no_longer_current_once_its_statement_finishes() {
+        let tracker = Arc::new(OperationTracker::default());
+        assert_eq!(tracker.running_generation(), None);
+
+        let first = Arc::clone(&tracker).start();
+        let captured = tracker
+            .running_generation()
+            .expect("the first operation should be running");
+        drop(first);
+        assert_eq!(tracker.running_generation(), None);
+
+        let second = Arc::clone(&tracker).start();
+        assert!(!tracker.is_running(captured));
+        assert!(
+            tracker
+                .running_generation()
+                .is_some_and(|generation| generation != captured)
+        );
+        drop(second);
     }
 
     #[test]

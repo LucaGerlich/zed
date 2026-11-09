@@ -171,6 +171,12 @@ impl UserConnector {
         }
     }
 
+    /// The same TLS setup the user connection was opened with, so a cancel request is encrypted
+    /// exactly like the session it targets.
+    pub(crate) fn tls_connector(&self) -> Option<MakeTlsConnector> {
+        self.tls.clone()
+    }
+
     pub(crate) async fn open(&self) -> Result<Client, tokio_postgres::Error> {
         let client = connect_client(&self.config, self.tls.clone()).await?;
         if self.read_only {
