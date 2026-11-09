@@ -26,6 +26,31 @@ fn pretty_json_indents_objects_and_arrays_and_keeps_key_order() {
 }
 
 #[test]
+fn pretty_json_keeps_big_integers_and_decimals_byte_for_byte() {
+    assert_eq!(
+        pretty_json(r#"{"big":12345678901234567890123,"dec":1.000000000000000000001}"#),
+        "{\n  \"big\": 12345678901234567890123,\n  \"dec\": 1.000000000000000000001\n}"
+    );
+}
+
+#[test]
+fn pretty_json_keeps_strings_with_structural_characters_untouched() {
+    let raw = r#"{"text":"a{b,c}[d]:\"quoted\" \\ end","n":[]}"#;
+    assert_eq!(
+        pretty_json(raw),
+        "{\n  \"text\": \"a{b,c}[d]:\\\"quoted\\\" \\\\ end\",\n  \"n\": []\n}"
+    );
+}
+
+#[test]
+fn pretty_json_keeps_empty_containers_compact() {
+    assert_eq!(
+        pretty_json(r#"{"a":{},"b":[]}"#),
+        "{\n  \"a\": {},\n  \"b\": []\n}"
+    );
+}
+
+#[test]
 fn pretty_json_leaves_text_that_is_not_json_unchanged() {
     assert_eq!(pretty_json("{not json"), "{not json");
 }

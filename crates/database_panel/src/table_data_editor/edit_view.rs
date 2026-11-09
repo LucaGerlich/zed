@@ -113,14 +113,10 @@ impl TableDataEditor {
         )
     }
 
-    /// The preview or viewer panel that replaces the grid, if one is open.
+    /// The SQL preview that replaces the grid, if one is open.
     pub(super) fn render_overlay(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
-        let (editor, title) = match self.overlay.as_ref()? {
-            Overlay::Preview { editor } => (editor.clone(), "SQL that Save would run"),
-            Overlay::Viewer { editor, .. } => (editor.clone(), "Edit value"),
-        };
-        let is_viewer = matches!(self.overlay, Some(Overlay::Viewer { .. }));
-        let mut panel = v_flex()
+        let Overlay::Preview { editor } = self.overlay.as_ref()?;
+        let panel = v_flex()
             .size_full()
             .child(
                 h_flex()
@@ -129,21 +125,11 @@ impl TableDataEditor {
                     .gap_1()
                     .items_center()
                     .child(
-                        Label::new(title)
+                        Label::new("SQL that Save would run")
                             .size(LabelSize::XSmall)
                             .color(Color::Muted),
                     )
                     .child(div().flex_1())
-                    .when(is_viewer, |row| {
-                        row.child(
-                            Button::new("data-editor-viewer-apply", "Apply")
-                                .style(ButtonStyle::Subtle)
-                                .label_size(LabelSize::XSmall)
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.commit_viewer(window, cx);
-                                })),
-                        )
-                    })
                     .child(
                         Button::new("data-editor-overlay-close", "Close")
                             .style(ButtonStyle::Subtle)
@@ -153,16 +139,7 @@ impl TableDataEditor {
                             })),
                     ),
             )
-            .child(div().flex_1().overflow_hidden().child(editor));
-        if is_viewer {
-            panel = panel.child(
-                div().px_2().py_1().child(
-                    Label::new("Edits here are staged, like inline edits. Apply to keep them.")
-                        .size(LabelSize::XSmall)
-                        .color(Color::Muted),
-                ),
-            );
-        }
+            .child(div().flex_1().overflow_hidden().child(editor.clone()));
         Some(panel.into_any_element())
     }
 

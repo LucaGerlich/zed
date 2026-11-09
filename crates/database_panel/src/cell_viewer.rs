@@ -1,7 +1,3 @@
-//! The cell viewer: the full value of one cell in a modal, formatted so long text, JSON, bytes
-//! and arrays can be read. The formatting functions are pure; the modal reads the value it was
-//! given and never the grid's truncated display.
-
 use std::rc::Rc;
 
 use editor::Editor;
@@ -23,25 +19,21 @@ use crate::table_data_editor::TableDataEditor;
 
 const NULL_LABEL: &str = "NULL";
 
-/// Bytes shown per line of a hex dump.
 const HEX_BYTES_PER_LINE: usize = 16;
 
-/// What a viewer writes back when the user applies text or sets NULL.
 pub(crate) enum ViewerWrite {
     Text(String),
+    Empty,
     Null,
 }
 
-/// Writes a viewer's edit through the same path inline edits use. The error is shown in the viewer.
 pub(crate) type ViewerWriter = Rc<dyn Fn(ViewerWrite, &mut App) -> Result<(), String>>;
 
-/// The editable side of a viewer. `prefill` is the text the editor opens with.
 pub(crate) struct CellEditing {
     pub(crate) prefill: String,
     pub(crate) write: ViewerWriter,
 }
 
-/// Everything a viewer needs to show one cell. `editing` is None when the cell is read-only.
 pub(crate) struct CellViewerRequest {
     pub(crate) column_name: String,
     pub(crate) type_name: String,
@@ -49,7 +41,6 @@ pub(crate) struct CellViewerRequest {
     pub(crate) editing: Option<CellEditing>,
 }
 
-/// The read-only request for a result grid cell, with the full value from the grid's rows.
 pub(crate) fn grid_cell_request(
     grid: &DataGrid,
     row_index: usize,
@@ -72,17 +63,102 @@ pub(crate) fn grid_cell_request(
     })
 }
 
-/// The value re-indented with two spaces per level. Text that is not JSON is returned unchanged,
-/// so a value the database accepted as JSON is never lost to a formatting failure.
+/// Re-indents JSON text without reading its numbers into a Rust type, so every scalar keeps its
+/// exact text and key order. serde_json only checks validity; invalid text is returned unchanged.
 pub(crate) fn pretty_json(raw: &str) -> String {
-    match serde_json::from_str::<serde_json::Value>(raw) {
-        Ok(value) => serde_json::to_string_pretty(&value).unwrap_or_else(|_| raw.to_string()),
-        Err(_) => raw.to_string(),
+    if serde_json::from_str::<serde::de::IgnoredAny>(raw).is_err() {
+        return raw.to_string();
+    }
+    let tokens = json_tokens(raw);
+    let mut output = String::with_capacity(raw.len() * 2);
+    let mut depth = 0usize;
+    let mut index = 0;
+    while index < tokens.len() {
+        let token = tokens[index];
+        match token {
+            "{" | "[" => {
+                output.push_str(token);
+                let closer = if token == "{" { "}" } else { "]" };
+                if tokens.get(index + 1) == Some(&closer) {
+                    output.push_str(closer);
+                    index += 2;
+                    continue;
+                }
+                depth += 1;
+                push_line(&mut output, depth);
+            }
+            "}" | "]" => {
+                depth = depth.saturating_sub(1);
+                push_line(&mut output, depth);
+                output.push_str(token);
+            }
+            "," => {
+                output.push(',');
+                push_line(&mut output, depth);
+            }
+            ":" => output.push_str(": "),
+            scalar => output.push_str(scalar),
+        }
+        index += 1;
+    }
+    output
+}
+
+fn push_line(output: &mut String, depth: usize) {
+    output.push('\n');
+    for _ in 0..depth {
+        output.push_str("  ");
     }
 }
 
+fn json_tokens(raw: &str) -> Vec<&str> {
+    let bytes = raw.as_bytes();
+    let mut tokens = Vec::new();
+    let mut index = 0;
+    while index < bytes.len() {
+        let start = index;
+        let byte = bytes[index];
+        if byte.is_ascii_whitespace() {
+            index += 1;
+            continue;
+        }
+        if byte == b'"' {
+            index += 1;
+            let mut escaped = false;
+            while index < bytes.len() {
+                let current = bytes[index];
+                index += 1;
+                if escaped {
+                    escaped = false;
+                } else if current == b'\\' {
+                    escaped = true;
+                } else if current == b'"' {
+                    break;
+                }
+            }
+        } else if is_structural(byte) {
+            index += 1;
+        } else {
+            while index < bytes.len()
+                && !bytes[index].is_ascii_whitespace()
+                && !is_structural(bytes[index])
+                && bytes[index] != b'"'
+            {
+                index += 1;
+            }
+        }
+        if let Some(token) = raw.get(start..index) {
+            tokens.push(token);
+        }
+    }
+    tokens
+}
+
+fn is_structural(byte: u8) -> bool {
+    matches!(byte, b'{' | b'}' | b'[' | b']' | b',' | b':')
+}
+
 /// A classic hex dump: an 8-digit offset, the bytes in hex, then the printable ASCII between bars.
-/// The lines are 16 bytes each; a gap after the eighth byte keeps the columns readable.
 pub(crate) fn hex_dump(bytes: &[u8]) -> String {
     bytes
         .chunks(HEX_BYTES_PER_LINE)
@@ -118,7 +194,6 @@ fn printable_or_dot(byte: u8) -> char {
     }
 }
 
-/// One array element per line. NULL elements read `NULL`; nested arrays keep their display text.
 pub(crate) fn array_lines(elements: &[CellValue]) -> String {
     elements
         .iter()
@@ -127,8 +202,6 @@ pub(crate) fn array_lines(elements: &[CellValue]) -> String {
         .join("\n")
 }
 
-/// The full text a viewer shows for a value. NULL reads `NULL`. Bytes show as hex, or as UTF-8
-/// when `bytes_as_text` is set and the bytes are valid UTF-8.
 pub(crate) fn formatted_text(value: &CellValue, bytes_as_text: bool) -> String {
     match value {
         CellValue::Null => NULL_LABEL.to_string(),
@@ -146,7 +219,6 @@ fn bytes_text(bytes: &[u8], bytes_as_text: bool) -> String {
     }
 }
 
-/// The size shown in the viewer header, or None for NULL.
 pub(crate) fn value_size_label(value: &CellValue) -> Option<String> {
     match value {
         CellValue::Null => None,
@@ -155,8 +227,6 @@ pub(crate) fn value_size_label(value: &CellValue) -> Option<String> {
     }
 }
 
-/// The modal that shows one cell. Read-only for the result grid; for the table data editor it
-/// also applies a new value or NULL through the editor's pending changes.
 pub(crate) struct CellViewer {
     focus_handle: FocusHandle,
     column_name: String,
@@ -235,7 +305,7 @@ impl CellViewer {
         let text = if self.writer.is_some() {
             self.editor_text(cx)
         } else {
-            self.value.display()
+            formatted_text(&self.value, self.bytes_as_text)
         };
         cx.write_to_clipboard(ClipboardItem::new_string(text));
     }
@@ -311,7 +381,8 @@ impl Render for CellViewer {
         };
         let encoding_disabled = !self.bytes_as_text && !self.utf8_is_valid();
         let wrap_label = if self.wrap { "Wrap: on" } else { "Wrap: off" };
-        let body = if self.value.is_null() && !editable {
+        let is_null = self.value.is_null();
+        let body = if is_null && !editable {
             div().flex_1().child(
                 Label::new(NULL_LABEL)
                     .size(LabelSize::Small)
@@ -371,6 +442,14 @@ impl Render for CellViewer {
                     .when(editable, |row| {
                         row.child(div().flex_1())
                             .child(
+                                Button::new("cell-viewer-empty", "Set empty")
+                                    .style(ButtonStyle::Subtle)
+                                    .label_size(LabelSize::XSmall)
+                                    .on_click(cx.listener(|this, _, _window, cx| {
+                                        this.write(ViewerWrite::Empty, cx)
+                                    })),
+                            )
+                            .child(
                                 Button::new("cell-viewer-null", "Set NULL")
                                     .style(ButtonStyle::Subtle)
                                     .label_size(LabelSize::XSmall)
@@ -389,6 +468,13 @@ impl Render for CellViewer {
                             )
                     }),
             )
+            .when(editable && is_null, |column| {
+                column.child(
+                    Label::new("Current value: NULL. The editor is empty; Set empty stores '' and is not NULL.")
+                        .size(LabelSize::XSmall)
+                        .color(Color::Muted),
+                )
+            })
             .when(editable, |column| {
                 column.child(
                     Label::new("Edits are staged, like inline edits. Apply to keep them.")
@@ -407,21 +493,12 @@ impl Render for CellViewer {
     }
 }
 
-/// Opens the viewer for the cell the user has selected: the table data editor's focused cell when
-/// that editor has focus, otherwise the selected cell of the result panel.
 pub(crate) fn view_cell(
     workspace: &mut Workspace,
     window: &mut Window,
     cx: &mut Context<Workspace>,
 ) {
-    let request = match focused_table_editor(workspace, window, cx) {
-        Some(editor) => editor.update(cx, |editor, cx| editor.cell_viewer_request(cx)),
-        None => match workspace.panel::<ResultPanel>(cx) {
-            Some(panel) => panel.read(cx).cell_viewer_request(),
-            None => Err("Open a query result or a table editor to view a cell".to_string()),
-        },
-    };
-    match request {
+    match focused_cell_request(workspace, window, cx) {
         Ok(request) => {
             workspace.toggle_modal(window, cx, |window, cx| {
                 CellViewer::new(request, window, cx)
@@ -436,17 +513,25 @@ pub(crate) fn view_cell(
     }
 }
 
-fn focused_table_editor(
+/// The request for the cell focus is on: the table data editor when focus is inside it, otherwise
+/// the selected cell of the result panel. Focus inside an editor never falls through to the panel.
+pub(crate) fn focused_cell_request(
     workspace: &Workspace,
-    window: &Window,
-    cx: &App,
-) -> Option<Entity<TableDataEditor>> {
-    let editor = workspace.active_item_as::<TableDataEditor>(cx)?;
-    let focused = editor
-        .read(cx)
-        .focus_handle(cx)
-        .contains_focused(window, cx);
-    focused.then_some(editor)
+    window: &mut Window,
+    cx: &mut Context<Workspace>,
+) -> Result<CellViewerRequest, String> {
+    if let Some(editor) = workspace.active_item_as::<TableDataEditor>(cx)
+        && editor
+            .read(cx)
+            .focus_handle(cx)
+            .contains_focused(window, cx)
+    {
+        return editor.update(cx, |editor, cx| editor.cell_viewer_request(window, cx));
+    }
+    match workspace.panel::<ResultPanel>(cx) {
+        Some(panel) => panel.read(cx).cell_viewer_request(),
+        None => Err("Open a query result or a table editor to view a cell".to_string()),
+    }
 }
 
 #[cfg(test)]

@@ -41,14 +41,6 @@ pub(super) struct CellFocus {
 pub(super) enum Overlay {
     /// The SQL the pending changes would run. Read-only.
     Preview { editor: Entity<Editor> },
-    /// A multi-line editor for one cell.
-    Viewer {
-        editor: Entity<Editor>,
-        target: CellTarget,
-        column: usize,
-        prefill: String,
-        original: Option<String>,
-    },
 }
 
 impl TableDataEditor {
@@ -281,7 +273,7 @@ impl TableDataEditor {
             None => original.clone().unwrap_or_default(),
         };
         if needs_viewer(&prefill) {
-            self.open_viewer(focus.target, focus.column, prefill, original, window, cx);
+            window.dispatch_action(Box::new(crate::ViewCell), cx);
             return Ok(());
         }
         let input = cx.new(|cx| Editor::single_line(window, cx));

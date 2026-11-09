@@ -1,6 +1,6 @@
 use super::*;
 
-use crate::cell_viewer::ViewerWrite;
+use crate::cell_viewer::{ViewerWrite, focused_cell_request};
 
 #[gpui::test]
 async fn editing_a_cell_and_saving_sends_the_update(cx: &mut TestAppContext) {
@@ -349,10 +349,11 @@ async fn inserts_leave_always_identity_columns_out(cx: &mut TestAppContext) {
 async fn the_cell_viewer_applies_text_through_the_pending_changes(cx: &mut TestAppContext) {
     let session = FakeSession::new(false);
     let (editor, cx) = loaded_editor(cx, session.clone(), &keyed_tree(), Environment::Local).await;
-    let writer = editor.update_in(cx, |editor, _window, cx| {
+    let writer = editor.update_in(cx, |editor, window, cx| {
         editor.select_cell(0, 1, cx);
+        window.focus(&editor.grid_focus, cx);
         let request = editor
-            .cell_viewer_request(cx)
+            .cell_viewer_request(window, cx)
             .expect("a request for the focused cell");
         request.editing.expect("an editable cell").write
     });
@@ -370,10 +371,11 @@ async fn the_cell_viewer_applies_text_through_the_pending_changes(cx: &mut TestA
 async fn the_cell_viewer_sets_null_through_the_pending_changes(cx: &mut TestAppContext) {
     let session = FakeSession::new(false);
     let (editor, cx) = loaded_editor(cx, session.clone(), &keyed_tree(), Environment::Local).await;
-    let writer = editor.update_in(cx, |editor, _window, cx| {
+    let writer = editor.update_in(cx, |editor, window, cx| {
         editor.select_cell(0, 1, cx);
+        window.focus(&editor.grid_focus, cx);
         let request = editor
-            .cell_viewer_request(cx)
+            .cell_viewer_request(window, cx)
             .expect("a request for the focused cell");
         request.editing.expect("an editable cell").write
     });
@@ -384,4 +386,115 @@ async fn the_cell_viewer_sets_null_through_the_pending_changes(cx: &mut TestAppC
 
     let applied = session.applied();
     assert!(applied[0][0].contains("\"status\" = NULL"));
+}
+
+#[gpui::test]
+async fn the_cell_viewer_on_a_generated_column_is_read_only(cx: &mut TestAppContext) {
+    let session = FakeSession::new(false);
+    session.queue_result(identity_columns(), identity_rows());
+    let (editor, cx) =
+        loaded_editor(cx, session.clone(), &identity_tree(), Environment::Local).await;
+    editor.update_in(cx, |editor, window, cx| {
+        editor.select_cell(0, 2, cx);
+        window.focus(&editor.grid_focus, cx);
+        let request = editor
+            .cell_viewer_request(window, cx)
+            .expect("a request for the focused cell");
+        assert!(request.editing.is_none());
+    });
+}
+
+#[gpui::test]
+async fn the_cell_viewer_on_a_table_without_a_key_is_read_only(cx: &mut TestAppContext) {
+    let session = FakeSession::new(false);
+    let (editor, cx) =
+        loaded_editor(cx, session.clone(), &keyless_tree(), Environment::Local).await;
+    editor.update_in(cx, |editor, window, cx| {
+        editor.select_cell(0, 1, cx);
+        window.focus(&editor.grid_focus, cx);
+        assert!(editor.cell_viewer_request(window, cx).is_err());
+    });
+}
+
+#[gpui::test]
+async fn set_empty_stores_an_empty_string_and_not_null(cx: &mut TestAppContext) {
+    let session = FakeSession::new(false);
+    let (editor, cx) = loaded_editor(cx, session.clone(), &keyed_tree(), Environment::Local).await;
+    let writer = editor.update_in(cx, |editor, window, cx| {
+        editor.select_cell(0, 1, cx);
+        window.focus(&editor.grid_focus, cx);
+        let request = editor
+            .cell_viewer_request(window, cx)
+            .expect("a request for the focused cell");
+        request.editing.expect("an editable cell").write
+    });
+    cx.update(|_window, cx| writer(ViewerWrite::Empty, cx))
+        .expect("the empty string applies");
+    editor.update_in(cx, |editor, window, cx| editor.save(window, cx));
+    cx.run_until_parked();
+
+    let applied = session.applied();
+    assert!(applied[0][0].contains("\"status\" = ''"));
+    assert!(!applied[0][0].contains("= NULL"));
+}
+
+#[gpui::test]
+async fn the_cell_viewer_applies_text_to_an_inserted_row(cx: &mut TestAppContext) {
+    let session = FakeSession::new(false);
+    let (editor, cx) = loaded_editor(cx, session.clone(), &keyed_tree(), Environment::Local).await;
+    let writer = editor.update_in(cx, |editor, window, cx| {
+        editor.add_row(cx);
+        editor.select_cell(2, 1, cx);
+        window.focus(&editor.grid_focus, cx);
+        let request = editor
+            .cell_viewer_request(window, cx)
+            .expect("a request for the inserted cell");
+        request.editing.expect("an editable inserted cell").write
+    });
+    cx.update(|_window, cx| writer(ViewerWrite::Text("draft".to_string()), cx))
+        .expect("the text applies");
+    editor.update_in(cx, |editor, window, cx| editor.save(window, cx));
+    cx.run_until_parked();
+
+    let applied = session.applied();
+    assert!(applied[0][0].starts_with("INSERT INTO \"public\".\"orders\""));
+    assert!(applied[0][0].contains("'draft'"));
+}
+
+#[gpui::test]
+async fn view_cell_reads_the_focused_grid_cell_and_refuses_an_open_inline_edit(
+    cx: &mut TestAppContext,
+) {
+    init_test(cx);
+    let fs = FakeFs::new(cx.executor());
+    let project = Project::test(fs, [], cx).await;
+    let window = cx.add_window(|window, cx| Workspace::test_new(project.clone(), window, cx));
+    let session: Arc<dyn DatabaseSession> = FakeSession::new(false);
+    let tree = keyed_tree();
+    let source = source(session, Some(&tree));
+    window
+        .update(cx, |workspace, window, cx| {
+            open_table_data_editor(workspace, source, None, window, cx);
+        })
+        .expect("workspace window");
+    cx.run_until_parked();
+
+    window
+        .update(cx, |workspace, window, cx| {
+            let editor = workspace
+                .items_of_type::<TableDataEditor>(cx)
+                .next()
+                .expect("an open data editor");
+            editor.update(cx, |editor, cx| {
+                editor.select_cell(0, 1, cx);
+                window.focus(&editor.grid_focus, cx);
+            });
+            let request = focused_cell_request(workspace, window, cx)
+                .expect("a request for the focused grid cell");
+            assert!(request.editing.is_some());
+
+            editor.update(cx, |editor, cx| editor.begin_inline_edit(window, cx));
+            assert!(focused_cell_request(workspace, window, cx).is_err());
+        })
+        .expect("workspace window");
 }

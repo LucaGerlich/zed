@@ -42,7 +42,7 @@ pub(crate) struct DataGrid {
     sort: Option<SortSpec>,
     /// Index into `rows`, so the selection follows its row through sorting and filtering.
     selected: Option<usize>,
-    /// The selected cell's column, when a cell rather than a whole row is selected.
+    /// Set only with a cell selection; a row selection leaves it None.
     selected_column: Option<usize>,
     visible: Option<VisibleRows>,
 }
@@ -98,12 +98,10 @@ impl DataGrid {
         self.selected
     }
 
-    /// The selected cell as (row index into `rows`, column index).
     pub(crate) fn selected_cell(&self) -> Option<(usize, usize)> {
         Some((self.selected?, self.selected_column?))
     }
 
-    /// The selected cell when its row is visible under `filter`, else None.
     pub(crate) fn visible_selected_cell(&self, filter: &str) -> Option<(usize, usize)> {
         let (row, column) = self.selected_cell()?;
         self.visible_indices(filter)
@@ -111,7 +109,6 @@ impl DataGrid {
             .then_some((row, column))
     }
 
-    /// Selects one cell and its row. Clicking the selected cell again keeps it selected.
     pub(crate) fn select_cell(&mut self, row_index: usize, column_index: usize) {
         self.selected = Some(row_index);
         self.selected_column = Some(column_index);
@@ -138,7 +135,7 @@ impl DataGrid {
     }
 
     /// Selects the row at `row_index` in `rows`, or clears the selection when it is already
-    /// selected. A row selection has no selected cell.
+    /// selected.
     pub(crate) fn toggle_selection(&mut self, row_index: usize) {
         if self.selected == Some(row_index) {
             self.clear_selection();
