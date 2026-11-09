@@ -2428,3 +2428,64 @@ fn typed_commit_of_a_failed_transaction_reports_rollback_and_persists_nothing() 
     });
     assert_eq!(count_rows(&runtime, &table), 0);
 }
+
+#[test]
+fn manual_mode_runs_vacuum_without_a_transaction_and_refuses_it_inside_one() {
+    let runtime = test_runtime();
+    if !require_test_db(&runtime) {
+        return;
+    }
+    let session = manual_session(&runtime);
+    let table = unique_table("t_manual_vacuum");
+    let _scratch = ScratchTable {
+        runtime: runtime.clone(),
+        name: table.clone(),
+    };
+    create_scratch_table(&runtime, &table);
+    runtime.block_on(async {
+        session
+            .execute_user(&format!("VACUUM {table}"), 500)
+            .await
+            .unwrap();
+        assert!(!session.in_transaction());
+
+        session
+            .execute_user(&format!("INSERT INTO {table} VALUES (1)"), 500)
+            .await
+            .unwrap();
+        let refused = session
+            .execute_user(&format!("VACUUM {table}"), 500)
+            .await
+            .unwrap_err();
+        assert!(
+            refused
+                .to_string()
+                .contains("VACUUM can't run inside a transaction"),
+            "unexpected message: {refused}"
+        );
+        assert!(session.in_transaction());
+    });
+    runtime.block_on(session.rollback()).unwrap();
+    assert_eq!(count_rows(&runtime, &table), 0);
+}
+
+#[test]
+fn failed_statement_marks_the_open_transaction_aborted_until_it_ends() {
+    let runtime = test_runtime();
+    if !require_test_db(&runtime) {
+        return;
+    }
+    let session = manual_session(&runtime);
+    runtime.block_on(async {
+        session.execute_user("SELECT 1", 500).await.unwrap();
+        assert!(!session.transaction_aborted());
+        session
+            .execute_user("INSERT INTO pgblade_missing_table VALUES (1)", 500)
+            .await
+            .unwrap_err();
+        assert!(session.in_transaction());
+        assert!(session.transaction_aborted());
+    });
+    runtime.block_on(session.rollback()).unwrap();
+    assert!(!session.transaction_aborted());
+}

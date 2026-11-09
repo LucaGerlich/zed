@@ -246,6 +246,27 @@ pub fn transaction_effect(sql: &str) -> TransactionEffect {
     }
 }
 
+/// The command name when Postgres refuses the statement inside a transaction block.
+pub fn non_transactional_command(sql: &str) -> Option<String> {
+    let words = leading_words(sql, 5);
+    let word = |index: usize| words.get(index).map(String::as_str);
+    let has = |expected: &str| words.iter().any(|candidate| candidate == expected);
+    match word(0)? {
+        "VACUUM" => Some("VACUUM".to_string()),
+        "ALTER" if word(1) == Some("SYSTEM") => Some("ALTER SYSTEM".to_string()),
+        verb @ ("CREATE" | "DROP") => match word(1) {
+            Some(object @ ("DATABASE" | "TABLESPACE")) => Some(format!("{verb} {object}")),
+            _ if has("INDEX") && has("CONCURRENTLY") => Some(format!("{verb} INDEX CONCURRENTLY")),
+            _ => None,
+        },
+        "REINDEX" => ["CONCURRENTLY", "DATABASE", "SYSTEM"]
+            .into_iter()
+            .find(|option| has(option))
+            .map(|option| format!("REINDEX {option}")),
+        _ => None,
+    }
+}
+
 /// Whether the statement can be wrapped in `DECLARE ... CURSOR FOR` so its
 /// result can be paged from the server.
 pub fn is_cursor_eligible(sql: &str) -> bool {
@@ -612,5 +633,68 @@ mod tests {
         assert!(!is_unbounded_write(
             "CREATE TABLE t (id int REFERENCES u(id) ON UPDATE CASCADE garbage("
         ));
+    }
+
+    #[test]
+    fn statements_that_cannot_run_in_a_transaction_block_are_detected() {
+        assert_eq!(
+            non_transactional_command("VACUUM t").as_deref(),
+            Some("VACUUM")
+        );
+        assert_eq!(
+            non_transactional_command("  vacuum (analyze) t").as_deref(),
+            Some("VACUUM")
+        );
+        assert_eq!(
+            non_transactional_command("CREATE DATABASE d").as_deref(),
+            Some("CREATE DATABASE")
+        );
+        assert_eq!(
+            non_transactional_command("DROP DATABASE d").as_deref(),
+            Some("DROP DATABASE")
+        );
+        assert_eq!(
+            non_transactional_command("CREATE INDEX CONCURRENTLY i ON t (a)").as_deref(),
+            Some("CREATE INDEX CONCURRENTLY")
+        );
+        assert_eq!(
+            non_transactional_command("DROP INDEX CONCURRENTLY i").as_deref(),
+            Some("DROP INDEX CONCURRENTLY")
+        );
+        assert_eq!(
+            non_transactional_command("REINDEX TABLE CONCURRENTLY t").as_deref(),
+            Some("REINDEX CONCURRENTLY")
+        );
+        assert_eq!(
+            non_transactional_command("REINDEX DATABASE d").as_deref(),
+            Some("REINDEX DATABASE")
+        );
+        assert_eq!(
+            non_transactional_command("ALTER SYSTEM SET work_mem = '4MB'").as_deref(),
+            Some("ALTER SYSTEM")
+        );
+        assert_eq!(
+            non_transactional_command("CREATE TABLESPACE ts LOCATION '/x'").as_deref(),
+            Some("CREATE TABLESPACE")
+        );
+        assert_eq!(
+            non_transactional_command("DROP TABLESPACE ts").as_deref(),
+            Some("DROP TABLESPACE")
+        );
+    }
+
+    #[test]
+    fn ordinary_statements_are_not_flagged_as_non_transactional() {
+        assert_eq!(non_transactional_command("SELECT 1"), None);
+        assert_eq!(non_transactional_command("CREATE INDEX i ON t (a)"), None);
+        assert_eq!(non_transactional_command("REINDEX INDEX i"), None);
+        assert_eq!(
+            non_transactional_command("ALTER TABLE t ADD COLUMN c int"),
+            None
+        );
+        assert_eq!(
+            non_transactional_command("CREATE DATABASE"),
+            Some("CREATE DATABASE".to_string())
+        );
     }
 }

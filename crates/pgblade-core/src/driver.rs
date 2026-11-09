@@ -128,6 +128,13 @@ pub trait DatabaseSession: Send + Sync {
     /// Whether the user connection is inside an explicit transaction.
     fn in_transaction(&self) -> bool;
 
+    /// Whether a statement failed inside the open user transaction. Every statement is refused
+    /// until the transaction ends, and COMMIT ends it as a rollback. Sessions that do not track
+    /// this report false.
+    fn transaction_aborted(&self) -> bool {
+        false
+    }
+
     /// Switches the user connection between auto-commit (each statement is its own
     /// transaction, the initial mode) and manual commit (statements accumulate in one
     /// open transaction until `commit` or `rollback`). Switching does not end an open

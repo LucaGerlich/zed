@@ -2244,6 +2244,7 @@ impl ConnectionPanel {
                     }
                     HealthOutcome::Lost => {
                         tracing::warn!("health check failed, marking connection as lost");
+                        let transaction_lost = probed_session.in_transaction();
                         this.update(cx, |panel, cx| {
                             let still_current =
                                 panel
@@ -2253,11 +2254,12 @@ impl ConnectionPanel {
                                         Arc::ptr_eq(&connection.session, &probed_session)
                                     });
                             if still_current {
-                                panel.report_error(
+                                let message = if transaction_lost {
+                                    "Connection lost. An open transaction was lost with the connection."
+                                } else {
                                     "Connection lost. Click a saved connection to reconnect."
-                                        .to_string(),
-                                    cx,
-                                );
+                                };
+                                panel.report_error(message.to_string(), cx);
                                 panel.disconnect(connection_id, cx);
                             }
                         })
@@ -2630,6 +2632,7 @@ impl ConnectionPanel {
             .find(|conn| conn.id == id)
             .map(|conn| conn.name.clone())
         else {
+            tracing::warn!("delete requested for a connection that no longer exists");
             return;
         };
         let message = format!("Delete connection '{name}'?");
@@ -2751,6 +2754,17 @@ impl ConnectionPanel {
     }
 
     pub fn toggle_auto_commit(&mut self, connection_id: ConnectionId, cx: &mut Context<Self>) {
+        let Some(connection) = self.connections.get(connection_id) else {
+            return;
+        };
+        // Auto-commit would apply the next statement inside the open transaction without saying so
+        if !connection.auto_commit && connection.session.in_transaction() {
+            self.report_error(
+                "Commit or roll back the open transaction first".to_string(),
+                cx,
+            );
+            return;
+        }
         let Some(connection) = self.connections.get_mut(connection_id) else {
             return;
         };

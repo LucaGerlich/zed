@@ -217,31 +217,35 @@ pub fn init(cx: &mut App) {
             });
 
             workspace.register_action(|workspace, _: &ToggleAutoCommit, _window, cx| {
+                let Some(connection_id) = editor_connection(workspace, cx) else {
+                    notify_no_connection(workspace, cx);
+                    return;
+                };
                 if let Some(conn_panel) = workspace.panel::<ConnectionPanel>(cx) {
-                    conn_panel.update(cx, |panel, cx| {
-                        if let Some(choice) = panel.active_editor_binding() {
-                            panel.toggle_auto_commit(choice.id, cx);
-                        }
-                    });
+                    conn_panel.update(cx, |panel, cx| panel.toggle_auto_commit(connection_id, cx));
                 }
             });
 
             workspace.register_action(|workspace, _: &CommitTransaction, _window, cx| {
+                let Some(connection_id) = editor_connection(workspace, cx) else {
+                    notify_no_connection(workspace, cx);
+                    return;
+                };
                 if let Some(conn_panel) = workspace.panel::<ConnectionPanel>(cx) {
                     conn_panel.update(cx, |panel, cx| {
-                        if let Some(choice) = panel.active_editor_binding() {
-                            panel.end_transaction(choice.id, true, cx);
-                        }
+                        panel.end_transaction(connection_id, true, cx)
                     });
                 }
             });
 
             workspace.register_action(|workspace, _: &RollbackTransaction, _window, cx| {
+                let Some(connection_id) = editor_connection(workspace, cx) else {
+                    notify_no_connection(workspace, cx);
+                    return;
+                };
                 if let Some(conn_panel) = workspace.panel::<ConnectionPanel>(cx) {
                     conn_panel.update(cx, |panel, cx| {
-                        if let Some(choice) = panel.active_editor_binding() {
-                            panel.end_transaction(choice.id, false, cx);
-                        }
+                        panel.end_transaction(connection_id, false, cx)
                     });
                 }
             });
@@ -789,6 +793,28 @@ pub fn init(cx: &mut App) {
         },
     )
     .detach();
+}
+
+/// The connection bound to the active editor, which the transaction actions act on.
+fn editor_connection(
+    workspace: &Workspace,
+    cx: &App,
+) -> Option<pgblade_core::connection::ConnectionId> {
+    workspace
+        .panel::<ConnectionPanel>(cx)?
+        .read(cx)
+        .active_editor_binding()
+        .map(|choice| choice.id)
+}
+
+fn notify_no_connection(workspace: &mut Workspace, cx: &mut Context<Workspace>) {
+    workspace.show_toast(
+        workspace::Toast::new(
+            workspace::notifications::NotificationId::unique::<ConnectionPanel>(),
+            "This editor has no connection. Choose one in the status bar first.".to_string(),
+        ),
+        cx,
+    );
 }
 
 fn get_sql_from_editor(editor: &Entity<Editor>, cx: &mut Context<Workspace>) -> Option<String> {

@@ -10,7 +10,9 @@ use tokio_postgres::error::SqlState;
 use tokio_postgres::types::ToSql;
 use tokio_postgres::{CancelToken, Client, NoTls, Statement};
 
-use pgblade_core::classifier::{TransactionEffect, is_cursor_eligible, transaction_effect};
+use pgblade_core::classifier::{
+    TransactionEffect, is_cursor_eligible, non_transactional_command, transaction_effect,
+};
 use pgblade_core::data_edit::PlannedStatement;
 use pgblade_core::driver::{ApplyError, ApplyErrorKind, DatabaseSession};
 use pgblade_core::error::QueryError;
@@ -55,6 +57,9 @@ struct UserConnection {
     in_transaction: AtomicBool,
     /// When false, statements accumulate in one transaction until commit or rollback.
     auto_commit: AtomicBool,
+    /// A statement failed inside the open transaction, so the server refuses every statement
+    /// until the transaction ends. Only meaningful while `in_transaction` is set.
+    transaction_failed: AtomicBool,
 }
 
 /// Shared by every connection, so a token names one cursor in the whole process: a token from one
@@ -97,6 +102,7 @@ impl PostgresSession {
                 user_state: Mutex::new(UserState::default()),
                 in_transaction: AtomicBool::new(false),
                 auto_commit: AtomicBool::new(true),
+                transaction_failed: AtomicBool::new(false),
             }),
             user_cancel_token,
             runtime,
@@ -143,8 +149,27 @@ impl UserConnection {
             return Err(failed_transaction_error());
         }
 
-        if is_cursor_eligible(sql) {
-            return self.execute_cursor(&mut state, sql, page_size).await;
+        let result = if is_cursor_eligible(sql) {
+            self.execute_cursor(&mut state, sql, page_size).await
+        } else {
+            self.execute_statement(sql).await
+        };
+        self.note_failure(&result);
+        result
+    }
+
+    /// Runs an ordinary statement that does not open a cursor. Statements that cannot run in a
+    /// transaction block are refused inside one and run without BEGIN outside one.
+    async fn execute_statement(&self, sql: &str) -> Result<ExecutionOutcome, QueryError> {
+        if let Some(command) = non_transactional_command(sql) {
+            if self.in_transaction.load(Ordering::SeqCst) {
+                return Err(QueryError::Other {
+                    message: format!(
+                        "{command} can't run inside a transaction \u{2014} commit or roll back first"
+                    ),
+                });
+            }
+            return self.execute_direct(sql).await;
         }
 
         let effect = transaction_effect(sql);
@@ -154,6 +179,21 @@ impl UserConnection {
         let result = self.execute_direct(sql).await;
         self.apply_transaction_effect(effect, result.is_ok());
         result
+    }
+
+    /// Records that a statement failed inside the open transaction. Its server-side state is
+    /// aborted from then on.
+    fn note_failure<T>(&self, result: &Result<T, QueryError>) {
+        if result.is_err() && self.in_transaction.load(Ordering::SeqCst) {
+            self.transaction_failed.store(true, Ordering::SeqCst);
+        }
+    }
+
+    /// Sets the transaction flag. Any change clears the aborted flag: a new transaction starts
+    /// clean, and an ended one is no longer aborted.
+    fn set_in_transaction(&self, open: bool) {
+        self.in_transaction.store(open, Ordering::SeqCst);
+        self.transaction_failed.store(false, Ordering::SeqCst);
     }
 
     /// Whether a statement with this effect must first open the user's transaction: manual
@@ -179,14 +219,14 @@ impl UserConnection {
     /// caller reports the failure the user needs to see.
     async fn roll_back_failed_transaction(&self) {
         match self.batch("ROLLBACK").await {
-            Ok(()) => self.in_transaction.store(false, Ordering::SeqCst),
+            Ok(()) => self.set_in_transaction(false),
             Err(error) => tracing::warn!(%error, "failed to roll back an aborted transaction"),
         }
     }
 
     async fn open_user_transaction(&self) -> Result<(), QueryError> {
         self.batch("BEGIN").await?;
-        self.in_transaction.store(true, Ordering::SeqCst);
+        self.set_in_transaction(true);
         Ok(())
     }
 
@@ -204,12 +244,12 @@ impl UserConnection {
         }
         match self.batch(verb).await {
             Ok(()) => {
-                self.in_transaction.store(false, Ordering::SeqCst);
+                self.set_in_transaction(false);
                 Ok(())
             }
             Err(error) => {
                 match self.batch("ROLLBACK").await {
-                    Ok(()) => self.in_transaction.store(false, Ordering::SeqCst),
+                    Ok(()) => self.set_in_transaction(false),
                     Err(rollback_error) => {
                         tracing::warn!(%rollback_error, "failed to roll back after failed {verb}");
                     }
@@ -231,6 +271,7 @@ impl UserConnection {
             None => return Err(no_open_cursor_error()),
         }
         let result = self.read_page(&mut state, page_size).await;
+        self.note_failure(&result);
         if result.is_err() {
             self.abort_cursor(&mut state).await;
         }
@@ -358,6 +399,7 @@ impl UserConnection {
         });
 
         let result = self.declare_and_read(state, sql, page_size).await;
+        self.note_failure(&result);
         if result.is_err() {
             self.abort_cursor(state).await;
         }
@@ -487,7 +529,7 @@ impl UserConnection {
         self.batch("BEGIN")
             .await
             .map_err(|error| control_error("BEGIN", ApplyErrorKind::Query(error)))?;
-        self.in_transaction.store(true, Ordering::SeqCst);
+        self.set_in_transaction(true);
 
         let affected = match self.run_apply_statements(statements).await {
             Ok(affected) => affected,
@@ -496,7 +538,7 @@ impl UserConnection {
 
         match self.batch("COMMIT").await {
             Ok(()) => {
-                self.in_transaction.store(false, Ordering::SeqCst);
+                self.set_in_transaction(false);
                 Ok(affected)
             }
             Err(error) => Err(self
@@ -511,7 +553,7 @@ impl UserConnection {
     async fn rollback_apply_transaction(&self, error: ApplyError) -> ApplyError {
         match self.batch("ROLLBACK").await {
             Ok(()) => {
-                self.in_transaction.store(false, Ordering::SeqCst);
+                self.set_in_transaction(false);
                 error
             }
             Err(rollback_error) => error.with_rollback_failure(rollback_error),
@@ -522,9 +564,13 @@ impl UserConnection {
         &self,
         statements: &[PlannedStatement],
     ) -> Result<Vec<u64>, ApplyError> {
-        self.batch(APPLY_SAVEPOINT_OPEN)
-            .await
-            .map_err(|error| control_error(APPLY_SAVEPOINT_OPEN, ApplyErrorKind::Query(error)))?;
+        if let Err(error) = self.batch(APPLY_SAVEPOINT_OPEN).await {
+            self.transaction_failed.store(true, Ordering::SeqCst);
+            return Err(control_error(
+                APPLY_SAVEPOINT_OPEN,
+                ApplyErrorKind::Query(error),
+            ));
+        }
 
         let affected = match self.run_apply_statements(statements).await {
             Ok(affected) => affected,
@@ -551,8 +597,14 @@ impl UserConnection {
             Err(rollback_error) => Err(rollback_error),
         };
         match rollback {
-            Ok(()) => error,
-            Err(rollback_error) => error.with_rollback_failure(rollback_error),
+            Ok(()) => {
+                self.transaction_failed.store(false, Ordering::SeqCst);
+                error
+            }
+            Err(rollback_error) => {
+                self.transaction_failed.store(true, Ordering::SeqCst);
+                error.with_rollback_failure(rollback_error)
+            }
         }
     }
 
@@ -588,13 +640,9 @@ impl UserConnection {
 
     fn apply_transaction_effect(&self, effect: TransactionEffect, succeeded: bool) {
         match effect {
-            TransactionEffect::Begin if succeeded => {
-                self.in_transaction.store(true, Ordering::SeqCst)
-            }
-            TransactionEffect::End => self.in_transaction.store(false, Ordering::SeqCst),
-            TransactionEffect::EndOnSuccess if succeeded => {
-                self.in_transaction.store(false, Ordering::SeqCst)
-            }
+            TransactionEffect::Begin if succeeded => self.set_in_transaction(true),
+            TransactionEffect::End => self.set_in_transaction(false),
+            TransactionEffect::EndOnSuccess if succeeded => self.set_in_transaction(false),
             _ => {}
         }
     }
@@ -692,6 +740,10 @@ impl DatabaseSession for PostgresSession {
 
     fn in_transaction(&self) -> bool {
         self.user.in_transaction.load(Ordering::SeqCst)
+    }
+
+    fn transaction_aborted(&self) -> bool {
+        self.user.transaction_failed.load(Ordering::SeqCst)
     }
 
     fn set_auto_commit(&self, enabled: bool) {

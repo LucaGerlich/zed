@@ -138,6 +138,12 @@ impl Render for DatabaseStatusItem {
         let auto_commit = binding
             .as_ref()
             .is_none_or(|choice| panel.read(cx).auto_commit(choice.id));
+        let transaction_aborted = binding.as_ref().is_some_and(|choice| {
+            panel
+                .read(cx)
+                .session(choice.id)
+                .is_some_and(|session| session.transaction_aborted())
+        });
         let connection_id = binding.as_ref().map(|choice| choice.id);
 
         let (icon_color, text_color, label, tooltip) = match binding {
@@ -206,29 +212,39 @@ impl Render for DatabaseStatusItem {
         };
 
         let mut row = h_flex().gap_1().child(status).child(mode);
+        if transaction_aborted {
+            row = row.child(
+                Label::new("\u{25CF} Transaction aborted")
+                    .size(LabelSize::Small)
+                    .color(Color::Error),
+            );
+        } else if transaction_open {
+            row = row.child(
+                Label::new("\u{25CF} Transaction")
+                    .size(LabelSize::Small)
+                    .color(Color::Warning),
+            );
+        }
         if transaction_open {
-            row = row
-                .child(
-                    Label::new("\u{25CF} Transaction")
-                        .size(LabelSize::Small)
-                        .color(Color::Warning),
-                )
-                .child(
+            // An aborted transaction cannot commit: offering Commit would only fail
+            if !transaction_aborted {
+                row = row.child(
                     ButtonLike::new("database-commit")
                         .child(Label::new("Commit").size(LabelSize::Small))
                         .tooltip(Tooltip::text("Commit the open transaction"))
                         .on_click(cx.listener(move |this, _event, _window, cx| {
                             this.end_transaction(connection_id, true, cx)
                         })),
-                )
-                .child(
-                    ButtonLike::new("database-rollback")
-                        .child(Label::new("Rollback").size(LabelSize::Small))
-                        .tooltip(Tooltip::text("Roll back the open transaction"))
-                        .on_click(cx.listener(move |this, _event, _window, cx| {
-                            this.end_transaction(connection_id, false, cx)
-                        })),
                 );
+            }
+            row = row.child(
+                ButtonLike::new("database-rollback")
+                    .child(Label::new("Rollback").size(LabelSize::Small))
+                    .tooltip(Tooltip::text("Roll back the open transaction"))
+                    .on_click(cx.listener(move |this, _event, _window, cx| {
+                        this.end_transaction(connection_id, false, cx)
+                    })),
+            );
         }
         row.into_any_element()
     }
