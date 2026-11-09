@@ -372,6 +372,8 @@ struct ActiveConnection {
     // Never read: held so the ssh process lives until this connection is dropped
     _ssh_tunnel: Option<SshTunnel>,
     schema_tree: Option<SchemaTree>,
+    // Why the last schema load failed; shown under the connection node
+    schema_error: Option<String>,
     connected_at: std::time::Instant,
     // Background loops; dropping a task cancels its loop
     health_check_task: Option<Task<()>>,
@@ -1026,6 +1028,7 @@ impl ConnectionPanel {
                                 connected_at: std::time::Instant::now(),
                                 health_check_task: None,
                                 schema_task: None,
+                                schema_error: None,
                             },
                         );
                         tracing::info!("database connection established");
@@ -1102,6 +1105,7 @@ impl ConnectionPanel {
 
         if let Some(entry) = self.connections.get_mut(connection_id) {
             entry.schema_task = Some(task);
+            entry.schema_error = None;
         }
     }
 
@@ -1135,6 +1139,7 @@ impl ConnectionPanel {
             }
         }
         entry.schema_tree = Some(tree);
+        entry.schema_error = None;
         self.sync_completion_items();
         cx.notify();
     }
@@ -1155,6 +1160,7 @@ impl ConnectionPanel {
             return;
         }
         entry.schema_tree = None;
+        entry.schema_error = Some(message.clone());
         self.sync_completion_items();
         self.report_error(message, cx);
     }
@@ -1290,6 +1296,12 @@ impl ConnectionPanel {
         self.connections
             .get(connection_id)
             .map(|connection| &connection.profile)
+    }
+
+    pub fn schema_error(&self, connection_id: ConnectionId) -> Option<&str> {
+        self.connections
+            .get(connection_id)
+            .and_then(|connection| connection.schema_error.as_deref())
     }
 
     pub fn schema_tree(&self, connection_id: ConnectionId) -> Option<&SchemaTree> {
@@ -1460,6 +1472,12 @@ impl ConnectionPanel {
             }
         })
         .detach();
+    }
+
+    /// Child-row actions (SQL generation, previews, admin queries) run on the
+    /// active connection, so they are offered only for it.
+    fn is_actionable(&self, connection_id: ConnectionId) -> bool {
+        self.active_connection_id() == Some(connection_id)
     }
 
     fn toggle_node(&mut self, key: &NodeKey, cx: &mut Context<Self>) {
@@ -1969,6 +1987,7 @@ impl ConnectionPanel {
         depth: usize,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        let actionable = self.is_actionable(key.connection());
         let node_id = key.element_id();
         let id = SharedString::from(format!("tree-{node_id}"));
         let trigger_for_src = trigger_name.to_string();
@@ -1979,22 +1998,24 @@ impl ConnectionPanel {
             .indent_level(depth)
             .indent_step_size(px(12.))
             .spacing(ListItemSpacing::ExtraDense)
-            .end_slot_on_hover(
-                IconButton::new(SharedString::from(format!("src-{node_id}")), IconName::Code)
-                    .icon_size(IconSize::XSmall)
-                    .icon_color(Color::Muted)
-                    .style(ButtonStyle::Subtle)
-                    .tooltip(Tooltip::text("View Source"))
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        this.show_trigger_source(
-                            &trigger_for_src,
-                            &table_for_src,
-                            &schema_for_src,
-                            window,
-                            cx,
-                        );
-                    })),
-            )
+            .when(actionable, |item| {
+                item.end_slot_on_hover(
+                    IconButton::new(SharedString::from(format!("src-{node_id}")), IconName::Code)
+                        .icon_size(IconSize::XSmall)
+                        .icon_color(Color::Muted)
+                        .style(ButtonStyle::Subtle)
+                        .tooltip(Tooltip::text("View Source"))
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.show_trigger_source(
+                                &trigger_for_src,
+                                &table_for_src,
+                                &schema_for_src,
+                                window,
+                                cx,
+                            );
+                        })),
+                )
+            })
             .child(
                 h_flex()
                     .gap_1()
@@ -2162,6 +2183,7 @@ impl ConnectionPanel {
         depth: usize,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        let actionable = self.is_actionable(key.connection());
         let node_id = key.element_id();
         let id = SharedString::from(format!("tree-{node_id}"));
         let func_for_src = func_name.to_string();
@@ -2171,16 +2193,18 @@ impl ConnectionPanel {
             .indent_level(depth)
             .indent_step_size(px(12.))
             .spacing(ListItemSpacing::ExtraDense)
-            .end_slot_on_hover(
-                IconButton::new(SharedString::from(format!("src-{node_id}")), IconName::Code)
-                    .icon_size(IconSize::XSmall)
-                    .icon_color(Color::Muted)
-                    .style(ButtonStyle::Subtle)
-                    .tooltip(Tooltip::text("View Source"))
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        this.show_function_source(&func_for_src, &schema_for_src, window, cx);
-                    })),
-            )
+            .when(actionable, |item| {
+                item.end_slot_on_hover(
+                    IconButton::new(SharedString::from(format!("src-{node_id}")), IconName::Code)
+                        .icon_size(IconSize::XSmall)
+                        .icon_color(Color::Muted)
+                        .style(ButtonStyle::Subtle)
+                        .tooltip(Tooltip::text("View Source"))
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.show_function_source(&func_for_src, &schema_for_src, window, cx);
+                        })),
+                )
+            })
             .child(
                 h_flex()
                     .gap_1()
@@ -2223,6 +2247,7 @@ impl ConnectionPanel {
         let node_id = key.element_id();
         let is_expanded = self.expanded_nodes.contains(key);
         let id = SharedString::from(format!("tree-{node_id}"));
+        let actionable = self.is_actionable(key.connection());
         let key_owned = key.clone();
         let schema_owned = schema_name.to_string();
         let table_owned = table_name.to_string();
@@ -2381,7 +2406,7 @@ impl ConnectionPanel {
                 }
             }))
             .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
-                if event.click_count() >= 2 {
+                if event.click_count() >= 2 && actionable {
                     // Double-click: preview table data
                     this.preview_table(&schema_owned, &table_owned, window, cx);
                 } else {
@@ -2389,7 +2414,7 @@ impl ConnectionPanel {
                     this.toggle_node(&key_owned, cx);
                 }
             }))
-            .end_slot_on_hover(hover_actions)
+            .when(actionable, |item| item.end_slot_on_hover(hover_actions))
             .child(
                 h_flex()
                     .gap_1()
@@ -2743,15 +2768,21 @@ impl ConnectionPanel {
             return rows;
         }
         let Some(tree) = self.schema_tree(connection_id) else {
-            rows.push(
-                div()
+            let status = match self.schema_error(connection_id) {
+                Some(message) => div()
+                    .px_2()
+                    .py_1()
+                    .text_xs()
+                    .text_color(cx.theme().status().error)
+                    .child(message.to_string()),
+                None => div()
                     .px_2()
                     .py_1()
                     .text_xs()
                     .text_color(cx.theme().colors().text_disabled)
-                    .child("Loading schema...")
-                    .into_any_element(),
-            );
+                    .child("Loading schema..."),
+            };
+            rows.push(status.into_any_element());
             return rows;
         };
         let Some(profile) = self.profile(connection_id) else {
@@ -2773,80 +2804,81 @@ impl ConnectionPanel {
             }
         }
 
-        // Server admin section divider and nodes
-        rows.push(
-            div()
-                .h(px(1.))
-                .w_full()
-                .my_1()
-                .bg(cx.theme().colors().border)
-                .into_any_element(),
-        );
+        if self.is_actionable(connection_id) {
+            // Server admin section divider and nodes
+            rows.push(
+                div()
+                    .h(px(1.))
+                    .w_full()
+                    .my_1()
+                    .bg(cx.theme().colors().border)
+                    .into_any_element(),
+            );
 
-        rows.push(
-            div()
-                .px_2()
-                .py_1()
-                .child(
-                    Label::new("SERVER")
-                        .size(LabelSize::XSmall)
-                        .weight(FontWeight::SEMIBOLD)
-                        .color(Color::Muted),
-                )
-                .into_any_element(),
-        );
+            rows.push(
+                div()
+                    .px_2()
+                    .py_1()
+                    .child(
+                        Label::new("SERVER")
+                            .size(LabelSize::XSmall)
+                            .weight(FontWeight::SEMIBOLD)
+                            .color(Color::Muted),
+                    )
+                    .into_any_element(),
+            );
 
-        let admin_items: Vec<(&str, &str, IconName, &str)> = vec![
-            (
-                "admin:roles",
-                "Roles & Users",
-                IconName::Person,
-                "SELECT rolname AS role, rolsuper AS superuser, \
+            let admin_items: Vec<(&str, &str, IconName, &str)> = vec![
+                (
+                    "admin:roles",
+                    "Roles & Users",
+                    IconName::Person,
+                    "SELECT rolname AS role, rolsuper AS superuser, \
                      rolcreaterole AS can_create_role, rolcreatedb AS can_create_db, \
                      rolcanlogin AS can_login, rolconnlimit AS conn_limit \
                      FROM pg_roles WHERE rolname NOT LIKE 'pg_%' ORDER BY rolname",
-            ),
-            (
-                "admin:sessions",
-                "Active Sessions",
-                IconName::Clock,
-                "SELECT pid, usename AS user_name, datname AS database, state, \
+                ),
+                (
+                    "admin:sessions",
+                    "Active Sessions",
+                    IconName::Clock,
+                    "SELECT pid, usename AS user_name, datname AS database, state, \
                      CASE WHEN state = 'active' THEN (now() - query_start)::text \
                      ELSE '' END AS duration, LEFT(query, 200) AS query \
                      FROM pg_stat_activity WHERE datname IS NOT NULL \
                      ORDER BY state DESC, query_start",
-            ),
-            (
-                "admin:settings",
-                "Server Settings",
-                IconName::Filter,
-                "SELECT name, setting, unit, short_desc \
+                ),
+                (
+                    "admin:settings",
+                    "Server Settings",
+                    IconName::Filter,
+                    "SELECT name, setting, unit, short_desc \
                      FROM pg_settings WHERE source != 'default' ORDER BY name",
-            ),
-            (
-                "admin:extensions",
-                "Extensions",
-                IconName::Plus,
-                "SELECT extname AS name, extversion AS version, \
+                ),
+                (
+                    "admin:extensions",
+                    "Extensions",
+                    IconName::Plus,
+                    "SELECT extname AS name, extversion AS version, \
                      n.nspname AS schema \
                      FROM pg_extension e \
                      JOIN pg_namespace n ON n.oid = e.extnamespace \
                      ORDER BY extname",
-            ),
-            (
-                "admin:tablespaces",
-                "Tablespaces",
-                IconName::Server,
-                "SELECT spcname AS tablespace, \
+                ),
+                (
+                    "admin:tablespaces",
+                    "Tablespaces",
+                    IconName::Server,
+                    "SELECT spcname AS tablespace, \
                      pg_size_pretty(pg_tablespace_size(spcname)) AS size, \
                      spcowner::regrole AS owner \
                      FROM pg_tablespace ORDER BY spcname",
-            ),
-            (
-                "admin:locks",
-                "Lock Monitor",
-                IconName::Lock,
-                "SELECT blocked_locks.pid AS blocked_pid, \
+                ),
+                (
+                    "admin:locks",
+                    "Lock Monitor",
+                    IconName::Lock,
+                    "SELECT blocked_locks.pid AS blocked_pid, \
                      LEFT(blocked_activity.query, 100) AS blocked_query, \
                      blocking_locks.pid AS blocking_pid, \
                      LEFT(blocking_activity.query, 100) AS blocking_query \
@@ -2861,12 +2893,12 @@ impl ConnectionPanel {
                      JOIN pg_catalog.pg_stat_activity blocking_activity \
                          ON blocking_activity.pid = blocking_locks.pid \
                      WHERE NOT blocked_locks.granted",
-            ),
-            (
-                "admin:activity",
-                "Database Activity",
-                IconName::DatabaseZap,
-                "SELECT datname AS database, numbackends AS connections, \
+                ),
+                (
+                    "admin:activity",
+                    "Database Activity",
+                    IconName::DatabaseZap,
+                    "SELECT datname AS database, numbackends AS connections, \
                      xact_commit AS commits, xact_rollback AS rollbacks, \
                      blks_read AS disk_reads, blks_hit AS cache_hits, \
                      CASE WHEN blks_read + blks_hit > 0 \
@@ -2875,12 +2907,12 @@ impl ConnectionPanel {
                      tup_inserted + tup_updated + tup_deleted AS dml_ops \
                      FROM pg_stat_database WHERE datname NOT LIKE 'template%' \
                      ORDER BY numbackends DESC",
-            ),
-            (
-                "admin:health",
-                "Health Check",
-                IconName::Info,
-                "WITH db_size AS (\
+                ),
+                (
+                    "admin:health",
+                    "Health Check",
+                    IconName::Info,
+                    "WITH db_size AS (\
                          SELECT pg_size_pretty(pg_database_size(current_database())) AS database_size\
                      ), connections AS (\
                          SELECT count(*) AS total, \
@@ -2902,28 +2934,29 @@ impl ConnectionPanel {
                      UNION ALL SELECT 'Cache Hit %', hit_pct::text FROM cache \
                      UNION ALL SELECT 'Tables', total::text FROM tables \
                      UNION ALL SELECT 'Dead Tuples', dead_tuples::text FROM tables",
-            ),
-        ];
+                ),
+            ];
 
-        for (id, label, icon, sql) in &admin_items {
-            let sql_owned = sql.to_string();
+            for (id, label, icon, sql) in &admin_items {
+                let sql_owned = sql.to_string();
 
-            rows.push(
-                ListItem::new(SharedString::from(format!("tree-{id}")))
-                    .indent_level(1)
-                    .indent_step_size(px(12.))
-                    .spacing(ListItemSpacing::ExtraDense)
-                    .child(
-                        h_flex()
-                            .gap_1()
-                            .child(Icon::new(*icon).size(IconSize::XSmall).color(Color::Muted))
-                            .child(Label::new(label.to_string()).size(LabelSize::Small)),
-                    )
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        this.execute_metadata_in_result_panel(&sql_owned, window, cx);
-                    }))
-                    .into_any_element(),
-            );
+                rows.push(
+                    ListItem::new(SharedString::from(format!("tree-{id}")))
+                        .indent_level(1)
+                        .indent_step_size(px(12.))
+                        .spacing(ListItemSpacing::ExtraDense)
+                        .child(
+                            h_flex()
+                                .gap_1()
+                                .child(Icon::new(*icon).size(IconSize::XSmall).color(Color::Muted))
+                                .child(Label::new(label.to_string()).size(LabelSize::Small)),
+                        )
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.execute_metadata_in_result_panel(&sql_owned, window, cx);
+                        }))
+                        .into_any_element(),
+                );
+            }
         }
         rows
     }
@@ -3421,19 +3454,21 @@ impl ConnectionPanel {
                 })
             });
 
-        let mut node = v_flex().child(menu_row);
+        // Only the header row selects: rows of the schema tree below never
+        // change the selection, so a query cannot silently run on another connection.
+        let header = if connected {
+            div().child(menu_row).on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, _, _window, cx| {
+                    this.select_connection(connection_id, cx);
+                }),
+            )
+        } else {
+            div().child(menu_row)
+        };
+        let mut node = v_flex().child(header);
         if connected {
-            // Mouse-down on any row of a connection selects it, so the actions
-            // below act on the connection the user clicked.
-            let subtree = self.render_connection_subtree(connection_id, cx);
-            node = node
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(move |this, _, _window, cx| {
-                        this.select_connection(connection_id, cx);
-                    }),
-                )
-                .children(subtree);
+            node = node.children(self.render_connection_subtree(connection_id, cx));
         }
         node.into_any_element()
     }
