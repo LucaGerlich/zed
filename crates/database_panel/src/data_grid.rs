@@ -42,6 +42,8 @@ pub(crate) struct DataGrid {
     sort: Option<SortSpec>,
     /// Index into `rows`, so the selection follows its row through sorting and filtering.
     selected: Option<usize>,
+    /// The selected cell's column, when a cell rather than a whole row is selected.
+    selected_column: Option<usize>,
     visible: Option<VisibleRows>,
 }
 
@@ -60,6 +62,7 @@ impl DataGrid {
             rows: Arc::new(rows),
             sort: None,
             selected: None,
+            selected_column: None,
             visible: None,
         }
     }
@@ -95,6 +98,25 @@ impl DataGrid {
         self.selected
     }
 
+    /// The selected cell as (row index into `rows`, column index).
+    pub(crate) fn selected_cell(&self) -> Option<(usize, usize)> {
+        Some((self.selected?, self.selected_column?))
+    }
+
+    /// The selected cell when its row is visible under `filter`, else None.
+    pub(crate) fn visible_selected_cell(&self, filter: &str) -> Option<(usize, usize)> {
+        let (row, column) = self.selected_cell()?;
+        self.visible_indices(filter)
+            .contains(&row)
+            .then_some((row, column))
+    }
+
+    /// Selects one cell and its row. Clicking the selected cell again keeps it selected.
+    pub(crate) fn select_cell(&mut self, row_index: usize, column_index: usize) {
+        self.selected = Some(row_index);
+        self.selected_column = Some(column_index);
+    }
+
     /// The selected row's index into `rows` when the row is visible under `filter`, else None.
     pub(crate) fn visible_selection(&self, filter: &str) -> Option<usize> {
         let row = self.selected?;
@@ -116,17 +138,19 @@ impl DataGrid {
     }
 
     /// Selects the row at `row_index` in `rows`, or clears the selection when it is already
-    /// selected.
+    /// selected. A row selection has no selected cell.
     pub(crate) fn toggle_selection(&mut self, row_index: usize) {
-        self.selected = if self.selected == Some(row_index) {
-            None
+        if self.selected == Some(row_index) {
+            self.clear_selection();
         } else {
-            Some(row_index)
-        };
+            self.selected = Some(row_index);
+            self.selected_column = None;
+        }
     }
 
     pub(crate) fn clear_selection(&mut self) {
         self.selected = None;
+        self.selected_column = None;
     }
 
     /// Replaces the rows and keeps the sort and selection.
@@ -243,6 +267,7 @@ pub(crate) fn render_table(
     let columns = grid.columns();
     let sort = grid.sort_spec();
     let selected = grid.selected();
+    let selected_cell = grid.selected_cell();
     let selection_bg = cx.theme().colors().element_selected;
 
     let mut header_cells: Vec<AnyElement> = vec![
@@ -323,6 +348,7 @@ pub(crate) fn render_table(
                             } else {
                                 label
                             };
+                            let highlighted = selected_cell == Some((row_index, column_index));
                             cells.push(match &on_cell_click {
                                 Some(on_click) => {
                                     let on_click = Rc::clone(on_click);
@@ -337,9 +363,13 @@ pub(crate) fn render_table(
                                             cx.stop_propagation();
                                         })
                                         .child(label)
+                                        .when(highlighted, |cell| cell.bg(selection_bg))
                                         .into_any_element()
                                 }
-                                None => label.into_any_element(),
+                                None => div()
+                                    .child(label)
+                                    .when(highlighted, |cell| cell.bg(selection_bg))
+                                    .into_any_element(),
                             });
                         }
                         cells

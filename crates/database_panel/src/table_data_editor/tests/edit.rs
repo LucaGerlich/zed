@@ -1,5 +1,7 @@
 use super::*;
 
+use crate::cell_viewer::ViewerWrite;
+
 #[gpui::test]
 async fn editing_a_cell_and_saving_sends_the_update(cx: &mut TestAppContext) {
     let session = FakeSession::new(false);
@@ -341,4 +343,45 @@ async fn inserts_leave_always_identity_columns_out(cx: &mut TestAppContext) {
     assert_eq!(applied.len(), 1);
     assert!(applied[0][0].starts_with("INSERT INTO \"public\".\"orders\""));
     assert!(!applied[0][0].contains("serial_id"), "{}", applied[0][0]);
+}
+
+#[gpui::test]
+async fn the_cell_viewer_applies_text_through_the_pending_changes(cx: &mut TestAppContext) {
+    let session = FakeSession::new(false);
+    let (editor, cx) = loaded_editor(cx, session.clone(), &keyed_tree(), Environment::Local).await;
+    let writer = editor.update_in(cx, |editor, _window, cx| {
+        editor.select_cell(0, 1, cx);
+        let request = editor
+            .cell_viewer_request(cx)
+            .expect("a request for the focused cell");
+        request.editing.expect("an editable cell").write
+    });
+    cx.update(|_window, cx| writer(ViewerWrite::Text("closed".to_string()), cx))
+        .expect("the text applies");
+    editor.read_with(cx, |editor, _| assert_eq!(editor.pending.change_count(), 1));
+    editor.update_in(cx, |editor, window, cx| editor.save(window, cx));
+    cx.run_until_parked();
+
+    let applied = session.applied();
+    assert!(applied[0][0].starts_with("UPDATE \"public\".\"orders\" SET \"status\" = 'closed'"));
+}
+
+#[gpui::test]
+async fn the_cell_viewer_sets_null_through_the_pending_changes(cx: &mut TestAppContext) {
+    let session = FakeSession::new(false);
+    let (editor, cx) = loaded_editor(cx, session.clone(), &keyed_tree(), Environment::Local).await;
+    let writer = editor.update_in(cx, |editor, _window, cx| {
+        editor.select_cell(0, 1, cx);
+        let request = editor
+            .cell_viewer_request(cx)
+            .expect("a request for the focused cell");
+        request.editing.expect("an editable cell").write
+    });
+    cx.update(|_window, cx| writer(ViewerWrite::Null, cx))
+        .expect("NULL applies");
+    editor.update_in(cx, |editor, window, cx| editor.save(window, cx));
+    cx.run_until_parked();
+
+    let applied = session.applied();
+    assert!(applied[0][0].contains("\"status\" = NULL"));
 }

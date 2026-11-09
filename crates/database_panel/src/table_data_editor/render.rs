@@ -265,6 +265,7 @@ impl Render for TableDataEditor {
         };
         v_flex()
             .size_full()
+            .key_context("PgTableDataEditor")
             .track_focus(&self.focus_handle)
             .child(self.render_toolbar(cx))
             .when_some(banner, |column, (text, color)| {
@@ -305,7 +306,9 @@ impl Render for TableDataEditor {
                     .flex_1()
                     .overflow_hidden()
                     .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                        // Shift+Enter opens the cell viewer, so it must not start an edit.
                         if event.keystroke.key == "enter"
+                            && !event.keystroke.modifiers.shift
                             && this.inline_edit.is_none()
                             && this.overlay.is_none()
                         {

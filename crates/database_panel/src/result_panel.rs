@@ -12,8 +12,11 @@ use ui::{
 use workspace::Workspace;
 use workspace::dock::{DockPosition, Panel, PanelEvent};
 
+use crate::cell_viewer::{CellViewerRequest, grid_cell_request};
 use crate::connection_panel::{escape_sql_identifier, sql_string_literal};
-use crate::data_grid::{DataGrid, GridCallback, SortSpec, TableOptions, render_table};
+use crate::data_grid::{
+    CellCallback, DataGrid, GridCallback, SortSpec, TableOptions, render_table,
+};
 use crate::{PERFORMANCE_ITERATIONS, PERFORMANCE_PAGE_SIZE, PerformanceSample, performance_report};
 use pgblade_core::classifier::classify_sql;
 use pgblade_core::driver::DatabaseSession;
@@ -1188,6 +1191,25 @@ impl ResultPanel {
         cx.notify();
     }
 
+    /// Select a cell by its row and column index, for the cell viewer and cell actions.
+    fn select_cell(&mut self, row_index: usize, column_index: usize, cx: &mut Context<Self>) {
+        if let Some(grid) = self.active_grid_mut() {
+            grid.select_cell(row_index, column_index);
+        }
+        cx.notify();
+    }
+
+    /// The request for the selected cell of the active result, read from the grid's full values.
+    pub(crate) fn cell_viewer_request(&self) -> Result<CellViewerRequest, String> {
+        let grid = self
+            .active_grid()
+            .ok_or_else(|| "Open a query result to view a cell".to_string())?;
+        let (row_index, column_index) = grid
+            .visible_selected_cell(&self.filter_text)
+            .ok_or_else(|| "Select a cell first".to_string())?;
+        grid_cell_request(grid, row_index, column_index)
+    }
+
     fn sort_active_column(&mut self, column: usize, cx: &mut Context<Self>) {
         if let Some(grid) = self.active_grid_mut() {
             grid.toggle_sort(column);
@@ -1951,6 +1973,21 @@ impl ResultPanel {
                     .ok();
             })
         };
+        let on_cell_click: CellCallback = {
+            let this = this.clone();
+            Rc::new(
+                move |row_index: usize,
+                      column_index: usize,
+                      _double_click: bool,
+                      _window: &mut Window,
+                      cx: &mut App| {
+                    this.update(cx, |panel, cx| {
+                        panel.select_cell(row_index, column_index, cx)
+                    })
+                    .ok();
+                },
+            )
+        };
         let on_select: GridCallback =
             Rc::new(move |position: usize, _window: &mut Window, cx: &mut App| {
                 this.update(cx, |panel, cx| panel.select_row(position, cx))
@@ -1965,7 +2002,7 @@ impl ResultPanel {
                 overrides: None,
                 on_sort,
                 on_select,
-                on_cell_click: None,
+                on_cell_click: Some(on_cell_click),
             },
             cx,
         );
@@ -2717,6 +2754,7 @@ impl Render for ResultPanel {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let mut panel = div()
             .id("result-panel")
+            .key_context("PgResultGrid")
             .track_focus(&self.focus_handle)
             .size_full()
             .flex()

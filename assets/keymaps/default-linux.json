@@ -1732,4 +1732,16 @@
       "escape": "tabular_data::ClearSelection",
     },
   },
+  {
+    "context": "PgResultGrid",
+    "bindings": {
+      "enter": "database_panel::ViewCell",
+    },
+  },
+  {
+    "context": "PgTableDataEditor",
+    "bindings": {
+      "shift-enter": "database_panel::ViewCell",
+    },
+  },
 ]

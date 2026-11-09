@@ -16,7 +16,8 @@ fn unsupported_message(type_name: &str) -> String {
     format!("A value of type {type_name} cannot be edited here")
 }
 
-const ROW_NOT_LOADED: &str = "The selected row is no longer loaded \u{2014} select it again";
+pub(super) const ROW_NOT_LOADED: &str =
+    "The selected row is no longer loaded \u{2014} select it again";
 
 /// A single-line input open over the active cell. `prefill` is the text it opened with. Committing
 /// that same text changes nothing. `original` is the stored value's text, or None for an insert.
@@ -390,7 +391,7 @@ impl TableDataEditor {
     /// Set NULL and Set empty string follow the rules of typed text: a table row already holding
     /// that value changes nothing, and setting it over a typed edit puts the original back.
     /// Unsupported values are refused.
-    fn apply_cell_action(
+    pub(super) fn apply_cell_action(
         &mut self,
         focus: CellFocus,
         row_index: usize,
@@ -416,7 +417,7 @@ impl TableDataEditor {
         self.apply_edit(focus.target, focus.column, edit)
     }
 
-    fn cell_value(&self, row_index: usize, column: usize) -> CellValue {
+    pub(super) fn cell_value(&self, row_index: usize, column: usize) -> CellValue {
         self.grid
             .as_ref()
             .and_then(|grid| grid.rows().get(row_index))

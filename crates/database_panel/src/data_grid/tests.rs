@@ -262,3 +262,54 @@ fn long_cell_text_is_cut_for_display() {
     assert_eq!(text.chars().count(), 503);
     assert!(text.ends_with("..."));
 }
+
+#[test]
+fn selecting_a_cell_selects_its_row_too() {
+    let rows = vec![
+        vec![CellValue::Integer(1), CellValue::Integer(2)],
+        vec![CellValue::Integer(3), CellValue::Integer(4)],
+    ];
+    let mut grid = DataGrid::new(vec![integer_column("a"), integer_column("b")], rows);
+    grid.select_cell(1, 0);
+    assert_eq!(grid.selected_cell(), Some((1, 0)));
+    assert_eq!(grid.selected(), Some(1));
+}
+
+#[test]
+fn row_selection_clears_the_selected_cell() {
+    let rows = vec![
+        vec![CellValue::Integer(1), CellValue::Integer(2)],
+        vec![CellValue::Integer(3), CellValue::Integer(4)],
+    ];
+    let mut grid = DataGrid::new(vec![integer_column("a"), integer_column("b")], rows);
+    grid.select_cell(1, 1);
+    grid.toggle_selection(0);
+    assert_eq!(grid.selected_cell(), None);
+    assert_eq!(grid.selected(), Some(0));
+    grid.clear_selection();
+    assert_eq!(grid.selected(), None);
+}
+
+#[test]
+fn selected_cell_is_hidden_when_its_row_is_filtered_out() {
+    let rows = vec![
+        vec![CellValue::Text("alpha".to_string()), CellValue::Integer(1)],
+        vec![CellValue::Text("beta".to_string()), CellValue::Integer(2)],
+    ];
+    let mut grid = DataGrid::new(vec![text_column("name"), integer_column("n")], rows);
+    grid.select_cell(1, 0);
+    assert_eq!(grid.visible_selected_cell("beta"), Some((1, 0)));
+    assert_eq!(grid.visible_selected_cell("alpha"), None);
+}
+
+#[test]
+fn selected_cell_follows_its_row_through_sorting() {
+    let mut grid = DataGrid::new(vec![integer_column("id")], integer_rows(&[3, 1, 2]));
+    grid.select_cell(0, 0);
+    grid.toggle_sort(0);
+    assert_eq!(grid.visible_selected_cell(""), Some((0, 0)));
+    assert!(matches!(
+        grid.rows()[0].first(),
+        Some(CellValue::Integer(3))
+    ));
+}

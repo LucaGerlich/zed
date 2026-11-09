@@ -1,3 +1,4 @@
+mod cell_viewer;
 mod connection_form;
 mod connection_panel;
 mod connection_picker;
@@ -78,6 +79,7 @@ actions!(
         SequenceValues,
         ViewDependencies,
         ConnectionStats,
+        ViewCell,
         WalStatus,
         TableBloat,
         UnusedIndexes,
@@ -187,6 +189,10 @@ pub fn init(cx: &mut App) {
                 if let Some(result_panel) = workspace.panel::<ResultPanel>(cx) {
                     result_panel.update(cx, |panel, cx| panel.cancel_active(cx));
                 }
+            });
+
+            workspace.register_action(|workspace, _: &ViewCell, window, cx| {
+                cell_viewer::view_cell(workspace, window, cx);
             });
 
             // Register the ViewSessions action on the workspace
