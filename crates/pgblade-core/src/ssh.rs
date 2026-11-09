@@ -25,40 +25,13 @@ impl SshTunnel {
     #[allow(clippy::disallowed_methods)]
     pub fn start(config: &SshConfig, db_host: &str, db_port: u16) -> Result<Self, SshTunnelError> {
         let local_port = find_free_port()?;
+        let arguments = tunnel_arguments(config, db_host, db_port, local_port)?;
 
         let mut cmd = Command::new("ssh");
         cmd.stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(Stdio::piped());
-
-        // Don't execute a remote command — just forward the port.
-        cmd.arg("-N");
-
-        // Local port forwarding: local_port -> db_host:db_port
-        cmd.arg("-L")
-            .arg(format!("{local_port}:{db_host}:{db_port}"));
-
-        // SSH server port
-        cmd.arg("-p").arg(config.port.to_string());
-
-        // Authentication method
-        match &config.auth {
-            SshAuth::KeyFile { path } => {
-                cmd.arg("-i").arg(path);
-            }
-            SshAuth::Agent => {
-                // Default behavior — uses ssh-agent
-            }
-        }
-
-        // Connection options
-        cmd.arg("-o").arg("StrictHostKeyChecking=accept-new");
-        cmd.arg("-o").arg("ServerAliveInterval=60");
-        cmd.arg("-o").arg("ExitOnForwardFailure=yes");
-        cmd.arg("-o").arg("ConnectTimeout=10");
-
-        // user@host
-        cmd.arg(format!("{}@{}", config.username, config.host));
+            .stderr(Stdio::piped())
+            .args(&arguments);
 
         let child = cmd.spawn().map_err(|e| SshTunnelError::SpawnFailed {
             message: e.to_string(),
@@ -146,6 +119,66 @@ pub enum SshTunnelError {
 
     #[error("SSH tunnel failed to establish within timeout")]
     Timeout,
+
+    #[error("SSH {field} must not start with '-' or contain whitespace or control characters")]
+    InvalidSetting { field: &'static str },
+}
+
+/// The `--` terminator is required: without it, a destination starting with `-` would be
+/// parsed as an ssh option, so `validate_setting` also rejects leading dashes in user input.
+fn tunnel_arguments(
+    config: &SshConfig,
+    db_host: &str,
+    db_port: u16,
+    local_port: u16,
+) -> Result<Vec<String>, SshTunnelError> {
+    validate_setting("host", &config.host)?;
+    validate_setting("username", &config.username)?;
+    let key_path = match &config.auth {
+        SshAuth::KeyFile { path } => {
+            validate_setting("key path", path)?;
+            Some(path.as_str())
+        }
+        SshAuth::Agent => None,
+    };
+
+    let mut arguments = vec![
+        "-N".to_string(),
+        "-L".to_string(),
+        format!("{local_port}:{db_host}:{db_port}"),
+        "-p".to_string(),
+        config.port.to_string(),
+    ];
+    if let Some(path) = key_path {
+        arguments.push("-i".to_string());
+        arguments.push(path.to_string());
+    }
+    arguments.extend(
+        [
+            "-o",
+            "StrictHostKeyChecking=accept-new",
+            "-o",
+            "ServerAliveInterval=60",
+            "-o",
+            "ExitOnForwardFailure=yes",
+            "-o",
+            "ConnectTimeout=10",
+            "--",
+        ]
+        .map(str::to_string),
+    );
+    arguments.push(format!("{}@{}", config.username, config.host));
+    Ok(arguments)
+}
+
+fn validate_setting(field: &'static str, value: &str) -> Result<(), SshTunnelError> {
+    let has_forbidden_character = value
+        .chars()
+        .any(|character| character.is_whitespace() || character.is_control());
+    if value.starts_with('-') || has_forbidden_character {
+        return Err(SshTunnelError::InvalidSetting { field });
+    }
+    Ok(())
 }
 
 /// Finds an available local TCP port by binding to port 0.
@@ -184,7 +217,93 @@ mod tests {
     use std::thread;
     use std::time::{Duration, Instant};
 
-    use super::SshTunnel;
+    use super::{SshTunnel, SshTunnelError, tunnel_arguments};
+    use crate::connection::{SshAuth, SshConfig};
+
+    fn config_with(host: &str, username: &str, auth: SshAuth) -> SshConfig {
+        SshConfig {
+            enabled: true,
+            host: host.to_string(),
+            port: 22,
+            username: username.to_string(),
+            auth,
+        }
+    }
+
+    fn arguments_for(config: &SshConfig) -> Result<Vec<String>, SshTunnelError> {
+        tunnel_arguments(config, "db.internal", 5432, 15432)
+    }
+
+    #[test]
+    fn destination_follows_option_terminator() {
+        let config = config_with("bastion.example.com", "deploy", SshAuth::Agent);
+        let arguments = arguments_for(&config).expect("valid settings build arguments");
+
+        assert_eq!(
+            arguments.last().map(String::as_str),
+            Some("deploy@bastion.example.com")
+        );
+        assert_eq!(
+            arguments.get(arguments.len() - 2).map(String::as_str),
+            Some("--")
+        );
+    }
+
+    #[test]
+    fn host_starting_with_dash_is_rejected() {
+        let config = config_with("-oProxyCommand=touch /tmp/pwned", "deploy", SshAuth::Agent);
+        assert!(matches!(
+            arguments_for(&config),
+            Err(SshTunnelError::InvalidSetting { field: "host" })
+        ));
+    }
+
+    #[test]
+    fn username_starting_with_dash_is_rejected() {
+        let config = config_with("bastion.example.com", "-oProxyCommand=id", SshAuth::Agent);
+        assert!(matches!(
+            arguments_for(&config),
+            Err(SshTunnelError::InvalidSetting { field: "username" })
+        ));
+    }
+
+    #[test]
+    fn key_path_starting_with_dash_is_rejected() {
+        let config = config_with(
+            "bastion.example.com",
+            "deploy",
+            SshAuth::KeyFile {
+                path: "-oProxyCommand=id".to_string(),
+            },
+        );
+        assert!(matches!(
+            arguments_for(&config),
+            Err(SshTunnelError::InvalidSetting { field: "key path" })
+        ));
+    }
+
+    #[test]
+    fn whitespace_and_control_characters_are_rejected() {
+        for host in [
+            "bastion example.com",
+            "bastion\nexample.com",
+            "bastion\texample.com",
+        ] {
+            let config = config_with(host, "deploy", SshAuth::Agent);
+            assert!(
+                matches!(
+                    arguments_for(&config),
+                    Err(SshTunnelError::InvalidSetting { field: "host" })
+                ),
+                "host {host:?} should be rejected"
+            );
+        }
+        let config = config_with("bastion.example.com", "de\u{0}ploy", SshAuth::Agent);
+        assert!(matches!(
+            arguments_for(&config),
+            Err(SshTunnelError::InvalidSetting { field: "username" })
+        ));
+    }
 
     /// `kill -0` succeeds for zombies too, so this returns false only once the child is reaped.
     #[allow(clippy::disallowed_methods)]
