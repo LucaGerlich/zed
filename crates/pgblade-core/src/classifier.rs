@@ -78,6 +78,10 @@ fn classify_statement(statement: &Statement) -> QueryClassification {
 /// A query is only as read-only as its most risky part. Data-modifying CTEs and
 /// `WITH ... UPDATE` / `WITH ... INSERT` forms parse as queries, so they are walked here.
 fn query_classification(query: &Query) -> QueryClassification {
+    // A row lock takes write locks, so it needs the same confirmation as a write.
+    if !query.locks.is_empty() {
+        return QueryClassification::Write;
+    }
     let cte_classifications = query
         .with
         .iter()
@@ -101,6 +105,8 @@ fn set_expr_classification(body: &SetExpr) -> QueryClassification {
                 left_classification
             }
         }
+        // SELECT ... INTO creates a table, as CREATE TABLE AS does.
+        SetExpr::Select(select) if select.into.is_some() => QueryClassification::Write,
         SetExpr::Select(_) | SetExpr::Values(_) | SetExpr::Table(_) => QueryClassification::Read,
     }
 }
@@ -479,6 +485,55 @@ mod tests {
     fn classifies_select_as_read() {
         assert_eq!(
             classify_sql("SELECT * FROM users"),
+            QueryClassification::Read
+        );
+    }
+
+    #[test]
+    fn select_into_creates_a_table_and_is_a_write() {
+        assert_eq!(
+            classify_sql("SELECT 1 AS x INTO pgblade_tmp_select_into"),
+            QueryClassification::Write
+        );
+        assert_eq!(
+            classify_sql("SELECT * INTO TEMP scratch FROM users"),
+            QueryClassification::Write
+        );
+        assert_eq!(
+            classify_sql("SELECT id INTO merged FROM a UNION SELECT id FROM b"),
+            QueryClassification::Write
+        );
+    }
+
+    #[test]
+    fn row_locking_selects_are_writes() {
+        for sql in [
+            "SELECT * FROM users WHERE id = 1 FOR UPDATE",
+            "SELECT * FROM users WHERE id = 1 FOR SHARE",
+            "WITH c AS (SELECT 1 AS id) SELECT * FROM c FOR UPDATE",
+        ] {
+            assert_eq!(classify_sql(sql), QueryClassification::Write, "{sql}");
+        }
+    }
+
+    #[test]
+    fn lock_strengths_the_parser_does_not_model_are_not_reads() {
+        for sql in [
+            "SELECT * FROM users WHERE id = 1 FOR NO KEY UPDATE",
+            "SELECT * FROM users WHERE id = 1 FOR KEY SHARE",
+        ] {
+            assert_ne!(classify_sql(sql), QueryClassification::Read, "{sql}");
+        }
+    }
+
+    #[test]
+    fn lock_keywords_inside_literals_and_comments_stay_reads() {
+        assert_eq!(
+            classify_sql("SELECT 'FOR UPDATE', id FROM users"),
+            QueryClassification::Read
+        );
+        assert_eq!(
+            classify_sql("SELECT id FROM users -- FOR UPDATE"),
             QueryClassification::Read
         );
     }

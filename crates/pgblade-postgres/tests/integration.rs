@@ -930,6 +930,46 @@ fn read_only_profile_blocks_user_writes() {
 }
 
 #[test]
+fn read_only_profile_refuses_select_into() {
+    let runtime = test_runtime();
+    if !require_test_db(&runtime) {
+        return;
+    }
+    let mut profile = test_profile();
+    profile.read_only_default = true;
+    let session = connect_with(&runtime, &profile);
+
+    runtime.block_on(async {
+        let err = session
+            .execute_user("SELECT 1 AS x INTO pgblade_tmp_select_into", 500)
+            .await
+            .expect_err("SELECT INTO should be refused on a read-only connection");
+        assert!(
+            matches!(&err, QueryError::Postgres(details) if details.code == "25006"),
+            "got: {err:?}"
+        );
+    });
+}
+
+#[test]
+fn locking_select_returns_its_rows_on_a_normal_connection() {
+    let runtime = test_runtime();
+    if !require_test_db(&runtime) {
+        return;
+    }
+    let session = connect_with(&runtime, &test_profile());
+
+    let outcome = runtime
+        .block_on(session.execute_user(
+            "SELECT id FROM public.big_table WHERE id = 1 FOR UPDATE",
+            500,
+        ))
+        .expect("a locking select runs");
+    let (rows, _, _) = rows_of(outcome);
+    assert_eq!(integers(&rows), vec![1]);
+}
+
+#[test]
 fn failed_statement_leaves_session_usable() {
     let runtime = test_runtime();
     if !require_test_db(&runtime) {

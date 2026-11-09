@@ -143,6 +143,20 @@ mod tests {
     use super::*;
 
     #[test]
+    fn read_only_blocks_select_into_and_row_locks() {
+        for sql in [
+            "SELECT 1 AS x INTO pgblade_tmp_select_into",
+            "SELECT * FROM users WHERE id = 1 FOR UPDATE",
+        ] {
+            assert_eq!(
+                evaluate_safety(crate::classifier::classify_sql(sql), WritePolicy::ReadOnly),
+                SafetyLevel::Blocked,
+                "{sql}"
+            );
+        }
+    }
+
+    #[test]
     fn read_only_blocks_writes() {
         assert_eq!(
             evaluate_safety(QueryClassification::Write, WritePolicy::ReadOnly),
