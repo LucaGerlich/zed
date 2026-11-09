@@ -1193,7 +1193,7 @@ fn bytes_json_and_array_literals_are_escaped() {
 }
 
 #[test]
-fn where_clause_skips_unreliable_columns() {
+fn where_clause_matches_json_and_bytes_and_notes_skipped_columns() {
     let columns = vec![
         text_column("id"),
         text_column("payload"),
@@ -1208,7 +1208,30 @@ fn where_clause_skips_unreliable_columns() {
             type_name: "geometry".to_string(),
         },
     ];
-    assert_eq!(row_predicate(&columns, &row), r#""id" = 1"#);
+    assert_eq!(
+        row_predicate(&columns, &row),
+        r#"-- note: columns "geo" could not be matched exactly
+    "id" = 1
+    AND "payload"::jsonb = '{}'::jsonb
+    AND "blob" = E'\\x01'::bytea"#
+    );
+}
+
+#[test]
+fn where_clause_leaves_out_column_names_that_contain_line_breaks() {
+    let columns = vec![text_column("id"), text_column("bad\nDROP TABLE x; --")];
+    let row = vec![
+        CellValue::Integer(1),
+        CellValue::Unsupported {
+            type_name: "geometry".to_string(),
+        },
+    ];
+    let predicate = row_predicate(&columns, &row);
+    assert_eq!(
+        predicate,
+        "-- note: some columns could not be matched exactly\n    \"id\" = 1"
+    );
+    assert!(!predicate.contains("DROP"));
 }
 
 #[test]
@@ -1231,8 +1254,10 @@ fn where_clause_round_trips_hostile_values() {
 
 #[test]
 fn row_without_identifying_columns_matches_nothing() {
-    let columns = vec![text_column("payload")];
-    let row = vec![CellValue::Json("{}".to_string())];
+    let columns = vec![text_column("geo")];
+    let row = vec![CellValue::Unsupported {
+        type_name: "geometry".to_string(),
+    }];
     let sql = delete_row_sql("your_table", &columns, &row);
     assert!(sql.starts_with("DELETE FROM your_table"));
     assert!(sql.contains("FALSE"));
@@ -1304,7 +1329,7 @@ fn update_leaves_unsupported_columns_out_of_set() {
     ];
     assert_eq!(
         update_row_sql("t", &columns, &row),
-        "UPDATE t\nSET\n    \"id\" = 1\nWHERE\n    \"id\" = 1;"
+        "UPDATE t\nSET\n    \"id\" = 1\nWHERE\n    -- note: columns \"geo\" could not be matched exactly\n    \"id\" = 1;"
     );
 }
 

@@ -2887,27 +2887,44 @@ fn array_element(cell: &CellValue) -> String {
     }
 }
 
-/// The WHERE condition that identifies `row`. Columns whose values compare unreliably
-/// (Unsupported, Json, Bytes) are skipped. When no column is left, the condition is FALSE so
-/// the statement can never match every row.
+/// The WHERE condition that identifies `row`. Unsupported columns cannot be compared, so they are
+/// skipped and named in a leading comment. json is compared as jsonb, because the json type has
+/// no equality operator. When no column is left, the condition is FALSE so the statement can
+/// never match every row.
 fn row_predicate(columns: &[ColumnMeta], row: &[CellValue]) -> String {
-    let parts: Vec<String> = columns
-        .iter()
-        .zip(row)
-        .filter_map(|(column, cell)| match cell {
-            CellValue::Unsupported { .. } | CellValue::Json(_) | CellValue::Bytes(_) => None,
-            CellValue::Null => Some(format!("{} IS NULL", quote_identifier(&column.name))),
-            value => Some(format!(
-                "{} = {}",
-                quote_identifier(&column.name),
-                cell_to_sql_literal(value)
-            )),
-        })
-        .collect();
-    if parts.is_empty() {
+    let mut parts: Vec<String> = Vec::new();
+    let mut skipped: Vec<String> = Vec::new();
+    for (column, cell) in columns.iter().zip(row) {
+        let name = quote_identifier(&column.name);
+        match cell {
+            CellValue::Unsupported { .. } => skipped.push(name),
+            CellValue::Null => parts.push(format!("{name} IS NULL")),
+            CellValue::Json(_) => {
+                parts.push(format!("{name}::jsonb = {}", cell_to_sql_literal(cell)))
+            }
+            value => parts.push(format!("{name} = {}", cell_to_sql_literal(value))),
+        }
+    }
+    let condition = if parts.is_empty() {
         "/* no column can identify this row */ FALSE".to_string()
     } else {
         parts.join("\n    AND ")
+    };
+    if skipped.is_empty() {
+        condition
+    } else {
+        // Server-supplied names may contain line breaks, which would end the comment early and
+        // leave the rest of the name as live SQL, so the names are left out in that case.
+        let names_are_comment_safe = skipped.iter().all(|name| !name.contains(['\r', '\n']));
+        let note = if names_are_comment_safe {
+            format!(
+                "-- note: columns {} could not be matched exactly",
+                skipped.join(", ")
+            )
+        } else {
+            "-- note: some columns could not be matched exactly".to_string()
+        };
+        format!("{note}\n    {condition}")
     }
 }
 
