@@ -87,6 +87,9 @@ fn tree() -> SchemaTree {
         function("public", "overloaded", "integer"),
         function("public", "overloaded", "text"),
     ];
+    public
+        .tables
+        .push(relation("public", "édit", TableKind::Table, &["id"]));
     public.sequences = vec![SequenceInfo {
         name: "orders_id_seq".into(),
         schema: "public".into(),
@@ -266,4 +269,36 @@ fn comments_and_string_literals_are_not_identifiers() {
 #[test]
 fn name_after_a_call_is_not_joined_to_the_call() {
     assert_eq!(at("SELECT single(1).|x"), Resolution::NotFound("x".into()));
+}
+
+#[test]
+fn unquoted_name_folds_only_ascii_letters() {
+    assert_eq!(
+        at("SELECT * FROM Édit|"),
+        Resolution::NotFound("Édit".into())
+    );
+}
+
+#[test]
+fn qualified_column_missing_from_a_known_relation_is_reported() {
+    let resolution = at("SELECT u.nam|e_x FROM users u");
+    assert_eq!(
+        resolution,
+        Resolution::UnknownColumn {
+            relation: "users".into(),
+            column: "name_x".into(),
+        }
+    );
+    assert_eq!(
+        resolution.message().as_deref(),
+        Some("No column name_x in users")
+    );
+}
+
+#[test]
+fn qualified_column_of_a_cte_without_known_columns_opens_the_cte() {
+    assert_eq!(
+        at("WITH c AS (SELECT 1) SELECT c.x| FROM c"),
+        Resolution::Cte("c".into())
+    );
 }

@@ -280,7 +280,6 @@ impl<'a> Catalog<'a> {
     }
 }
 
-/// Finds a relation by name, using the same lookup order as completion.
 pub fn find_relation<'a>(
     tree: &'a SchemaTree,
     schema: Option<&str>,
@@ -292,7 +291,6 @@ pub fn find_relation<'a>(
     .find_relation(schema, name)
 }
 
-/// A named object of any kind that a lookup found in one schema.
 pub enum ObjectMatch<'a> {
     Relation {
         table: &'a TableEntry,
@@ -306,8 +304,6 @@ pub enum ObjectMatch<'a> {
     },
 }
 
-/// Finds the first schema, in completion's lookup order, that holds an object with this name.
-/// Within a schema a relation wins over a function, and a function over a sequence.
 pub fn find_object<'a>(
     tree: &'a SchemaTree,
     schema: Option<&str>,

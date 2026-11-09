@@ -6,7 +6,6 @@ use super::{ObjectMatch, find_object, find_relation};
 use crate::schema::{SchemaTree, TableEntry, TableKind};
 use crate::sql_split::{LexKind, LexToken, lex};
 
-/// What the identifier under the cursor refers to. Only the object variants can be opened.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Resolution {
     Table {
@@ -34,11 +33,14 @@ pub enum Resolution {
     AmbiguousColumn(String),
     OverloadedFunction(String),
     NotFound(String),
+    UnknownColumn {
+        relation: String,
+        column: String,
+    },
     NoIdentifier,
 }
 
 impl Resolution {
-    /// The text to show when nothing can be opened. Object results have none.
     pub fn message(&self) -> Option<String> {
         match self {
             Self::Table { .. }
@@ -54,13 +56,14 @@ impl Resolution {
                 "Several overloads of {name} — use Search Database Objects"
             )),
             Self::NotFound(name) => Some(format!("No database object named {name}")),
+            Self::UnknownColumn { relation, column } => {
+                Some(format!("No column {column} in {relation}"))
+            }
             Self::NoIdentifier => Some("No database object under the cursor".to_string()),
         }
     }
 }
 
-/// Resolves the identifier at `offset` against the schema tree. Pure: the same source, offset
-/// and tree always give the same result.
 pub fn resolve_object_at(source: &str, offset: usize, schema: &SchemaTree) -> Resolution {
     let offset = clamp_offset(source, offset);
     let tokens: Vec<LexToken> = lex(source)
@@ -78,8 +81,6 @@ pub fn resolve_object_at(source: &str, offset: usize, schema: &SchemaTree) -> Re
     }
 }
 
-/// The dotted identifiers around the cursor, in order. The token under the cursor may be any
-/// part of the chain.
 fn identifier_chain(source: &str, tokens: &[LexToken], offset: usize) -> Option<Vec<String>> {
     let index = tokens.iter().position(|token| {
         is_identifier(token) && token.range.start <= offset && offset <= token.range.end
@@ -114,7 +115,7 @@ fn is_dot(source: &str, token: Option<&LexToken>) -> bool {
     })
 }
 
-/// Unquoted names fold to lowercase, as PostgreSQL resolves them; quoted names keep their case.
+// PostgreSQL folds only ASCII letters in unquoted names, so other letters must not match.
 fn identifier_name(source: &str, token: &LexToken) -> String {
     let text = source.get(token.range.clone()).unwrap_or("");
     match token.kind {
@@ -123,7 +124,7 @@ fn identifier_name(source: &str, token: &LexToken) -> String {
             .and_then(|inner| inner.strip_suffix('"'))
             .unwrap_or(text)
             .replace("\"\"", "\""),
-        _ => text.to_lowercase(),
+        _ => text.to_ascii_lowercase(),
     }
 }
 
@@ -157,6 +158,14 @@ fn resolve_qualified(qualifier: &str, name: &str, scope: &Scope, tree: &SchemaTr
         .iter()
         .find(|relation| exposed_name(relation) == qualifier)
     {
+        if let Some(columns) = known_columns(relation, tree)
+            && !columns.contains(&name)
+        {
+            return Resolution::UnknownColumn {
+                relation: base_name(relation),
+                column: name.to_string(),
+            };
+        }
         return resolve_relation(relation, tree);
     }
     if tree
@@ -176,6 +185,27 @@ fn resolve_qualified(qualifier: &str, name: &str, scope: &Scope, tree: &SchemaTr
 
 fn exposed_name(relation: &RelationRef) -> &str {
     relation.alias.as_deref().unwrap_or(relation.name.as_str())
+}
+
+fn known_columns<'a>(relation: &'a RelationRef, tree: &'a SchemaTree) -> Option<Vec<&'a str>> {
+    if relation.is_cte {
+        return (!relation.columns.is_empty())
+            .then(|| relation.columns.iter().map(String::as_str).collect());
+    }
+    find_relation(tree, relation.schema.as_deref(), &relation.name).map(|table| {
+        table
+            .columns
+            .iter()
+            .map(|column| column.name.as_str())
+            .collect()
+    })
+}
+
+fn base_name(relation: &RelationRef) -> String {
+    match &relation.schema {
+        Some(schema) => format!("{schema}.{}", relation.name),
+        None => relation.name.clone(),
+    }
 }
 
 fn has_column(relation: &RelationRef, name: &str, tree: &SchemaTree) -> bool {

@@ -1,3 +1,4 @@
+use editor::Editor;
 use gpui::{App, Context, Entity, Window};
 use pgblade_core::completion::{Resolution, resolve_object_at};
 use pgblade_core::connection::ConnectionId;
@@ -10,7 +11,6 @@ use crate::{
     statement_source_from_editor,
 };
 
-/// Opens the DDL or source of the object under the cursor, on the editor's connection.
 pub(crate) fn go_to_object_action(
     workspace: &mut Workspace,
     window: &mut Window,
@@ -20,15 +20,36 @@ pub(crate) fn go_to_object_action(
         show_go_to_message(workspace, "Focus a SQL editor to go to an object.", cx);
         return;
     };
-    let (text, _selection, cursor, _is_sql) = statement_source_from_editor(&editor, cx);
-    let target =
-        match resolve_editor_target(workspace, Some(&editor), go_to_object_action, window, cx) {
-            Ok(target) => target,
-            Err(message) => {
-                show_go_to_message(workspace, &message, cx);
-                return;
+    go_to_object_in_editor(workspace, &editor, window, cx);
+}
+
+// The rerun resolves against the editor that started the action, not whichever editor
+// has focus once the binding has connected.
+fn go_to_object_in_editor(
+    workspace: &mut Workspace,
+    editor: &Entity<Editor>,
+    window: &mut Window,
+    cx: &mut Context<Workspace>,
+) {
+    let (text, _selection, cursor, _is_sql) = statement_source_from_editor(editor, cx);
+    let rerun_editor = editor.downgrade();
+    let target = match resolve_editor_target(
+        workspace,
+        Some(editor),
+        move |workspace, window, cx| {
+            if let Some(editor) = rerun_editor.upgrade() {
+                go_to_object_in_editor(workspace, &editor, window, cx);
             }
-        };
+        },
+        window,
+        cx,
+    ) {
+        Ok(target) => target,
+        Err(message) => {
+            show_go_to_message(workspace, &message, cx);
+            return;
+        }
+    };
     let connection_id = target.connection_id;
     let resolution = workspace.panel::<ConnectionPanel>(cx).and_then(|panel| {
         panel
@@ -41,8 +62,6 @@ pub(crate) fn go_to_object_action(
         show_go_to_message(workspace, &message, cx);
         return;
     };
-    // Opening a definition may report failures into the workspace, which is still being
-    // updated here, so the open waits until this update has ended.
     let workspace_handle = cx.entity();
     window.defer(cx, move |window, cx| {
         open_resolution(&workspace_handle, connection_id, resolution, window, cx);

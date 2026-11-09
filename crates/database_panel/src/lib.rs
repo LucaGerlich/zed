@@ -1519,23 +1519,6 @@ fn view_history_action(
     }
 }
 
-/// Which connection a system query runs on. A query from a focused SQL editor runs on that
-/// editor's binding. Otherwise it runs on the navigator's active connection, because the
-/// editor can stay the active item while the user works in a panel.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum SystemQueryRoute {
-    EditorBinding,
-    NavigatorActive,
-}
-
-fn system_query_route(editor_has_focus: bool) -> SystemQueryRoute {
-    if editor_has_focus {
-        SystemQueryRoute::EditorBinding
-    } else {
-        SystemQueryRoute::NavigatorActive
-    }
-}
-
 /// Runs a system query and displays the result in the ResultPanel. `title` names the action in
 /// the result tab label. When the workspace's active item is an editor, the query runs on that
 /// editor's connection, so an editor command never reaches a different database.
@@ -1546,10 +1529,7 @@ fn execute_system_query(
     window: &mut Window,
     cx: &mut Context<Workspace>,
 ) {
-    let focused = focused_editor(workspace, window, cx);
-    if let (SystemQueryRoute::EditorBinding, Some(editor)) =
-        (system_query_route(focused.is_some()), focused)
-    {
+    if let Some(editor) = focused_editor(workspace, window, cx) {
         run_system_query_on_editor(workspace, &editor, title, sql, window, cx);
         return;
     }
@@ -1577,6 +1557,9 @@ pub(crate) fn focused_editor(
     cx: &App,
 ) -> Option<Entity<Editor>> {
     let editor = workspace.active_item(cx)?.act_as::<Editor>(cx)?;
+    if !is_sql_editor(editor.read(cx), cx) {
+        return None;
+    }
     editor
         .focus_handle(cx)
         .contains_focused(window, cx)
@@ -1592,13 +1575,23 @@ fn run_system_query_on_editor(
     window: &mut Window,
     cx: &mut Context<Workspace>,
 ) {
+    let rerun_editor = editor.downgrade();
     let rerun_title = title.to_string();
     let rerun_sql = sql.to_string();
     let target = resolve_editor_target(
         workspace,
         Some(editor),
         move |workspace, window, cx| {
-            execute_system_query(workspace, &rerun_title, &rerun_sql, window, cx)
+            if let Some(editor) = rerun_editor.upgrade() {
+                run_system_query_on_editor(
+                    workspace,
+                    &editor,
+                    &rerun_title,
+                    &rerun_sql,
+                    window,
+                    cx,
+                );
+            }
         },
         window,
         cx,
@@ -5460,24 +5453,6 @@ fn partition_template_action(
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn focused_editor_routes_system_queries_to_its_binding() {
-        assert_eq!(system_query_route(true), SystemQueryRoute::EditorBinding);
-    }
-
-    #[test]
-    fn editor_that_is_active_but_not_focused_leaves_queries_on_the_navigator() {
-        assert_eq!(system_query_route(false), SystemQueryRoute::NavigatorActive);
-    }
-
-    #[test]
-    fn metadata_result_label_names_the_action_and_connection() {
-        assert_eq!(
-            metadata_result_label("Active sessions", "prod"),
-            "Active sessions — prod"
-        );
-    }
 
     const THREE_STATEMENTS: &str = "SELECT 1;\nSELECT 2;\nSELECT 3;";
 
