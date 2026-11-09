@@ -27,6 +27,7 @@ actions!(
     database_panel,
     [
         ExecuteQuery,
+        ExecuteScript,
         CancelQuery,
         ViewSessions,
         ExplainAnalyze,
@@ -158,7 +159,11 @@ pub fn init(cx: &mut App) {
 
             // Register the ExecuteQuery action on the workspace
             workspace.register_action(|workspace, _: &ExecuteQuery, window, cx| {
-                execute_query_action(workspace, window, cx);
+                execute_query_action(workspace, RunMode::Current, window, cx);
+            });
+
+            workspace.register_action(|workspace, _: &ExecuteScript, window, cx| {
+                execute_query_action(workspace, RunMode::Script, window, cx);
             });
 
             workspace.register_action(|workspace, _: &CancelQuery, _window, cx| {
@@ -760,64 +765,180 @@ fn strip_string_delimiters(s: &str) -> String {
         .replace("& \"", "")
 }
 
-fn execute_query_action(
+/// Which part of the editor buffer a run command executes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RunMode {
+    /// The statement under the cursor, or every statement inside the selection.
+    Current,
+    /// The selection if non-empty, otherwise the whole buffer.
+    Script,
+}
+
+/// Resolves the statements a run command should execute.
+///
+/// `selection` is a byte range into `text`; an empty range is treated as no selection.
+/// Non-SQL buffers (Python, JS, ...) may hold SQL inside string literals, so their text
+/// is unquoted before splitting. SQL buffers are never altered.
+pub(crate) fn statements_to_run(
+    text: &str,
+    selection: Option<std::ops::Range<usize>>,
+    cursor: usize,
+    mode: RunMode,
+    is_sql_buffer: bool,
+) -> Vec<String> {
+    let prepare = |source: &str| -> String {
+        if is_sql_buffer {
+            source.to_string()
+        } else {
+            strip_string_delimiters(source)
+        }
+    };
+
+    if let Some(selected) = selection
+        .filter(|range| !range.is_empty())
+        .and_then(|range| text.get(range))
+    {
+        return split_to_strings(&prepare(selected));
+    }
+
+    match mode {
+        RunMode::Script => split_to_strings(&prepare(text)),
+        RunMode::Current => pgblade_core::sql_split::statement_at(text, cursor)
+            .map(|span| split_to_strings(&prepare(span.text(text))))
+            .unwrap_or_default(),
+    }
+}
+
+fn split_to_strings(source: &str) -> Vec<String> {
+    pgblade_core::sql_split::split_statements(source)
+        .iter()
+        .map(|span| span.text(source).to_string())
+        .collect()
+}
+
+/// A buffer is treated as SQL when its language is SQL, its file has an SQL extension,
+/// or it is an unsaved scratch buffer with no language.
+fn is_sql_buffer(language_name: Option<&str>, extension: Option<&str>, has_file: bool) -> bool {
+    let sql_language = language_name.is_some_and(|name| name.eq_ignore_ascii_case("SQL"));
+    let sql_extension = extension.is_some_and(|ext| {
+        ext.eq_ignore_ascii_case("sql")
+            || ext.eq_ignore_ascii_case("pgsql")
+            || ext.eq_ignore_ascii_case("psql")
+    });
+    let scratch = !has_file && language_name.is_none();
+    sql_language || sql_extension || scratch
+}
+
+/// Reads the editor text, the newest selection and cursor, and whether the buffer is SQL.
+/// The cursor is the head of the newest selection.
+fn statement_source_from_editor(
+    editor: &Entity<Editor>,
+    cx: &mut Context<Workspace>,
+) -> (String, Option<std::ops::Range<usize>>, usize, bool) {
+    editor.update(cx, |editor, cx| {
+        let display_snapshot = editor.display_snapshot(cx);
+        let newest = editor
+            .selections
+            .newest::<language::Point>(&display_snapshot);
+        let buffer_snapshot = editor.buffer().read(cx).read(cx);
+
+        let text = buffer_snapshot.text();
+        let selection_range = newest.range();
+        let selection = if selection_range.start == selection_range.end {
+            None
+        } else {
+            Some(
+                buffer_snapshot.point_to_offset(selection_range.start).0
+                    ..buffer_snapshot.point_to_offset(selection_range.end).0,
+            )
+        };
+        let cursor = buffer_snapshot.point_to_offset(newest.head()).0;
+
+        let is_sql = match editor.buffer().read(cx).as_singleton() {
+            Some(buffer) => {
+                let buffer = buffer.read(cx);
+                let language_name = buffer.language().map(|language| language.name());
+                let extension = buffer.file().and_then(|file| file.path().extension());
+                is_sql_buffer(
+                    language_name.as_ref().map(|name| name.as_ref()),
+                    extension,
+                    buffer.file().is_some(),
+                )
+            }
+            None => false,
+        };
+
+        (text, selection, cursor, is_sql)
+    })
+}
+
+fn resolve_editor_statements(
+    editor: &Entity<Editor>,
+    mode: RunMode,
+    cx: &mut Context<Workspace>,
+) -> Vec<String> {
+    let (text, selection, cursor, is_sql) = statement_source_from_editor(editor, cx);
+    statements_to_run(&text, selection, cursor, mode, is_sql)
+}
+
+fn show_result_message(
     workspace: &mut Workspace,
+    message: &str,
     window: &mut Window,
     cx: &mut Context<Workspace>,
 ) {
-    // Get SQL from the active editor (selected text or full buffer)
+    workspace.open_panel::<ResultPanel>(window, cx);
+    if let Some(result_panel) = workspace.panel::<ResultPanel>(cx) {
+        result_panel.update(cx, |panel, cx| {
+            panel.show_ddl(message.to_string(), cx);
+        });
+    }
+}
+
+fn execute_query_action(
+    workspace: &mut Workspace,
+    mode: RunMode,
+    window: &mut Window,
+    cx: &mut Context<Workspace>,
+) {
     let Some(active_item) = workspace.active_item(cx) else {
         return;
     };
     let Some(editor) = active_item.act_as::<Editor>(cx) else {
         return;
     };
-    let Some(sql) = get_sql_from_editor(&editor, cx) else {
+    let statements = resolve_editor_statements(&editor, mode, cx);
+    if statements.is_empty() {
+        show_result_message(workspace, "No SQL statement at cursor", window, cx);
         return;
-    };
+    }
 
-    // Get session from ConnectionPanel
     let Some(conn_panel) = workspace.panel::<ConnectionPanel>(cx) else {
         return;
     };
     let Some(session) = conn_panel.read(cx).session() else {
         tracing::warn!("ExecuteQuery: no active database connection");
-        // Show "not connected" message in result panel
-        workspace.open_panel::<ResultPanel>(window, cx);
-        if let Some(result_panel) = workspace.panel::<ResultPanel>(cx) {
-            result_panel.update(cx, |panel, cx| {
-                panel.show_ddl(
-                    "Not connected to a database.\n\n\
-                     Click the database icon in the sidebar to connect,\n\
-                     or press Cmd+Shift+P and type 'Show Shortcuts' for help."
-                        .to_string(),
-                    cx,
-                );
-            });
-        }
+        show_result_message(
+            workspace,
+            "Not connected to a database.\n\n\
+             Click the database icon in the sidebar to connect,\n\
+             or press Cmd+Shift+P and type 'Show Shortcuts' for help.",
+            window,
+            cx,
+        );
         return;
     };
     let runtime = conn_panel.read(cx).runtime();
 
-    // Save to query history
     conn_panel.update(cx, |panel, _cx| {
-        panel.save_to_history(&sql);
+        panel.save_to_history(&statements.join(";\n"));
     });
 
-    // Open and update the result panel
     workspace.open_panel::<ResultPanel>(window, cx);
 
     let Some(result_panel) = workspace.panel::<ResultPanel>(cx) else {
         return;
     };
-
-    let statements: Vec<String> = pgblade_core::sql_split::split_statements(&sql)
-        .iter()
-        .map(|span| span.text(&sql).to_string())
-        .collect();
-    if statements.is_empty() {
-        return;
-    }
 
     result_panel.update(cx, |panel, cx| {
         panel.run_statements(statements, session, runtime, None, cx);
@@ -844,14 +965,17 @@ fn explain_analyze_action(
     window: &mut Window,
     cx: &mut Context<Workspace>,
 ) {
-    // Get SQL from the active editor (selected text or full buffer)
     let Some(active_item) = workspace.active_item(cx) else {
         return;
     };
     let Some(editor) = active_item.act_as::<Editor>(cx) else {
         return;
     };
-    let Some(sql) = get_sql_from_editor(&editor, cx) else {
+    let Some(sql) = resolve_editor_statements(&editor, RunMode::Current, cx)
+        .into_iter()
+        .next()
+    else {
+        show_result_message(workspace, "No SQL statement at cursor", window, cx);
         return;
     };
 
@@ -4440,4 +4564,111 @@ fn partition_template_action(
          --     FOR VALUES FROM ('2026-01-01') TO ('2026-04-01');"
     );
     insert_into_editor(workspace, &sql, window, cx);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const THREE_STATEMENTS: &str = "SELECT 1;\nSELECT 2;\nSELECT 3;";
+
+    #[test]
+    fn current_mode_picks_statement_under_cursor() {
+        let cursor = THREE_STATEMENTS.find("SELECT 2").unwrap() + 3;
+        let statements = statements_to_run(THREE_STATEMENTS, None, cursor, RunMode::Current, true);
+        assert_eq!(statements, vec!["SELECT 2".to_string()]);
+    }
+
+    #[test]
+    fn selection_spanning_two_statements_runs_both() {
+        let start = THREE_STATEMENTS.find("SELECT 1").unwrap();
+        let end = THREE_STATEMENTS.find("SELECT 2").unwrap() + "SELECT 2;".len();
+        let statements = statements_to_run(
+            THREE_STATEMENTS,
+            Some(start..end),
+            start,
+            RunMode::Current,
+            true,
+        );
+        assert_eq!(
+            statements,
+            vec!["SELECT 1".to_string(), "SELECT 2".to_string()]
+        );
+    }
+
+    #[test]
+    fn script_mode_without_selection_runs_whole_buffer() {
+        let statements = statements_to_run(THREE_STATEMENTS, None, 0, RunMode::Script, true);
+        assert_eq!(statements.len(), 3);
+        assert_eq!(statements[2], "SELECT 3");
+    }
+
+    #[test]
+    fn script_mode_prefers_selection() {
+        let start = THREE_STATEMENTS.find("SELECT 3").unwrap();
+        let statements = statements_to_run(
+            THREE_STATEMENTS,
+            Some(start..THREE_STATEMENTS.len()),
+            0,
+            RunMode::Script,
+            true,
+        );
+        assert_eq!(statements, vec!["SELECT 3".to_string()]);
+    }
+
+    #[test]
+    fn python_triple_quoted_sql_is_unwrapped_in_non_sql_buffer() {
+        let source = "cur.execute(\"\"\"SELECT id FROM users;\"\"\")";
+        let start = source.find("\"\"\"").unwrap();
+        let end = source.rfind("\"\"\"").unwrap() + 3;
+        let statements =
+            statements_to_run(source, Some(start..end), start, RunMode::Current, false);
+        assert_eq!(statements, vec!["SELECT id FROM users".to_string()]);
+    }
+
+    #[test]
+    fn sql_buffer_with_escaped_newline_stays_byte_identical() {
+        let source = "SELECT 'a\\nb';";
+        let statements = statements_to_run(source, None, 0, RunMode::Script, true);
+        assert_eq!(statements, vec!["SELECT 'a\\nb'".to_string()]);
+    }
+
+    #[test]
+    fn empty_buffer_yields_no_statements() {
+        assert!(statements_to_run("", None, 0, RunMode::Script, true).is_empty());
+        assert!(statements_to_run("", None, 0, RunMode::Current, true).is_empty());
+    }
+
+    #[test]
+    fn cursor_on_blank_line_between_statements_yields_nothing() {
+        // Two blank lines form a gap; a single blank line attaches to a neighbouring statement.
+        let source = "SELECT 1;\n\n\n\nSELECT 2;";
+        let cursor = source.find("\n\n\n\n").unwrap() + 2;
+        assert!(statements_to_run(source, None, cursor, RunMode::Current, true).is_empty());
+    }
+
+    #[test]
+    fn empty_selection_falls_back_to_cursor() {
+        let cursor = THREE_STATEMENTS.find("SELECT 3").unwrap();
+        let statements = statements_to_run(
+            THREE_STATEMENTS,
+            Some(cursor..cursor),
+            cursor,
+            RunMode::Current,
+            true,
+        );
+        assert_eq!(statements, vec!["SELECT 3".to_string()]);
+    }
+
+    #[test]
+    fn sql_buffer_detection_by_language_extension_and_scratch() {
+        assert!(is_sql_buffer(Some("SQL"), None, true));
+        assert!(is_sql_buffer(Some("sql"), None, true));
+        assert!(is_sql_buffer(None, Some("PSQL"), true));
+        assert!(is_sql_buffer(None, Some("pgsql"), true));
+        assert!(is_sql_buffer(None, None, false));
+        assert!(!is_sql_buffer(Some("Python"), Some("py"), true));
+        assert!(!is_sql_buffer(None, None, true));
+        assert!(!is_sql_buffer(Some("Python"), None, false));
+    }
 }

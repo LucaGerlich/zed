@@ -1776,6 +1776,7 @@
     "context": "Editor && mode == full",
     "bindings": {
       "cmd-enter": "database_panel::ExecuteQuery",
+      "ctrl-cmd-enter": "database_panel::ExecuteScript",
       "cmd-alt-x": "database_panel::ExplainAnalyze",
       "ctrl-space": "database_panel::SqlComplete",
     },
