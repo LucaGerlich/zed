@@ -87,7 +87,7 @@ pub(crate) enum ResultState {
     },
     Ddl(String),
     Output(String),
-    Explain(Box<ExplainView>),
+    Explain(Arc<ExplainView>),
     Error(String),
     /// A finished export. The path is revealed in the file manager on request.
     Exported {
@@ -617,7 +617,7 @@ impl ResultPanel {
                     .and_then(|row| row.first())
                     .map(|cell| cell.display())
                     .unwrap_or_else(|| "No plan available".to_string());
-                ResultState::Explain(Box::new(ExplainView::new(plan_text)))
+                ResultState::Explain(Arc::new(ExplainView::new(plan_text)))
             }
             Ok(ExecutionOutcome::Command { .. }) => {
                 ResultState::Error("EXPLAIN returned no plan.".to_string())

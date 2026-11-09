@@ -1,4 +1,5 @@
 use std::collections::HashSet;
+use std::sync::Arc;
 
 use gpui::*;
 use ui::prelude::*;
@@ -14,29 +15,25 @@ use crate::explain_plan::{
 const INDENT_PER_LEVEL: f32 = 14.;
 const TREE_MIN_WIDTH: f32 = 920.;
 
-/// Keeps the raw JSON so the tree and the text view both render from it. The collapsed set
-/// is stored rather than the expanded set, so every node starts expanded.
+/// The collapsed set is stored rather than the expanded set, so every node starts expanded.
 #[derive(Clone)]
 pub(crate) struct ExplainView {
-    raw: String,
+    text: String,
     plan: Option<ExplainPlan>,
     collapsed: HashSet<Vec<usize>>,
-    show_raw: bool,
+    show_text: bool,
 }
 
 impl ExplainView {
     pub(crate) fn new(raw: String) -> Self {
         let plan = parse_explain_plan(&raw);
+        let text = format_explain_plan(&raw);
         Self {
-            raw,
+            text,
             plan,
             collapsed: HashSet::new(),
-            show_raw: false,
+            show_text: false,
         }
-    }
-
-    fn text(&self) -> String {
-        format_explain_plan(&self.raw)
     }
 }
 
@@ -54,8 +51,8 @@ impl ResultPanel {
         });
     }
 
-    fn toggle_explain_raw(&mut self, tab_id: u64, cx: &mut Context<Self>) {
-        self.update_explain_view(tab_id, cx, |view| view.show_raw = !view.show_raw);
+    fn toggle_explain_text(&mut self, tab_id: u64, cx: &mut Context<Self>) {
+        self.update_explain_view(tab_id, cx, |view| view.show_text = !view.show_text);
     }
 
     fn update_explain_view(
@@ -65,28 +62,27 @@ impl ResultPanel {
         update: impl FnOnce(&mut ExplainView),
     ) {
         if let Some(ResultState::Explain(view)) = self.tab_mut(tab_id).map(|tab| &mut tab.state) {
-            update(view);
+            update(Arc::make_mut(view));
         }
         cx.notify();
     }
 
     pub(super) fn render_explain(
         &self,
-        view: &ExplainView,
+        view: &Arc<ExplainView>,
         tab_id: u64,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let text = view.text();
         let body = match &view.plan {
-            Some(plan) if !view.show_raw => self
-                .render_plan_tree(plan, view, tab_id, cx)
+            Some(plan) if !view.show_text => self
+                .render_plan_tree(plan, view.as_ref(), tab_id, cx)
                 .into_any_element(),
-            _ => render_plan_text(&text, cx).into_any_element(),
+            _ => render_plan_text(&view.text, cx).into_any_element(),
         };
         v_flex()
             .size_full()
             .overflow_hidden()
-            .child(render_explain_header(view, tab_id, &text, cx))
+            .child(render_explain_header(view, tab_id, cx))
             .child(body)
     }
 
@@ -191,12 +187,11 @@ const COLUMN_LOOPS_WIDTH: f32 = 70.;
 const COLUMN_BUFFERS_WIDTH: f32 = 130.;
 
 fn render_explain_header(
-    view: &ExplainView,
+    view: &Arc<ExplainView>,
     tab_id: u64,
-    text: &str,
     cx: &mut Context<ResultPanel>,
 ) -> impl IntoElement {
-    let copy_text = text.to_string();
+    let copy_view = Arc::clone(view);
     let timing = view
         .plan
         .as_ref()
@@ -212,12 +207,12 @@ fn render_explain_header(
     let mut actions = h_flex().gap_1().items_center();
     if view.plan.is_some() {
         actions = actions.child(
-            Button::new("explain-raw-toggle", "Raw JSON")
+            Button::new("explain-text-toggle", "Text")
                 .style(ButtonStyle::Subtle)
                 .label_size(LabelSize::Small)
-                .toggle_state(view.show_raw)
+                .toggle_state(view.show_text)
                 .on_click(cx.listener(move |this, _, _window, cx| {
-                    this.toggle_explain_raw(tab_id, cx);
+                    this.toggle_explain_text(tab_id, cx);
                 })),
         );
     }
@@ -228,7 +223,7 @@ fn render_explain_header(
             .style(ButtonStyle::Subtle)
             .tooltip(Tooltip::text("Copy Plan"))
             .on_click(cx.listener(move |_this, _, _window, cx| {
-                cx.write_to_clipboard(ClipboardItem::new_string(copy_text.clone()));
+                cx.write_to_clipboard(ClipboardItem::new_string(copy_view.text.clone()));
             })),
     );
 

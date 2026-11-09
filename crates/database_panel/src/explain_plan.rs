@@ -1,5 +1,3 @@
-//! Pure model of `EXPLAIN (FORMAT JSON)` output and the hot-spot hints derived from it.
-
 use std::collections::HashSet;
 
 use serde_json::Value;
@@ -12,6 +10,7 @@ const FILTER_REMOVED_SHARE: f64 = 0.90;
 const NESTED_LOOP_MIN_INNER_LOOPS: f64 = 1_000.0;
 const DISK_READ_MIN_BLOCKS: u64 = 1_000;
 const DISK_READ_RATIO: u64 = 10;
+const INIT_PLAN: &str = "InitPlan";
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct PlanNode {
@@ -20,20 +19,19 @@ pub struct PlanNode {
     pub alias: Option<String>,
     pub index_name: Option<String>,
     pub filter: Option<String>,
+    pub parent_relationship: Option<String>,
     pub startup_cost: Option<f64>,
     pub total_cost: Option<f64>,
     pub plan_rows: Option<f64>,
     pub actual_rows: Option<f64>,
     pub actual_loops: Option<f64>,
     pub actual_total_time: Option<f64>,
-    /// Time spent in this node itself, across all loops. `None` without ANALYZE.
     pub self_time: Option<f64>,
     pub shared_hit_blocks: Option<u64>,
     pub shared_read_blocks: Option<u64>,
     pub sort_method: Option<String>,
     pub sort_space_type: Option<String>,
     pub hash_batches: Option<u64>,
-    /// Per loop, as PostgreSQL reports it.
     pub rows_removed_by_filter: Option<f64>,
     pub workers_planned: Option<u64>,
     pub children: Vec<PlanNode>,
@@ -63,7 +61,6 @@ pub struct Hint {
     pub reason: String,
 }
 
-/// One rendered row of the plan tree. `path` holds child indices from the root.
 pub struct VisibleRow<'a> {
     pub path: Vec<usize>,
     pub depth: usize,
@@ -71,12 +68,10 @@ pub struct VisibleRow<'a> {
     pub expanded: bool,
 }
 
-/// Returns `None` for anything that is not an `EXPLAIN (FORMAT JSON)` document, so
-/// callers can fall back to showing the text as it arrived.
 pub fn parse_explain_plan(json_text: &str) -> Option<ExplainPlan> {
     let value: Value = serde_json::from_str(json_text).ok()?;
     let entry = value.as_array()?.first()?;
-    let root = build_node(entry.get("Plan")?);
+    let (root, _) = build_node(entry.get("Plan")?, false, None);
     let max_self_time = largest_self_time(&root);
     Some(ExplainPlan {
         planning_time: number(entry, "Planning Time"),
@@ -102,7 +97,6 @@ impl ExplainPlan {
     }
 }
 
-/// Depth-first rows, skipping the children of collapsed nodes.
 pub fn visible_rows<'a>(
     root: &'a PlanNode,
     collapsed: &HashSet<Vec<usize>>,
@@ -135,26 +129,56 @@ fn collect_rows<'a>(
     }
 }
 
-fn build_node(value: &Value) -> PlanNode {
-    let children: Vec<PlanNode> = value
-        .get("Plans")
-        .and_then(Value::as_array)
-        .map(|plans| plans.iter().map(build_node).collect())
-        .unwrap_or_default();
+/// Gather children report per-process averages, so their time is not multiplied by loops.
+/// The budget caps each child at its parent's frame, so self time never goes negative.
+fn build_node(value: &Value, in_parallel: bool, budget: Option<f64>) -> (PlanNode, Option<f64>) {
+    let node_type = text(value, "Node Type").unwrap_or_else(|| "Unknown".to_string());
     let actual_loops = number(value, "Actual Loops");
     let actual_total_time = number(value, "Actual Total Time");
-    // Children are subtracted with their own loop counts, so a node that runs 100 times
-    // per parent loop is charged for all 100 runs.
-    let self_time = actual_total_time.map(|total| {
-        let children_time: f64 = children.iter().map(inclusive_time).sum();
-        (total * actual_loops.unwrap_or(1.0) - children_time).max(0.0)
+    let raw = actual_total_time.map(|total| {
+        if in_parallel {
+            total
+        } else {
+            total * actual_loops.unwrap_or(1.0)
+        }
     });
-    PlanNode {
-        node_type: text(value, "Node Type").unwrap_or_else(|| "Unknown".to_string()),
+    let frame = match (raw, budget) {
+        (Some(raw), Some(budget)) => Some(raw.min(budget)),
+        (raw, None) => raw,
+        (None, Some(_)) => None,
+    };
+    let child_in_parallel = in_parallel || is_gather(&node_type);
+    let plans = value
+        .get("Plans")
+        .and_then(Value::as_array)
+        .map_or(&[][..], Vec::as_slice);
+    // InitPlan and CTE subplans are not inside their parent's measured time in captured
+    // plans (the CTE producer runs inside whichever scan first pulls it), so they neither
+    // draw on the parent's frame nor get subtracted from it.
+    let built: Vec<(PlanNode, Option<f64>)> = plans
+        .iter()
+        .map(|plan| {
+            let is_init_plan = text(plan, "Parent Relationship").as_deref() == Some(INIT_PLAN);
+            build_node(
+                plan,
+                child_in_parallel,
+                if is_init_plan { None } else { frame },
+            )
+        })
+        .collect();
+    let subtracted: f64 = built
+        .iter()
+        .filter(|(child, _)| child.parent_relationship.as_deref() != Some(INIT_PLAN))
+        .filter_map(|(_, child_frame)| *child_frame)
+        .sum();
+    let self_time = frame.map(|frame| (frame - subtracted).max(0.0));
+    let node = PlanNode {
+        node_type,
         relation: text(value, "Relation Name"),
         alias: text(value, "Alias"),
         index_name: text(value, "Index Name"),
         filter: text(value, "Filter"),
+        parent_relationship: text(value, "Parent Relationship"),
         startup_cost: number(value, "Startup Cost"),
         total_cost: number(value, "Total Cost"),
         plan_rows: number(value, "Plan Rows"),
@@ -169,12 +193,13 @@ fn build_node(value: &Value) -> PlanNode {
         hash_batches: count(value, "Hash Batches"),
         rows_removed_by_filter: number(value, "Rows Removed by Filter"),
         workers_planned: count(value, "Workers Planned"),
-        children,
-    }
+        children: built.into_iter().map(|(child, _)| child).collect(),
+    };
+    (node, frame)
 }
 
-fn inclusive_time(node: &PlanNode) -> f64 {
-    node.actual_total_time.unwrap_or(0.0) * node.actual_loops.unwrap_or(1.0)
+fn is_gather(node_type: &str) -> bool {
+    matches!(node_type, "Gather" | "Gather Merge")
 }
 
 fn largest_self_time(node: &PlanNode) -> Option<f64> {
@@ -289,11 +314,11 @@ fn nested_loop_hint(node: &PlanNode) -> Option<Hint> {
     if node.node_type != "Nested Loop" {
         return None;
     }
-    let inner_loops = node
+    let inner = node
         .children
         .iter()
-        .filter_map(|child| child.actual_loops)
-        .reduce(f64::max)?;
+        .find(|child| child.parent_relationship.as_deref() == Some("Inner"))?;
+    let inner_loops = inner.actual_loops?;
     (inner_loops >= NESTED_LOOP_MIN_INNER_LOOPS).then(|| Hint {
         kind: HintKind::NestedLoopInner,
         reason: format!(
@@ -303,8 +328,8 @@ fn nested_loop_hint(node: &PlanNode) -> Option<Hint> {
 }
 
 fn disk_read_hint(node: &PlanNode) -> Option<Hint> {
-    let read = node.shared_read_blocks?;
-    let hit = node.shared_hit_blocks.unwrap_or(0);
+    let read = exclusive_blocks(node, |candidate| candidate.shared_read_blocks)?;
+    let hit = exclusive_blocks(node, |candidate| candidate.shared_hit_blocks).unwrap_or(0);
     let disk_heavy = read > DISK_READ_MIN_BLOCKS && read > hit.saturating_mul(DISK_READ_RATIO);
     disk_heavy.then(|| Hint {
         kind: HintKind::DiskReads,
@@ -313,6 +338,17 @@ fn disk_read_hint(node: &PlanNode) -> Option<Hint> {
             describe(node)
         ),
     })
+}
+
+fn exclusive_blocks(node: &PlanNode, blocks: fn(&PlanNode) -> Option<u64>) -> Option<u64> {
+    let inclusive = blocks(node)?;
+    let inside_children: u64 = node
+        .children
+        .iter()
+        .filter(|child| child.parent_relationship.as_deref() != Some(INIT_PLAN))
+        .filter_map(blocks)
+        .sum();
+    Some(inclusive.saturating_sub(inside_children))
 }
 
 #[cfg(test)]

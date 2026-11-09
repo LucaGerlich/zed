@@ -4,6 +4,9 @@ use serde_json::{Value, json};
 
 use super::*;
 
+const SUM_TOLERANCE_MS: f64 = 0.05;
+const CLOSE_MS: f64 = 1e-6;
+
 fn parse(value: Value) -> ExplainPlan {
     parse_explain_plan(&value.to_string()).expect("fixture parses")
 }
@@ -32,6 +35,67 @@ fn seq_scan(total_time: f64, loops: f64, rows: f64) -> Value {
         "Actual Rows": rows,
         "Actual Loops": loops,
     })
+}
+
+fn node_at<'a>(root: &'a PlanNode, path: &[usize]) -> &'a PlanNode {
+    path.iter().fold(root, |node, index| {
+        node.children.get(*index).expect("path exists in plan")
+    })
+}
+
+fn self_times(node: &PlanNode) -> Vec<f64> {
+    let mut times = vec![node.self_time.unwrap_or(0.0)];
+    for child in &node.children {
+        times.extend(self_times(child));
+    }
+    times
+}
+
+/// Time that the main tree accounts for. InitPlan subtrees run outside their parent's
+/// measured time in captured plans, so they are excluded from the sum.
+fn accounted_self_time(node: &PlanNode) -> f64 {
+    node.self_time.unwrap_or(0.0)
+        + node
+            .children
+            .iter()
+            .filter(|child| child.parent_relationship.as_deref() != Some("InitPlan"))
+            .map(accounted_self_time)
+            .sum::<f64>()
+}
+
+fn assert_accounts_within_execution(plan: &ExplainPlan) {
+    let execution = plan.execution_time.expect("ANALYZE reports execution time");
+    let accounted = accounted_self_time(&plan.root);
+    assert!(
+        accounted <= execution + SUM_TOLERANCE_MS,
+        "accounted {accounted} ms exceeds execution {execution} ms"
+    );
+    assert!(self_times(&plan.root).iter().all(|time| *time >= 0.0));
+}
+
+fn assert_close(actual: Option<f64>, expected: f64) {
+    let actual = actual.expect("self time is reported");
+    assert!(
+        (actual - expected).abs() < CLOSE_MS,
+        "expected {expected}, got {actual}"
+    );
+}
+
+fn cte_fixture() -> ExplainPlan {
+    parse_explain_plan(include_str!("fixtures/cte.json")).expect("cte fixture parses")
+}
+
+fn initplan_fixture() -> ExplainPlan {
+    parse_explain_plan(include_str!("fixtures/initplan.json")).expect("initplan fixture parses")
+}
+
+fn subplan_fixture() -> ExplainPlan {
+    parse_explain_plan(include_str!("fixtures/subplan.json")).expect("subplan fixture parses")
+}
+
+fn parallel_count_fixture() -> ExplainPlan {
+    parse_explain_plan(include_str!("fixtures/parallel_count.json"))
+        .expect("parallel fixture parses")
 }
 
 #[test]
@@ -89,6 +153,7 @@ fn self_time_subtracts_child_time_scaled_by_loops() {
                 {
                     "Node Type": "Seq Scan",
                     "Relation Name": "orders",
+                    "Parent Relationship": "Outer",
                     "Actual Total Time": 2.0,
                     "Actual Loops": 1,
                     "Actual Rows": 100,
@@ -98,6 +163,7 @@ fn self_time_subtracts_child_time_scaled_by_loops() {
                     "Node Type": "Index Scan",
                     "Relation Name": "items",
                     "Index Name": "items_order_id_idx",
+                    "Parent Relationship": "Inner",
                     "Actual Total Time": 0.03,
                     "Actual Loops": 100,
                     "Actual Rows": 1,
@@ -108,8 +174,8 @@ fn self_time_subtracts_child_time_scaled_by_loops() {
         "Execution Time": 12.5
     }]));
 
-    let outer = plan.root.children.first().expect("outer child");
-    let inner = plan.root.children.get(1).expect("inner child");
+    let outer = node_at(&plan.root, &[0]);
+    let inner = node_at(&plan.root, &[1]);
     assert_eq!(plan.root.self_time, Some(7.0));
     assert_eq!(outer.self_time, Some(2.0));
     assert_eq!(inner.self_time, Some(3.0));
@@ -131,6 +197,7 @@ fn self_time_never_goes_negative() {
     );
 
     assert_eq!(plan.root.self_time, Some(0.0));
+    assert!(self_times(&plan.root).iter().all(|time| *time >= 0.0));
 }
 
 #[test]
@@ -159,7 +226,7 @@ fn no_analyze_plan_has_estimates_without_times() {
 }
 
 #[test]
-fn parallel_plan_uses_reported_loops_and_workers() {
+fn parallel_children_are_charged_per_process_average_not_summed() {
     let plan = plan_with_execution(
         json!({
             "Node Type": "Gather",
@@ -170,6 +237,7 @@ fn parallel_plan_uses_reported_loops_and_workers() {
             "Plans": [{
                 "Node Type": "Parallel Seq Scan",
                 "Relation Name": "big",
+                "Parent Relationship": "Outer",
                 "Parallel Aware": true,
                 "Actual Total Time": 20.0,
                 "Actual Loops": 3,
@@ -180,13 +248,69 @@ fn parallel_plan_uses_reported_loops_and_workers() {
         75.0,
     );
 
-    let scan = plan.root.children.first().expect("parallel scan");
+    let scan = node_at(&plan.root, &[0]);
     assert_eq!(plan.root.workers_planned, Some(2));
     assert_eq!(scan.actual_loops, Some(3.0));
-    assert_eq!(scan.self_time, Some(60.0));
-    assert_eq!(plan.root.self_time, Some(10.0));
-    assert_eq!(plan.max_self_time, Some(60.0));
-    assert!(hint_kinds(&plan).is_empty());
+    assert_eq!(scan.self_time, Some(20.0));
+    assert_eq!(plan.root.self_time, Some(50.0));
+    assert_eq!(plan.max_self_time, Some(50.0));
+    assert_eq!(hint_kinds(&plan), vec![HintKind::SlowestNode]);
+    assert!(plan.hints_for(scan).is_empty());
+}
+
+#[test]
+fn cte_producer_is_not_subtracted_from_the_merge_join() {
+    let plan = cte_fixture();
+
+    assert_close(plan.root.self_time, 3.561 - 1.988 - 1.026);
+    let producer = node_at(&plan.root, &[0]);
+    assert_eq!(producer.parent_relationship.as_deref(), Some("InitPlan"));
+    assert_close(producer.self_time, 0.783);
+    assert_accounts_within_execution(&plan);
+}
+
+#[test]
+fn scalar_initplan_is_not_subtracted_from_the_top_aggregate() {
+    let plan = initplan_fixture();
+
+    assert_close(plan.root.self_time, 16.438 - 16.378);
+    let gather = node_at(&plan.root, &[1]);
+    assert_eq!(gather.node_type, "Gather");
+    assert_close(gather.self_time, 16.378 - 4.398);
+    assert_accounts_within_execution(&plan);
+}
+
+#[test]
+fn correlated_subplan_is_subtracted_because_its_time_sits_inside_the_parent() {
+    let plan = subplan_fixture();
+
+    assert_close(plan.root.self_time, 242.353 - 4.778 * 50.0);
+    let subplan = node_at(&plan.root, &[0]);
+    assert_close(subplan.self_time, 4.778 * 50.0 - 4.775 * 50.0);
+    assert_accounts_within_execution(&plan);
+
+    let scan = node_at(&plan.root, &[0, 0]);
+    assert!(hint_kinds_of(&plan, scan).contains(&HintKind::SlowestNode));
+    assert!(hint_kinds_of(&plan, scan).contains(&HintKind::FilterRemovesRows));
+}
+
+#[test]
+fn parallel_scan_dominates_and_gets_the_slowest_hint() {
+    let plan = parallel_count_fixture();
+
+    let scan = node_at(&plan.root, &[0, 0, 0]);
+    assert_eq!(scan.node_type, "Seq Scan");
+    assert_close(scan.self_time, 8.804);
+    assert!(hint_kinds_of(&plan, scan).contains(&HintKind::SlowestNode));
+    assert_accounts_within_execution(&plan);
+    assert!(self_times(&plan.root).iter().all(|time| *time >= 0.0));
+}
+
+fn hint_kinds_of(plan: &ExplainPlan, node: &PlanNode) -> Vec<HintKind> {
+    plan.hints_for(node)
+        .into_iter()
+        .map(|hint| hint.kind)
+        .collect()
 }
 
 #[test]
@@ -210,7 +334,7 @@ fn slowest_node_hint_only_marks_the_maximum_self_time() {
         100.0,
     );
 
-    let child = plan.root.children.first().expect("child");
+    let child = node_at(&plan.root, &[0]);
     assert_eq!(plan.root.self_time, Some(60.0));
     assert_eq!(child.self_time, Some(30.0));
     assert_eq!(hint_kinds(&plan), vec![HintKind::SlowestNode]);
@@ -341,31 +465,65 @@ fn spill_hint_fires_for_disk_sorts_and_multi_batch_hashes() {
     assert!(!hint_kinds(&single_batch_hash).contains(&HintKind::SpilledToDisk));
 }
 
+fn nested_loop(outer_loops: f64, inner_loops: f64) -> ExplainPlan {
+    plan_with_execution(
+        json!({
+            "Node Type": "Nested Loop",
+            "Actual Total Time": 5.0,
+            "Actual Loops": 1,
+            "Plans": [
+                {
+                    "Node Type": "Index Scan",
+                    "Parent Relationship": "Outer",
+                    "Actual Total Time": 0.01,
+                    "Actual Loops": outer_loops,
+                    "Actual Rows": 1,
+                    "Plan Rows": 1
+                },
+                {
+                    "Node Type": "Index Scan",
+                    "Parent Relationship": "Inner",
+                    "Actual Total Time": 0.01,
+                    "Actual Loops": inner_loops,
+                    "Actual Rows": 1,
+                    "Plan Rows": 1
+                }
+            ]
+        }),
+        10.0,
+    )
+}
+
 #[test]
 fn nested_loop_hint_fires_at_one_thousand_inner_loops() {
-    let nested_loop = |inner_loops: f64| {
-        plan_with_execution(
-            json!({
-                "Node Type": "Nested Loop",
-                "Actual Total Time": 5.0,
-                "Actual Loops": 1,
-                "Plans": [
-                    seq_scan(1.0, 1.0, 10.0),
-                    {
-                        "Node Type": "Index Scan",
-                        "Actual Total Time": 0.01,
-                        "Actual Loops": inner_loops,
-                        "Actual Rows": 1,
-                        "Plan Rows": 1
-                    }
-                ]
-            }),
-            10.0,
-        )
-    };
+    assert!(hint_kinds(&nested_loop(1.0, 1000.0)).contains(&HintKind::NestedLoopInner));
+    assert!(!hint_kinds(&nested_loop(1.0, 999.0)).contains(&HintKind::NestedLoopInner));
+}
 
-    assert!(hint_kinds(&nested_loop(1000.0)).contains(&HintKind::NestedLoopInner));
-    assert!(!hint_kinds(&nested_loop(999.0)).contains(&HintKind::NestedLoopInner));
+#[test]
+fn nested_loop_ignores_a_busy_outer_side() {
+    assert!(!hint_kinds(&nested_loop(1000.0, 1.0)).contains(&HintKind::NestedLoopInner));
+}
+
+fn disk_plan(read: u64, hit: u64, child_read: u64, child_hit: u64) -> ExplainPlan {
+    plan_with_execution(
+        json!({
+            "Node Type": "Hash Join",
+            "Shared Read Blocks": read,
+            "Shared Hit Blocks": hit,
+            "Actual Total Time": 1.0,
+            "Actual Loops": 1,
+            "Plans": [{
+                "Node Type": "Seq Scan",
+                "Parent Relationship": "Outer",
+                "Shared Read Blocks": child_read,
+                "Shared Hit Blocks": child_hit,
+                "Actual Total Time": 0.5,
+                "Actual Loops": 1
+            }]
+        }),
+        1.0,
+    )
 }
 
 #[test]
@@ -383,6 +541,15 @@ fn disk_read_hint_needs_more_than_ten_times_hits_and_a_thousand_blocks() {
     assert!(!hint_kinds(&block_hint(1000, 100)).contains(&HintKind::DiskReads));
     assert!(!hint_kinds(&block_hint(1010, 101)).contains(&HintKind::DiskReads));
     assert!(hint_kinds(&block_hint(1011, 101)).contains(&HintKind::DiskReads));
+}
+
+#[test]
+fn disk_read_hint_uses_blocks_exclusive_of_children() {
+    let inclusive_only = disk_plan(1500, 100, 600, 0);
+    let own_reads_heavy = disk_plan(1500, 100, 400, 0);
+
+    assert!(!hint_kinds(&inclusive_only).contains(&HintKind::DiskReads));
+    assert!(hint_kinds(&own_reads_heavy).contains(&HintKind::DiskReads));
 }
 
 #[test]

@@ -221,7 +221,6 @@ pub fn init(cx: &mut App) {
                 explain_analyze_action(workspace, window, cx);
             });
 
-            // Register the Explain action on the workspace (estimate-only, never executes)
             workspace.register_action(|workspace, _: &Explain, window, cx| {
                 explain_estimate_action(workspace, window, cx);
             });
