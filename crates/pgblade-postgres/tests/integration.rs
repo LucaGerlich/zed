@@ -12,7 +12,7 @@ use std::sync::Arc;
 use pgblade_core::connection::{ConnectionId, ConnectionProfile, Environment, SshConfig, SslMode};
 use pgblade_core::driver::{DatabaseDriver, DatabaseSession};
 use pgblade_core::error::{ConnectionError, QueryError};
-use pgblade_core::result::CellValue;
+use pgblade_core::result::{CellValue, ExecutionOutcome};
 use pgblade_postgres::PostgresDriver;
 use tokio::runtime::Runtime;
 
@@ -227,7 +227,7 @@ fn cancels_long_running_query() {
         });
 
         // Execute a query that takes 10 seconds
-        let query_result = session.execute("SELECT pg_sleep(10)").await;
+        let query_result = session.execute_user("SELECT pg_sleep(10)", 500).await;
 
         // Wait for the cancel task to complete
         let _ = cancel_handle.await;
@@ -237,18 +237,10 @@ fn cancels_long_running_query() {
 
     // The query should have been cancelled
     let err = result.expect_err("query should be cancelled");
-    match &err {
-        QueryError::Postgres { code, .. } => {
-            assert_eq!(code, "57014", "should be 'query_canceled' error code");
-        }
-        QueryError::Other { message } => {
-            assert!(
-                message.contains("cancel") || message.contains("closed"),
-                "error should indicate cancellation: {message}"
-            );
-        }
-        other => panic!("expected cancellation error, got: {other:?}"),
-    }
+    assert!(
+        matches!(err, QueryError::Cancelled),
+        "expected Cancelled, got: {err:?}"
+    );
 }
 
 #[test]
@@ -429,4 +421,463 @@ fn typed_values_decode() {
             "non-NULL column decoded as NULL: {seeded:?}"
         );
     }
+}
+
+// --- Session execution model (metadata + user connections) ---
+
+fn connect_with(runtime: &Arc<Runtime>, profile: &ConnectionProfile) -> Arc<dyn DatabaseSession> {
+    let driver = PostgresDriver::new(runtime.clone());
+    let session = runtime
+        .block_on(async { driver.connect(profile, test_password()).await })
+        .expect("should connect");
+    Arc::from(session)
+}
+
+fn unique_table(prefix: &str) -> String {
+    use std::sync::atomic::{AtomicU32, Ordering};
+    static COUNTER: AtomicU32 = AtomicU32::new(0);
+    format!(
+        "{prefix}_{}_{}",
+        std::process::id(),
+        COUNTER.fetch_add(1, Ordering::SeqCst)
+    )
+}
+
+fn rows_of(outcome: ExecutionOutcome) -> (Vec<Vec<CellValue>>, bool, bool) {
+    match outcome {
+        ExecutionOutcome::Rows {
+            rows,
+            has_more,
+            truncated,
+            ..
+        } => (rows, has_more, truncated),
+        other => panic!("expected rows, got: {other:?}"),
+    }
+}
+
+fn integers(rows: &[Vec<CellValue>]) -> Vec<i64> {
+    rows.iter()
+        .map(|row| match row.first() {
+            Some(CellValue::Integer(value)) => *value,
+            other => panic!("expected integer cell, got: {other:?}"),
+        })
+        .collect()
+}
+
+fn rows_affected(outcome: ExecutionOutcome) -> Option<u64> {
+    match outcome {
+        ExecutionOutcome::Command { rows_affected } => rows_affected,
+        other => panic!("expected command, got: {other:?}"),
+    }
+}
+
+#[test]
+fn execute_user_reports_rows_affected_for_commands() {
+    let runtime = test_runtime();
+    if !require_test_db(&runtime) {
+        return;
+    }
+    let session = connect_with(&runtime, &test_profile());
+    let table = unique_table("t_cmd");
+
+    runtime.block_on(async {
+        let create = session
+            .execute_user(&format!("CREATE TABLE {table} (id int)"), 500)
+            .await
+            .unwrap();
+        assert_eq!(rows_affected(create), None);
+        let insert = session
+            .execute_user(&format!("INSERT INTO {table} VALUES (1),(2),(3)"), 500)
+            .await
+            .unwrap();
+        assert_eq!(rows_affected(insert), Some(3));
+        let update = session
+            .execute_user(
+                &format!("UPDATE {table} SET id = id + 10 WHERE id < 3"),
+                500,
+            )
+            .await
+            .unwrap();
+        assert_eq!(rows_affected(update), Some(2));
+        let delete = session
+            .execute_user(&format!("DELETE FROM {table} WHERE id = 3"), 500)
+            .await
+            .unwrap();
+        assert_eq!(rows_affected(delete), Some(1));
+        let drop = session
+            .execute_user(&format!("DROP TABLE {table}"), 500)
+            .await
+            .unwrap();
+        assert_eq!(rows_affected(drop), None);
+    });
+}
+
+#[test]
+fn cursor_pages_through_large_table() {
+    let runtime = test_runtime();
+    if !require_test_db(&runtime) {
+        return;
+    }
+    let session = connect_with(&runtime, &test_profile());
+
+    runtime.block_on(async {
+        let first = session
+            .execute_user("SELECT id FROM public.big_table ORDER BY id", 500)
+            .await
+            .unwrap();
+        let (rows, has_more, truncated) = rows_of(first);
+        assert_eq!(integers(&rows), (1..=500).collect::<Vec<i64>>());
+        assert!(has_more);
+        assert!(!truncated);
+
+        let second = session.fetch_more(500).await.unwrap();
+        let (rows, has_more, _) = rows_of(second);
+        assert_eq!(integers(&rows), (501..=1000).collect::<Vec<i64>>());
+        assert!(has_more);
+
+        let next = session.execute_user("SELECT 1", 500).await.unwrap();
+        let (rows, has_more, _) = rows_of(next);
+        assert_eq!(integers(&rows), vec![1]);
+        assert!(!has_more);
+        assert!(!session.in_transaction());
+    });
+}
+
+#[test]
+fn cursor_reports_exact_has_more_at_page_boundary() {
+    let runtime = test_runtime();
+    if !require_test_db(&runtime) {
+        return;
+    }
+    let session = connect_with(&runtime, &test_profile());
+
+    runtime.block_on(async {
+        let first = session
+            .execute_user("SELECT generate_series(1, 6)", 3)
+            .await
+            .unwrap();
+        let (rows, has_more, _) = rows_of(first);
+        assert_eq!(integers(&rows), vec![1, 2, 3]);
+        assert!(has_more);
+
+        let second = session.fetch_more(3).await.unwrap();
+        let (rows, has_more, _) = rows_of(second);
+        assert_eq!(integers(&rows), vec![4, 5, 6]);
+        assert!(!has_more);
+
+        let err = session.fetch_more(3).await.expect_err("cursor is closed");
+        assert!(
+            matches!(&err, QueryError::Other { message } if message == "no open result cursor"),
+            "unexpected error: {err:?}"
+        );
+        assert!(!session.in_transaction());
+    });
+}
+
+#[test]
+fn simple_select_leaves_no_transaction() {
+    let runtime = test_runtime();
+    if !require_test_db(&runtime) {
+        return;
+    }
+    let session = connect_with(&runtime, &test_profile());
+
+    runtime.block_on(async {
+        let outcome = session.execute_user("SELECT 1", 500).await.unwrap();
+        let (rows, has_more, _) = rows_of(outcome);
+        assert_eq!(integers(&rows), vec![1]);
+        assert!(!has_more);
+        assert!(!session.in_transaction());
+    });
+}
+
+#[test]
+fn explicit_transaction_is_tracked_and_visible_to_cursor() {
+    let runtime = test_runtime();
+    if !require_test_db(&runtime) {
+        return;
+    }
+    let session = connect_with(&runtime, &test_profile());
+    let table = unique_table("t_txn");
+
+    runtime.block_on(async {
+        session
+            .execute_user(&format!("CREATE TABLE {table} (id int)"), 500)
+            .await
+            .unwrap();
+
+        session.execute_user("BEGIN", 500).await.unwrap();
+        assert!(session.in_transaction());
+        session
+            .execute_user(&format!("INSERT INTO {table} VALUES (42)"), 500)
+            .await
+            .unwrap();
+        let inside = session
+            .execute_user(&format!("SELECT id FROM {table}"), 500)
+            .await
+            .unwrap();
+        assert_eq!(integers(&rows_of(inside).0), vec![42]);
+        assert!(session.in_transaction());
+
+        session.execute_user("ROLLBACK", 500).await.unwrap();
+        assert!(!session.in_transaction());
+        let after = session
+            .execute_user(&format!("SELECT id FROM {table}"), 500)
+            .await
+            .unwrap();
+        assert!(rows_of(after).0.is_empty());
+
+        session
+            .execute_user(&format!("DROP TABLE {table}"), 500)
+            .await
+            .unwrap();
+    });
+}
+
+#[test]
+fn update_returning_streams_rows_and_persists() {
+    let runtime = test_runtime();
+    if !require_test_db(&runtime) {
+        return;
+    }
+    let session = connect_with(&runtime, &test_profile());
+    let table = unique_table("t_ret");
+
+    runtime.block_on(async {
+        session
+            .execute_user(&format!("CREATE TABLE {table} (id int)"), 500)
+            .await
+            .unwrap();
+        session
+            .execute_user(&format!("INSERT INTO {table} VALUES (1)"), 500)
+            .await
+            .unwrap();
+
+        let updated = session
+            .execute_user(&format!("UPDATE {table} SET id = 2 RETURNING id"), 500)
+            .await
+            .unwrap();
+        let (rows, has_more, truncated) = rows_of(updated);
+        assert_eq!(integers(&rows), vec![2]);
+        assert!(!has_more);
+        assert!(!truncated);
+
+        let check = session
+            .execute_user(&format!("SELECT id FROM {table}"), 500)
+            .await
+            .unwrap();
+        assert_eq!(integers(&rows_of(check).0), vec![2]);
+
+        session
+            .execute_user(&format!("DROP TABLE {table}"), 500)
+            .await
+            .unwrap();
+    });
+}
+
+#[test]
+fn streamed_statement_truncates_at_row_cap() {
+    let runtime = test_runtime();
+    if !require_test_db(&runtime) {
+        return;
+    }
+    let session = connect_with(&runtime, &test_profile());
+    let table = unique_table("t_cap");
+
+    runtime.block_on(async {
+        session
+            .execute_user(&format!("CREATE TABLE {table} (id int)"), 500)
+            .await
+            .unwrap();
+        let outcome = session
+            .execute_user(
+                &format!("INSERT INTO {table} SELECT generate_series(1, 10050) RETURNING id"),
+                500,
+            )
+            .await
+            .unwrap();
+        let (rows, has_more, truncated) = rows_of(outcome);
+        assert_eq!(rows.len(), 10_000);
+        assert!(!has_more);
+        assert!(truncated);
+
+        let count = session
+            .execute_user(&format!("SELECT count(*) FROM {table}"), 500)
+            .await
+            .unwrap();
+        assert_eq!(integers(&rows_of(count).0), vec![10_050]);
+
+        session
+            .execute_user(&format!("DROP TABLE {table}"), 500)
+            .await
+            .unwrap();
+    });
+}
+
+#[test]
+fn vacuum_runs_as_command() {
+    let runtime = test_runtime();
+    if !require_test_db(&runtime) {
+        return;
+    }
+    let session = connect_with(&runtime, &test_profile());
+
+    runtime.block_on(async {
+        let outcome = session
+            .execute_user("VACUUM public.no_pk_log", 500)
+            .await
+            .unwrap();
+        assert!(matches!(outcome, ExecutionOutcome::Command { .. }));
+    });
+}
+
+#[test]
+fn cancel_interrupts_user_query_and_connection_stays_usable() {
+    let runtime = test_runtime();
+    if !require_test_db(&runtime) {
+        return;
+    }
+    let session = connect_with(&runtime, &test_profile());
+
+    runtime.block_on(async {
+        let running = session.clone();
+        let query =
+            tokio::spawn(async move { running.execute_user("SELECT pg_sleep(10)", 500).await });
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        session.cancel().await.unwrap();
+
+        let result = tokio::time::timeout(std::time::Duration::from_secs(3), query)
+            .await
+            .expect("cancel should finish the query within 3s")
+            .unwrap();
+        let err = result.expect_err("query should be cancelled");
+        assert!(matches!(err, QueryError::Cancelled), "got: {err:?}");
+        assert!(!session.in_transaction());
+
+        let next = session.execute_user("SELECT 1", 500).await.unwrap();
+        assert_eq!(integers(&rows_of(next).0), vec![1]);
+    });
+}
+
+#[test]
+fn metadata_connection_works_while_cursor_is_open() {
+    let runtime = test_runtime();
+    if !require_test_db(&runtime) {
+        return;
+    }
+    let session = connect_with(&runtime, &test_profile());
+
+    runtime.block_on(async {
+        let first = session
+            .execute_user("SELECT id FROM public.big_table ORDER BY id", 100)
+            .await
+            .unwrap();
+        assert!(rows_of(first).1);
+
+        let tables = session.list_tables("public").await.unwrap();
+        assert!(tables.iter().any(|table| table.name == "big_table"));
+        session.ping().await.unwrap();
+
+        let second = session.fetch_more(100).await.unwrap();
+        assert_eq!(
+            integers(&rows_of(second).0),
+            (101..=200).collect::<Vec<i64>>()
+        );
+        session.close_cursor().await.unwrap();
+        assert!(!session.in_transaction());
+    });
+}
+
+#[test]
+fn read_only_profile_blocks_user_writes() {
+    let runtime = test_runtime();
+    if !require_test_db(&runtime) {
+        return;
+    }
+    let mut profile = test_profile();
+    profile.read_only_default = true;
+    let session = connect_with(&runtime, &profile);
+    let table = unique_table("t_ro");
+
+    runtime.block_on(async {
+        let err = session
+            .execute_user(&format!("CREATE TABLE {table} (id int)"), 500)
+            .await
+            .expect_err("write should be blocked");
+        assert!(
+            matches!(&err, QueryError::Postgres { code, .. } if code == "25006"),
+            "got: {err:?}"
+        );
+    });
+}
+
+#[test]
+fn failed_statement_leaves_session_usable() {
+    let runtime = test_runtime();
+    if !require_test_db(&runtime) {
+        return;
+    }
+    let session = connect_with(&runtime, &test_profile());
+
+    runtime.block_on(async {
+        let err = session
+            .execute_user("SELECT * FROM missing_table_xyz", 500)
+            .await
+            .expect_err("missing table should fail");
+        assert!(
+            matches!(&err, QueryError::Postgres { code, .. } if code == "42P01"),
+            "got: {err:?}"
+        );
+        assert!(!session.in_transaction());
+
+        let next = session.execute_user("SELECT 1", 500).await.unwrap();
+        assert_eq!(integers(&rows_of(next).0), vec![1]);
+    });
+}
+
+#[test]
+fn with_queries_use_cursor_unless_data_modifying() {
+    let runtime = test_runtime();
+    if !require_test_db(&runtime) {
+        return;
+    }
+    let session = connect_with(&runtime, &test_profile());
+    let table = unique_table("t_with");
+
+    runtime.block_on(async {
+        let plain = session
+            .execute_user("WITH x AS (SELECT 1 AS a) SELECT * FROM x", 500)
+            .await
+            .unwrap();
+        assert_eq!(integers(&rows_of(plain).0), vec![1]);
+
+        session
+            .execute_user(&format!("CREATE TABLE {table} (id int)"), 500)
+            .await
+            .unwrap();
+        session
+            .execute_user(&format!("INSERT INTO {table} VALUES (7)"), 500)
+            .await
+            .unwrap();
+
+        let deleted = session
+            .execute_user(
+                &format!("WITH d AS (DELETE FROM {table} RETURNING *) SELECT * FROM d"),
+                500,
+            )
+            .await
+            .unwrap();
+        assert_eq!(integers(&rows_of(deleted).0), vec![7]);
+
+        let remaining = session
+            .execute_user(&format!("SELECT count(*) FROM {table}"), 500)
+            .await
+            .unwrap();
+        assert_eq!(integers(&rows_of(remaining).0), vec![0]);
+
+        session
+            .execute_user(&format!("DROP TABLE {table}"), 500)
+            .await
+            .unwrap();
+    });
 }
