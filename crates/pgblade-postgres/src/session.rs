@@ -520,4 +520,8 @@ impl DatabaseSession for PostgresSession {
     ) -> Result<Vec<pgblade_core::schema::SequenceInfo>, QueryError> {
         crate::introspection::fetch_sequences(&self.metadata, schema).await
     }
+
+    async fn load_schema_tree(&self) -> Result<pgblade_core::schema::SchemaTree, QueryError> {
+        crate::introspection::fetch_schema_tree(&self.metadata).await
+    }
 }

@@ -4,8 +4,8 @@ use crate::connection::ConnectionProfile;
 use crate::error::{ConnectionError, QueryError};
 use crate::result::{ExecutionOutcome, ResultSet};
 use crate::schema::{
-    ColumnInfo, ConstraintInfo, ForeignKeyInfo, FunctionInfo, IndexInfo, SchemaInfo, SequenceInfo,
-    TableInfo, TriggerInfo,
+    ColumnInfo, ConstraintInfo, ForeignKeyInfo, FunctionInfo, IndexInfo, SchemaInfo, SchemaTree,
+    SequenceInfo, TableInfo, TriggerInfo,
 };
 
 /// Trait boundary for database drivers.
@@ -101,4 +101,8 @@ pub trait DatabaseSession: Send + Sync {
 
     /// List sequences in a schema.
     async fn list_sequences(&self, schema: &str) -> Result<Vec<SequenceInfo>, QueryError>;
+
+    /// Load the whole schema tree of every user schema in one pass. The number
+    /// of catalog queries does not depend on how many objects the database has.
+    async fn load_schema_tree(&self) -> Result<SchemaTree, QueryError>;
 }

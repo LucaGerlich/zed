@@ -1302,3 +1302,165 @@ fn ssl_require_against_plain_server_fails_with_tls_error() {
         other => panic!("expected Ssl error, got: {other:?}"),
     }
 }
+
+fn find_table<'tree>(
+    tree: &'tree pgblade_core::schema::SchemaTree,
+    schema: &str,
+    table: &str,
+) -> &'tree pgblade_core::schema::TableEntry {
+    let schema_entry = tree
+        .schemas
+        .iter()
+        .find(|entry| entry.info.name == schema)
+        .unwrap_or_else(|| panic!("schema {schema} missing from tree"));
+    schema_entry
+        .tables
+        .iter()
+        .chain(&schema_entry.views)
+        .chain(&schema_entry.materialized_views)
+        .find(|entry| entry.info.name == table)
+        .unwrap_or_else(|| panic!("{schema}.{table} missing from tree"))
+}
+
+#[test]
+fn schema_tree_has_users_columns_keys_and_indexes() {
+    let runtime = test_runtime();
+    if !require_test_db(&runtime) {
+        return;
+    }
+    let session = connect_with(&runtime, &test_profile());
+
+    let tree = runtime
+        .block_on(async { session.load_schema_tree().await })
+        .expect("schema tree should load");
+
+    let users = find_table(&tree, "public", "users");
+    let id = users
+        .columns
+        .iter()
+        .find(|column| column.name == "id")
+        .expect("users.id column");
+    assert!(id.is_primary_key);
+    assert!(!id.nullable);
+    assert_eq!(id.data_type, "bigint");
+    let email = users
+        .columns
+        .iter()
+        .find(|column| column.name == "email")
+        .expect("users.email column");
+    assert!(!email.nullable);
+    assert!(
+        users
+            .columns
+            .iter()
+            .any(|column| column.name == "phone" && column.nullable)
+    );
+    assert!(
+        users
+            .constraints
+            .iter()
+            .any(|constraint| constraint.name == "users_pkey")
+    );
+    let index_names: Vec<&str> = users
+        .indexes
+        .iter()
+        .map(|index| index.name.as_str())
+        .collect();
+    assert!(
+        index_names.contains(&"users_pkey"),
+        "indexes: {index_names:?}"
+    );
+    assert!(
+        index_names.contains(&"users_email_key"),
+        "indexes: {index_names:?}"
+    );
+}
+
+#[test]
+fn schema_tree_has_orders_foreign_key_to_users() {
+    let runtime = test_runtime();
+    if !require_test_db(&runtime) {
+        return;
+    }
+    let session = connect_with(&runtime, &test_profile());
+
+    let tree = runtime
+        .block_on(async { session.load_schema_tree().await })
+        .expect("schema tree should load");
+
+    let orders = find_table(&tree, "sales", "orders");
+    let foreign_key = orders
+        .foreign_keys
+        .iter()
+        .find(|key| key.name == "orders_user_id_fkey")
+        .expect("orders_user_id_fkey");
+    assert_eq!(foreign_key.columns, vec!["user_id".to_string()]);
+    assert_eq!(foreign_key.referenced_table, "users");
+    assert_eq!(foreign_key.referenced_columns, vec!["id".to_string()]);
+}
+
+#[test]
+fn schema_tree_has_partitions_views_functions_and_sequences() {
+    let runtime = test_runtime();
+    if !require_test_db(&runtime) {
+        return;
+    }
+    let session = connect_with(&runtime, &test_profile());
+
+    let tree = runtime
+        .block_on(async { session.load_schema_tree().await })
+        .expect("schema tree should load");
+
+    let sales = tree
+        .schemas
+        .iter()
+        .find(|entry| entry.info.name == "sales")
+        .expect("sales schema");
+    let table_names: Vec<&str> = sales
+        .tables
+        .iter()
+        .map(|table| table.info.name.as_str())
+        .collect();
+    assert!(table_names.contains(&"events"), "tables: {table_names:?}");
+    assert!(
+        table_names.contains(&"events_2026_01"),
+        "tables: {table_names:?}"
+    );
+    assert!(
+        sales
+            .views
+            .iter()
+            .any(|view| view.info.name == "order_summary")
+    );
+    assert!(
+        sales
+            .materialized_views
+            .iter()
+            .any(|view| view.info.name == "daily_revenue")
+    );
+    assert!(
+        sales
+            .functions
+            .iter()
+            .any(|function| function.name == "order_total_for_user")
+    );
+    assert!(
+        sales
+            .sequences
+            .iter()
+            .any(|sequence| sequence.name == "orders_id_seq")
+    );
+
+    let public = tree
+        .schemas
+        .iter()
+        .find(|entry| entry.info.name == "public")
+        .expect("public schema");
+    assert!(public.info.is_default);
+    assert!(
+        public
+            .functions
+            .iter()
+            .any(|function| function.name == "touch_updated_at")
+    );
+}

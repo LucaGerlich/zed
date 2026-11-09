@@ -269,6 +269,10 @@ impl DatabaseSession for FakeSession {
     async fn list_sequences(&self, _schema: &str) -> Result<Vec<SequenceInfo>, QueryError> {
         unsupported()
     }
+
+    async fn load_schema_tree(&self) -> Result<pgblade_core::schema::SchemaTree, QueryError> {
+        unsupported()
+    }
 }
 
 /// A runtime that never runs tasks: the tests await session futures inline.

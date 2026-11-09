@@ -1073,56 +1073,7 @@ impl ConnectionPanel {
 
         let task = cx.spawn(async move |this, cx| {
             let result = runtime
-                .spawn(async move {
-                    let schemas = session.list_schemas().await?;
-                    let mut entries = Vec::new();
-
-                    for schema in &schemas {
-                        let tables_raw = session.list_tables(&schema.name).await?;
-                        let mut tables = Vec::new();
-                        let mut views = Vec::new();
-                        let mut mat_views = Vec::new();
-
-                        for table in &tables_raw {
-                            let columns = session.list_columns(&schema.name, &table.name).await?;
-                            let constraints =
-                                session.list_constraints(&schema.name, &table.name).await?;
-                            let foreign_keys =
-                                session.list_foreign_keys(&schema.name, &table.name).await?;
-                            let indexes = session.list_indexes(&schema.name, &table.name).await?;
-                            let triggers = session.list_triggers(&schema.name, &table.name).await?;
-
-                            let entry = TableEntry {
-                                info: table.clone(),
-                                columns,
-                                constraints,
-                                foreign_keys,
-                                indexes,
-                                triggers,
-                            };
-
-                            match table.kind {
-                                TableKind::View => views.push(entry),
-                                TableKind::MaterializedView => mat_views.push(entry),
-                                TableKind::Table => tables.push(entry),
-                            }
-                        }
-
-                        let functions = session.list_functions(&schema.name).await?;
-                        let sequences = session.list_sequences(&schema.name).await?;
-
-                        entries.push(pgblade_core::schema::SchemaEntry {
-                            info: schema.clone(),
-                            tables,
-                            views,
-                            materialized_views: mat_views,
-                            functions,
-                            sequences,
-                        });
-                    }
-
-                    Ok::<_, pgblade_core::error::QueryError>(SchemaTree { schemas: entries })
-                })
+                .spawn(async move { session.load_schema_tree().await })
                 .await;
 
             match result {
