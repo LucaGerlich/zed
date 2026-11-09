@@ -60,17 +60,17 @@ pub fn confirmation_needed(
 
 /// Like [`confirmation_needed`], but a batch extracted from a non-SQL buffer that holds more
 /// than one statement always needs confirmation. Every statement is listed in that case, so the
-/// user sees exactly what would run; the reason is the risk reason when one also applies.
+/// user sees exactly what would run. When a risk rule also applies, the reason names both.
 pub fn run_confirmation(
     statements: &[String],
     environment: Environment,
     from_non_sql_buffer: bool,
 ) -> Option<ConfirmationRequest> {
     if from_non_sql_buffer && statements.len() > 1 {
-        let reason = confirmation_needed(statements, environment).map_or_else(
-            || NON_SQL_MULTI_STATEMENT_REASON.to_string(),
-            |request| request.reason,
-        );
+        let reason = match confirmation_needed(statements, environment) {
+            Some(risk) => format!("{NON_SQL_MULTI_STATEMENT_REASON} \u{2014} {}", risk.reason),
+            None => NON_SQL_MULTI_STATEMENT_REASON.to_string(),
+        };
         return Some(ConfirmationRequest {
             reason,
             statements: statements.to_vec(),
@@ -318,6 +318,78 @@ mod tests {
                 false
             ),
             None
+        );
+    }
+
+    #[test]
+    fn production_cte_insert_needs_confirmation() {
+        assert!(
+            confirmation_needed(
+                &statements(&["WITH x AS (SELECT 1) INSERT INTO t VALUES (1)"]),
+                Environment::Production,
+            )
+            .is_some()
+        );
+    }
+
+    #[test]
+    fn development_explain_analyze_delete_needs_confirmation() {
+        let request = confirmation_needed(
+            &statements(&["EXPLAIN ANALYZE DELETE FROM t"]),
+            Environment::Development,
+        )
+        .expect("EXPLAIN ANALYZE executes the delete and needs confirmation");
+        assert_eq!(request.reason, UNBOUNDED_WRITE_REASON);
+    }
+
+    #[test]
+    fn production_explain_analyze_select_needs_no_confirmation() {
+        assert_eq!(
+            confirmation_needed(
+                &statements(&["EXPLAIN ANALYZE SELECT 1"]),
+                Environment::Production
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn production_plain_explain_needs_no_confirmation() {
+        assert_eq!(
+            confirmation_needed(
+                &statements(&["EXPLAIN DELETE FROM t"]),
+                Environment::Production
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn development_unparseable_delete_needs_confirmation() {
+        assert!(
+            confirmation_needed(
+                &statements(&["DELETE FROM t garbage("]),
+                Environment::Development
+            )
+            .is_some()
+        );
+    }
+
+    #[test]
+    fn non_sql_multi_statement_reason_combines_with_risk_reason() {
+        let request = run_confirmation(
+            &statements(&["INSERT INTO t VALUES (1)", "SELECT 1"]),
+            Environment::Production,
+            true,
+        )
+        .expect("non-SQL multi-statement batch needs confirmation");
+        assert_eq!(
+            request.reason,
+            "Running multiple statements extracted from a non-SQL file \u{2014} Writing to a production database"
+        );
+        assert_eq!(
+            request.statements,
+            statements(&["INSERT INTO t VALUES (1)", "SELECT 1"])
         );
     }
 }

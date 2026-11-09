@@ -1,4 +1,4 @@
-use sqlparser::ast::{Query, SetExpr, Statement};
+use sqlparser::ast::{Query, SetExpr, Statement, UtilityOption};
 use sqlparser::dialect::PostgreSqlDialect;
 use sqlparser::keywords::Keyword;
 use sqlparser::parser::Parser;
@@ -22,10 +22,23 @@ pub fn classify_sql(sql: &str) -> QueryClassification {
         return QueryClassification::Unknown;
     };
 
+    classify_statement(statement)
+}
+
+fn classify_statement(statement: &Statement) -> QueryClassification {
     match statement {
+        // EXPLAIN ANALYZE executes its statement, so it is as risky as that statement.
+        Statement::Explain {
+            analyze,
+            options,
+            statement,
+            ..
+        } if explain_executes_statement(*analyze, options) => classify_statement(statement),
+
+        Statement::Query(query) => query_classification(query),
+
         // Read operations
-        Statement::Query(_)
-        | Statement::Explain { .. }
+        Statement::Explain { .. }
         | Statement::ShowTables { .. }
         | Statement::ShowColumns { .. }
         | Statement::ShowVariable { .. }
@@ -62,13 +75,52 @@ pub fn classify_sql(sql: &str) -> QueryClassification {
     }
 }
 
+/// A query is only as read-only as its most risky part. Data-modifying CTEs and
+/// `WITH ... UPDATE` / `WITH ... INSERT` forms parse as queries, so they are walked here.
+fn query_classification(query: &Query) -> QueryClassification {
+    let cte_classifications = query
+        .with
+        .iter()
+        .flat_map(|with| with.cte_tables.iter())
+        .map(|cte| query_classification(&cte.query));
+    cte_classifications
+        .chain(std::iter::once(set_expr_classification(&query.body)))
+        .find(|classification| *classification != QueryClassification::Read)
+        .unwrap_or(QueryClassification::Read)
+}
+
+fn set_expr_classification(body: &SetExpr) -> QueryClassification {
+    match body {
+        SetExpr::Update(statement) | SetExpr::Insert(statement) => classify_statement(statement),
+        SetExpr::Query(query) => query_classification(query),
+        SetExpr::SetOperation { left, right, .. } => {
+            let left_classification = set_expr_classification(left);
+            if left_classification == QueryClassification::Read {
+                set_expr_classification(right)
+            } else {
+                left_classification
+            }
+        }
+        SetExpr::Select(_) | SetExpr::Values(_) | SetExpr::Table(_) => QueryClassification::Read,
+    }
+}
+
+/// `EXPLAIN ANALYZE` (also written `EXPLAIN (ANALYZE ...)`) runs the explained statement.
+fn explain_executes_statement(analyze: bool, options: &Option<Vec<UtilityOption>>) -> bool {
+    analyze
+        || options
+            .iter()
+            .flatten()
+            .any(|option| option.name.value.eq_ignore_ascii_case("analyze"))
+}
+
 /// Whether any statement in `sql` is an UPDATE or DELETE without a WHERE clause,
 /// including one nested in a CTE.
 ///
 /// sqlparser 0.55 cannot parse data-modifying CTEs such as `WITH d AS (DELETE ...)`.
-/// For those the check falls back to keyword tokens and errs on the side of
-/// flagging: a `WITH` statement that mentions UPDATE or DELETE and never mentions
-/// WHERE counts as unbounded.
+/// Text that does not parse falls back to keyword tokens and errs on the side of
+/// flagging: any text that mentions UPDATE or DELETE and never mentions WHERE counts
+/// as unbounded.
 pub fn is_unbounded_write(sql: &str) -> bool {
     let dialect = PostgreSqlDialect {};
     match Parser::parse_sql(&dialect, sql) {
@@ -82,6 +134,14 @@ fn statement_is_unbounded_write(statement: &Statement) -> bool {
         Statement::Update { selection, .. } => selection.is_none(),
         Statement::Delete(delete) => delete.selection.is_none(),
         Statement::Query(query) => query_contains_unbounded_write(query),
+        Statement::Explain {
+            analyze,
+            options,
+            statement,
+            ..
+        } if explain_executes_statement(*analyze, options) => {
+            statement_is_unbounded_write(statement)
+        }
         _ => false,
     }
 }
@@ -110,9 +170,6 @@ fn unparseable_is_unbounded_write(sql: &str) -> bool {
     let Some(words) = uppercase_words(sql) else {
         return false;
     };
-    if words.first().map(String::as_str) != Some("WITH") {
-        return false;
-    }
     let mentions = |keyword: &str| words.iter().any(|word| word == keyword);
     (mentions("UPDATE") || mentions("DELETE")) && !mentions("WHERE")
 }
@@ -429,5 +486,61 @@ mod tests {
     fn reads_are_not_unbounded_writes() {
         assert!(!is_unbounded_write("SELECT * FROM t"));
         assert!(!is_unbounded_write("WITH x AS (SELECT 1) SELECT * FROM x"));
+    }
+
+    #[test]
+    fn cte_wrapped_writes_are_classified_as_writes() {
+        assert_eq!(
+            classify_sql("WITH x AS (SELECT 1) UPDATE t SET a = 1 WHERE id = 1"),
+            QueryClassification::Write
+        );
+        assert_eq!(
+            classify_sql("WITH x AS (SELECT 1) INSERT INTO t VALUES (1)"),
+            QueryClassification::Write
+        );
+        assert_eq!(
+            classify_sql("WITH x AS (SELECT 1) SELECT * FROM x"),
+            QueryClassification::Read
+        );
+    }
+
+    #[test]
+    fn plain_explain_is_read_only() {
+        assert_eq!(
+            classify_sql("EXPLAIN DELETE FROM t"),
+            QueryClassification::Read
+        );
+    }
+
+    #[test]
+    fn explain_analyze_is_classified_as_its_inner_statement() {
+        assert_eq!(
+            classify_sql("EXPLAIN ANALYZE DELETE FROM t"),
+            QueryClassification::Destructive
+        );
+        assert_eq!(
+            classify_sql("EXPLAIN (ANALYZE, BUFFERS) INSERT INTO t VALUES (1)"),
+            QueryClassification::Write
+        );
+        assert_eq!(
+            classify_sql("EXPLAIN ANALYZE SELECT 1"),
+            QueryClassification::Read
+        );
+    }
+
+    #[test]
+    fn explain_analyze_unbounded_delete_is_detected() {
+        assert!(is_unbounded_write("EXPLAIN ANALYZE DELETE FROM t"));
+        assert!(!is_unbounded_write("EXPLAIN DELETE FROM t"));
+        assert!(!is_unbounded_write(
+            "EXPLAIN ANALYZE DELETE FROM t WHERE id = 1"
+        ));
+    }
+
+    #[test]
+    fn unparseable_delete_without_where_is_unbounded() {
+        assert!(is_unbounded_write("DELETE FROM t garbage("));
+        assert!(is_unbounded_write("UPDATE t SET a = 1 garbage("));
+        assert!(!is_unbounded_write("DELETE FROM t WHERE id = 1 garbage("));
     }
 }

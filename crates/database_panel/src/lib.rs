@@ -2730,13 +2730,18 @@ fn import_csv_execute_action(
         return;
     };
     let runtime = conn_panel.read(cx).runtime();
+    let environment = active_environment(&conn_panel, cx);
+    let statements = split_to_strings(&all_sql);
 
     workspace.open_panel::<ResultPanel>(window, cx);
-    if let Some(result_panel) = workspace.panel::<ResultPanel>(cx) {
-        result_panel.update(cx, |panel, cx| {
+    let Some(result_panel) = workspace.panel::<ResultPanel>(cx) else {
+        return;
+    };
+    run_with_confirmation(&statements, environment, false, window, cx, move |app| {
+        result_panel.update(app, |panel, cx| {
             panel.execute_query(all_sql, session, runtime, cx);
         });
-    }
+    });
 }
 
 /// Generate a SELECT query with JOINs based on foreign keys from the schema tree.
