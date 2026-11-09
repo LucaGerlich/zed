@@ -892,7 +892,7 @@ fn resolve_run_statements(
     cx: &mut Context<Workspace>,
 ) -> Result<Vec<String>, &'static str> {
     if editor.read(cx).buffer().read(cx).as_singleton().is_none() {
-        return Err("Open the SQL file in a single editor to run it");
+        return Err(MULTI_EXCERPT_RUN_MESSAGE);
     }
     let (text, selection, cursor, is_sql) = statement_source_from_editor(editor, cx);
     let has_selection = selection.is_some();
@@ -2624,7 +2624,12 @@ fn generate_alter_table_action(
     };
     let table_name = selected.trim();
     let Some(table_sql) = connection_panel::qualified_name_sql(table_name) else {
-        show_result_message(workspace, "Select a table name to generate SQL", window, cx);
+        show_result_message(
+            workspace,
+            "Select a table name on one line to generate SQL",
+            window,
+            cx,
+        );
         return;
     };
 
@@ -2651,8 +2656,6 @@ fn generate_alter_table_action(
     insert_into_editor(workspace, &sql, window, cx);
 }
 
-/// Import CSV data from the clipboard and execute the INSERT statements directly.
-/// Reads the target table name from the editor selection.
 /// One INSERT per non-empty CSV data line, in order. Empty cells and NULL become NULL.
 fn csv_insert_statements(
     table_sql: &str,
@@ -2686,6 +2689,8 @@ fn csv_insert_statements(
         .collect()
 }
 
+/// Import CSV data from the clipboard and execute the INSERT statements directly.
+/// Reads the target table name from the editor selection.
 fn import_csv_execute_action(
     workspace: &mut Workspace,
     window: &mut Window,
@@ -2712,7 +2717,12 @@ fn import_csv_execute_action(
         .unwrap_or_else(|| "your_table".to_string());
     let table_name = table_name.trim().to_string();
     let Some(table_sql) = connection_panel::qualified_name_sql(&table_name) else {
-        show_result_message(workspace, "Select a table name to import into", window, cx);
+        show_result_message(
+            workspace,
+            "Select a table name on one line to import into",
+            window,
+            cx,
+        );
         return;
     };
 
@@ -2836,7 +2846,12 @@ fn snippet_group_summary_action(
     };
     let table = table_name.trim();
     let Some(table_sql) = connection_panel::qualified_name_sql(table) else {
-        show_result_message(workspace, "Select a table name to generate SQL", window, cx);
+        show_result_message(
+            workspace,
+            "Select a table name on one line to generate SQL",
+            window,
+            cx,
+        );
         return;
     };
 
@@ -2950,7 +2965,12 @@ fn generate_grant_action(
     };
     let table = selected.trim();
     let Some(table_sql) = connection_panel::qualified_name_sql(table) else {
-        show_result_message(workspace, "Select a table name to generate SQL", window, cx);
+        show_result_message(
+            workspace,
+            "Select a table name on one line to generate SQL",
+            window,
+            cx,
+        );
         return;
     };
     let sql = grant_template(&table_sql);
@@ -3403,6 +3423,10 @@ fn compare_explain_action(
     let Some(editor) = active_item.act_as::<Editor>(cx) else {
         return;
     };
+    if editor.read(cx).buffer().read(cx).as_singleton().is_none() {
+        show_result_message(workspace, MULTI_EXCERPT_RUN_MESSAGE, window, cx);
+        return;
+    }
     let sql = editor.read(cx).text(cx);
 
     // Split by "---" separator
@@ -3508,6 +3532,7 @@ fn compare_explain_action(
     );
 }
 
+const MULTI_EXCERPT_RUN_MESSAGE: &str = "Open the SQL file in a single editor to run it";
 const COMPARE_BUSY_MESSAGE: &str = "Finish or close the current result before comparing plans";
 
 /// Runs one EXPLAIN ANALYZE on the user connection and returns the plan text. Errors are
@@ -3906,7 +3931,12 @@ fn generate_data_profile_action(
     };
     let table = selected.trim().to_string();
     let Some(table_sql) = connection_panel::qualified_name_sql(&table) else {
-        show_result_message(workspace, "Select a table name to generate SQL", window, cx);
+        show_result_message(
+            workspace,
+            "Select a table name on one line to generate SQL",
+            window,
+            cx,
+        );
         return;
     };
 
@@ -3935,10 +3965,11 @@ fn generate_data_profile_action(
         let null_exprs: Vec<String> = cols
             .iter()
             .map(|c| {
+                let column = connection_panel::quoted_identifier(&c.name);
+                let alias = connection_panel::quoted_identifier(&format!("{}_null_pct", c.name));
                 format!(
-                    "    ROUND(100.0 * COUNT(*) FILTER (WHERE \"{}\" IS NULL) \
-                     / NULLIF(COUNT(*), 0), 1) AS \"{}_null_pct\"",
-                    c.name, c.name
+                    "    ROUND(100.0 * COUNT(*) FILTER (WHERE {column} IS NULL) \
+                     / NULLIF(COUNT(*), 0), 1) AS {alias}"
                 )
             })
             .collect();
@@ -3950,10 +3981,9 @@ fn generate_data_profile_action(
         let distinct_exprs: Vec<String> = cols
             .iter()
             .map(|c| {
-                format!(
-                    "    COUNT(DISTINCT \"{}\") AS \"{}_distinct\"",
-                    c.name, c.name
-                )
+                let column = connection_panel::quoted_identifier(&c.name);
+                let alias = connection_panel::quoted_identifier(&format!("{}_distinct", c.name));
+                format!("    COUNT(DISTINCT {column}) AS {alias}")
             })
             .collect();
         sql.push_str(&distinct_exprs.join(",\n"));
@@ -4231,7 +4261,12 @@ fn rls_template_action(
     };
     let table = selected.trim();
     let Some(table_sql) = connection_panel::qualified_name_sql(table) else {
-        show_result_message(workspace, "Select a table name to generate SQL", window, cx);
+        show_result_message(
+            workspace,
+            "Select a table name on one line to generate SQL",
+            window,
+            cx,
+        );
         return;
     };
     let table_literal = connection_panel::sql_string_literal(table);
@@ -4477,7 +4512,12 @@ fn generate_index_patterns_action(
     };
     let table = selected.trim();
     let Some(table_sql) = connection_panel::qualified_name_sql(table) else {
-        show_result_message(workspace, "Select a table name to generate SQL", window, cx);
+        show_result_message(
+            workspace,
+            "Select a table name on one line to generate SQL",
+            window,
+            cx,
+        );
         return;
     };
     let table_short = connection_panel::qualified_name_parts(table)
@@ -4552,7 +4592,12 @@ fn generate_crud_action(
         Some((table_sql, columns)) => crud_templates(&table, &table_sql, Some(columns.as_slice())),
         None => {
             let Some(fallback_sql) = connection_panel::qualified_name_sql(&table) else {
-                show_result_message(workspace, "Select a table name to generate SQL", window, cx);
+                show_result_message(
+                    workspace,
+                    "Select a table name on one line to generate SQL",
+                    window,
+                    cx,
+                );
                 return;
             };
             crud_templates(&table, &fallback_sql, None)
@@ -4756,6 +4801,16 @@ fn generate_connection_strings_action(
     insert_into_editor(workspace, &sql, window, cx);
 }
 
+/// A partition object name: the schema part is kept, `suffix` is appended to the table part,
+/// and every part is quoted.
+fn partition_object_sql(table_parts: &[String], suffix: &str) -> String {
+    let mut parts = table_parts.to_vec();
+    if let Some(last) = parts.last_mut() {
+        last.push_str(suffix);
+    }
+    connection_panel::join_quoted_parts(&parts)
+}
+
 /// Generate partition management templates for a table name selected in the editor.
 fn partition_template_action(
     workspace: &mut Workspace,
@@ -4772,15 +4827,21 @@ fn partition_template_action(
         return;
     };
     let table = selected.trim();
-    let Some(table_sql) = connection_panel::qualified_name_sql(table) else {
-        show_result_message(workspace, "Select a table name to generate SQL", window, cx);
+    let Some(table_parts) = connection_panel::qualified_name_parts(table) else {
+        show_result_message(
+            workspace,
+            "Select a table name on one line to generate SQL",
+            window,
+            cx,
+        );
         return;
     };
-    let partitioned = connection_panel::quoted_identifier(&format!("{table}_partitioned"));
-    let q1 = connection_panel::quoted_identifier(&format!("{table}_2026_q1"));
-    let q2 = connection_panel::quoted_identifier(&format!("{table}_2026_q2"));
-    let list = connection_panel::quoted_identifier(&format!("{table}_list"));
-    let us = connection_panel::quoted_identifier(&format!("{table}_us"));
+    let table_sql = connection_panel::join_quoted_parts(&table_parts);
+    let partitioned = partition_object_sql(&table_parts, "_partitioned");
+    let q1 = partition_object_sql(&table_parts, "_2026_q1");
+    let q2 = partition_object_sql(&table_parts, "_2026_q2");
+    let list = partition_object_sql(&table_parts, "_list");
+    let us = partition_object_sql(&table_parts, "_us");
 
     let sql = format!(
         "-- Partition management for {table_sql}\n\n\
@@ -4968,6 +5029,20 @@ mod tests {
             "sql was: {sql}"
         );
         assert!(!sql.contains("\"pub\"lic\""), "sql was: {sql}");
+    }
+
+    #[test]
+    fn partition_names_keep_the_schema_and_suffix_the_table() {
+        let qualified = vec!["public".to_string(), "users".to_string()];
+        assert_eq!(
+            partition_object_sql(&qualified, "_partitioned"),
+            "\"public\".\"users_partitioned\""
+        );
+        let bare = vec!["we\"ird".to_string()];
+        assert_eq!(
+            partition_object_sql(&bare, "_2026_q1"),
+            "\"we\"\"ird_2026_q1\""
+        );
     }
 
     #[test]

@@ -506,7 +506,7 @@ async fn load_more_stops_at_row_cap_and_closes_cursor(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
-async fn load_all_stops_at_row_cap_and_closes_cursor(cx: &mut TestAppContext) {
+async fn load_all_stops_at_row_cap_when_the_server_is_exhausted(cx: &mut TestAppContext) {
     let runtime = new_runtime();
     let session = Arc::new(FakeSession::default());
     let panel = cx.new(ResultPanel::new);
@@ -627,6 +627,97 @@ async fn performance_analysis_blocks_other_runs_until_it_finishes(cx: &mut TestA
             .executed()
             .contains(&"SELECT * FROM beta".to_string())
     );
+}
+
+#[gpui::test]
+async fn performance_analysis_is_refused_while_a_cursor_is_open(cx: &mut TestAppContext) {
+    let runtime = new_runtime();
+    let session = Arc::new(FakeSession::default());
+    let panel = cx.new(ResultPanel::new);
+
+    panel.update(cx, |panel, cx| {
+        panel.run_statements(
+            vec!["SELECT * FROM big_table".to_string()],
+            session.clone(),
+            runtime.clone(),
+            None,
+            cx,
+        );
+    });
+    wait_until(cx, &panel, |panel| {
+        idle(panel) && panel.cursor_owner.is_some()
+    });
+
+    panel.update(cx, |panel, cx| {
+        panel.start_performance_analysis(
+            "SELECT * FROM alpha".to_string(),
+            session.clone(),
+            runtime.clone(),
+            cx,
+        );
+    });
+    cx.run_until_parked();
+
+    assert!(
+        !session
+            .executed()
+            .contains(&"SELECT * FROM alpha".to_string())
+    );
+    assert_eq!(session.closes(), 0);
+    panel.read_with(cx, |panel, _| {
+        assert!(panel.operation.is_none());
+        assert!(panel.cursor_open);
+        assert!(panel.cursor_owner.is_some());
+        assert_eq!(panel.tabs.last().expect("a busy tab").label, "Busy");
+        assert!(!panel.tabs.iter().any(|tab| tab.label == "Perf Analysis"));
+    });
+}
+
+#[gpui::test]
+async fn cancel_between_samples_stops_the_remaining_samples(cx: &mut TestAppContext) {
+    let runtime = new_runtime();
+    let session = Arc::new(FakeSession::default());
+    let (release, gate) = oneshot::channel();
+    session.gate_execute("SELECT * FROM alpha", gate);
+    let panel = cx.new(ResultPanel::new);
+
+    panel.update(cx, |panel, cx| {
+        panel.start_performance_analysis(
+            "SELECT * FROM alpha".to_string(),
+            session.clone(),
+            runtime.clone(),
+            cx,
+        );
+    });
+    // Sample 1 is held inside execute_user while the cancel arrives.
+    cx.run_until_parked();
+    panel.update(cx, |panel, cx| panel.cancel_active(cx));
+    release.send(()).ok();
+    wait_until(cx, &panel, idle);
+    cx.run_until_parked();
+
+    let samples_run = session
+        .executed()
+        .iter()
+        .filter(|sql| sql.as_str() == "SELECT * FROM alpha")
+        .count();
+    assert_eq!(samples_run, 1);
+    panel.read_with(cx, |panel, _| {
+        let analysis = panel
+            .tabs
+            .iter()
+            .find(|tab| tab.label == "Perf Analysis")
+            .expect("the analysis tab");
+        match &analysis.state {
+            ResultState::Ddl(report) => {
+                assert!(
+                    report.contains("cancelled after 1 of 3 samples"),
+                    "report was: {report}"
+                )
+            }
+            _ => panic!("expected the analysis report"),
+        }
+    });
 }
 
 #[gpui::test]

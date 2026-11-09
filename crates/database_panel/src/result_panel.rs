@@ -397,6 +397,12 @@ impl ResultPanel {
 
     /// True while a statement runs or the user connection may still hold a cursor this panel
     /// opened. Another statement on the user connection would replace that cursor.
+    fn cancel_requested(&self) -> bool {
+        self.operation
+            .as_ref()
+            .is_some_and(|operation| operation.cancel_requested)
+    }
+
     pub(crate) fn is_busy_or_owns_cursor(&self) -> bool {
         self.operation.is_some() || self.cursor_open
     }
@@ -422,7 +428,7 @@ impl ResultPanel {
         runtime: Arc<Runtime>,
         cx: &mut Context<Self>,
     ) {
-        if self.operation.is_some() {
+        if self.is_busy_or_owns_cursor() {
             self.reject_busy(cx);
             return;
         }
@@ -439,9 +445,6 @@ impl ResultPanel {
             "Perf Analysis".to_string(),
             ResultState::Loading,
         ));
-        // Each sample closes its own cursor, so this operation never leaves one for end_operation.
-        self.cursor_owner = None;
-        self.cursor_open = false;
         self.begin_operation(
             &context,
             true,
@@ -452,12 +455,47 @@ impl ResultPanel {
         let session = context.session.clone();
         let runtime = context.runtime.clone();
         cx.spawn(async move |this, cx| {
-            let report = match run_performance_samples(session, &runtime, sql.clone()).await {
-                Ok(samples) => performance_report(&sql, &samples),
-                Err(error) => format!(
+            let mut samples = Vec::with_capacity(PERFORMANCE_ITERATIONS);
+            let mut failure = None;
+            let mut cancelled = false;
+            for _ in 0..PERFORMANCE_ITERATIONS {
+                // A cancel requested during the previous sample stops the rest.
+                if this
+                    .read_with(cx, |panel, _| panel.cancel_requested())
+                    .unwrap_or(true)
+                {
+                    cancelled = true;
+                    break;
+                }
+                let outcome = run_on_runtime(
+                    &runtime,
+                    time_read_query(session.clone(), sql.clone()),
+                )
+                .await;
+                match outcome {
+                    Ok(sample) => samples.push(sample),
+                    Err(error) => {
+                        failure = Some(error);
+                        break;
+                    }
+                }
+            }
+            let report = match failure {
+                Some(error) => format!(
                     "Performance analysis failed: {}",
                     format_query_error(&error)
                 ),
+                None => {
+                    let report = performance_report(&sql, &samples);
+                    if cancelled {
+                        format!(
+                            "Performance analysis cancelled after {} of {PERFORMANCE_ITERATIONS} samples.\n\n{report}",
+                            samples.len()
+                        )
+                    } else {
+                        report
+                    }
+                }
             };
             this.update(cx, |panel, cx| {
                 panel.finish_performance_analysis(tab_id, report, cx);
@@ -2365,20 +2403,6 @@ where
     future.await
 }
 
-/// Times the first page of the query several times on the user connection.
-async fn run_performance_samples(
-    session: Arc<dyn DatabaseSession>,
-    runtime: &Runtime,
-    sql: String,
-) -> Result<Vec<PerformanceSample>, QueryError> {
-    let mut samples = Vec::with_capacity(PERFORMANCE_ITERATIONS);
-    for _ in 0..PERFORMANCE_ITERATIONS {
-        let sample = run_on_runtime(runtime, time_read_query(session.clone(), sql.clone())).await?;
-        samples.push(sample);
-    }
-    Ok(samples)
-}
-
 /// Times the first page of a query on the user connection, then closes its cursor.
 async fn time_read_query(
     session: Arc<dyn DatabaseSession>,
@@ -2483,7 +2507,6 @@ fn is_schema_changing(statement: &str) -> bool {
         .is_some_and(|keyword| SCHEMA_CHANGING_KEYWORDS.contains(&keyword.as_str()))
 }
 
-/// The grid state with `rows` appended. Any state other than a grid is returned unchanged.
 /// Cuts `rows` down to `row_cap`. Returns true when the grid is cut short: rows were dropped,
 /// or the server still holds rows that would not fit.
 fn apply_row_cap(rows: &mut Vec<Vec<CellValue>>, row_cap: usize, has_more: bool) -> bool {

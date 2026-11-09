@@ -76,6 +76,10 @@ pub(crate) fn index_method_sql(method: &str) -> String {
 /// parts fold to lowercase, as PostgreSQL does. Empty parts, unterminated quotes and text after
 /// a closing quote are refused.
 pub(crate) fn qualified_name_parts(input: &str) -> Option<Vec<String>> {
+    // A line break would end the statement early in the generated SQL.
+    if input.contains(['\r', '\n']) {
+        return None;
+    }
     let trimmed = input.trim();
     if trimmed.is_empty() {
         return None;
@@ -95,13 +99,16 @@ pub(crate) fn qualified_name_parts(input: &str) -> Option<Vec<String>> {
 /// The SQL for a user-supplied qualified name, each part quoted and joined with dots.
 pub(crate) fn qualified_name_sql(input: &str) -> Option<String> {
     let parts = qualified_name_parts(input)?;
-    Some(
-        parts
-            .iter()
-            .map(|part| quoted_identifier(part))
-            .collect::<Vec<_>>()
-            .join("."),
-    )
+    Some(join_quoted_parts(&parts))
+}
+
+/// Each part quoted and joined with dots.
+pub(crate) fn join_quoted_parts(parts: &[String]) -> String {
+    parts
+        .iter()
+        .map(|part| quoted_identifier(part))
+        .collect::<Vec<_>>()
+        .join(".")
 }
 
 fn parse_name_part(chars: &mut std::iter::Peekable<std::str::Chars<'_>>) -> Option<String> {
@@ -3314,7 +3321,8 @@ mod tests {
     #[test]
     fn qualified_name_refuses_empty_and_malformed_input() {
         for input in [
-            "", "   ", "a..b", "a.", ".a", "\"\"", "\"open", "a \"b\"", "a.\"b\"x",
+            "", "   ", "a..b", "a.", ".a", "\"\"", "\"open", "a \"b\"", "a.\"b\"x", "a\nb",
+            "\"a\rb\"", "a.\nb",
         ] {
             assert_eq!(qualified_name_sql(input), None, "input was: {input:?}");
         }
