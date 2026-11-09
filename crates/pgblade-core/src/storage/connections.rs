@@ -71,10 +71,10 @@ impl StorageManager {
         Ok(())
     }
 
-    /// Loads all saved connection profiles ordered by name. A row with unreadable
-    /// stored settings fails the whole load, so a profile is never returned without
-    /// its SSH tunnel configuration.
-    pub fn load_connections(&self) -> Result<Vec<ConnectionProfile>, StorageError> {
+    /// Loads every saved connection ordered by name. A row that cannot be read is
+    /// returned in `unreadable` instead of failing the load, so one bad row never
+    /// hides the others. A profile is never returned without its SSH configuration.
+    pub fn load_connections(&self) -> Result<LoadedConnections, StorageError> {
         let mut stmt = self.conn.prepare(
             "SELECT id, name, host, port, database_name, username, environment, ssl_mode, read_only_default, ssh_config, ssl_root_cert
              FROM connections
@@ -99,17 +99,33 @@ impl StorageManager {
             })?
             .collect::<Result<Vec<_>, _>>()?;
 
-        rows.into_iter()
-            .map(StoredConnectionRow::into_profile)
-            .collect()
+        let mut loaded = LoadedConnections::default();
+        for row in rows {
+            let stored_id = row.id.clone();
+            let name = row.name.clone();
+            match row.into_profile() {
+                Ok(profile) => loaded.profiles.push(profile),
+                Err(error) => loaded.unreadable.push(UnreadableConnection {
+                    id: parse_connection_id(&stored_id).ok(),
+                    stored_id,
+                    name,
+                    reason: error.to_string(),
+                }),
+            }
+        }
+        Ok(loaded)
     }
 
     /// Deletes a connection profile by its ID.
     pub fn delete_connection(&self, id: &ConnectionId) -> Result<(), StorageError> {
-        let affected = self.conn.execute(
-            "DELETE FROM connections WHERE id = ?1",
-            params![id.0.to_string()],
-        )?;
+        self.delete_stored_connection(&id.0.to_string())
+    }
+
+    /// Deletes the row with the given stored id, including rows that cannot be read.
+    pub fn delete_stored_connection(&self, stored_id: &str) -> Result<(), StorageError> {
+        let affected = self
+            .conn
+            .execute("DELETE FROM connections WHERE id = ?1", params![stored_id])?;
 
         if affected == 0 {
             return Err(StorageError::NotFound);
@@ -117,6 +133,23 @@ impl StorageManager {
 
         Ok(())
     }
+}
+
+/// Result of loading the saved connections: readable profiles and rows that could not be read.
+#[derive(Debug, Default)]
+pub struct LoadedConnections {
+    pub profiles: Vec<ConnectionProfile>,
+    pub unreadable: Vec<UnreadableConnection>,
+}
+
+/// A saved row that cannot be turned into a profile. `stored_id` is the raw
+/// key used to delete it; `id` is set only when that key is a valid UUID.
+#[derive(Debug, Clone)]
+pub struct UnreadableConnection {
+    pub stored_id: String,
+    pub id: Option<ConnectionId>,
+    pub name: String,
+    pub reason: String,
 }
 
 /// One `connections` row before its text columns are parsed.
@@ -218,7 +251,7 @@ mod tests {
         let profile = test_profile();
 
         storage.save_connection(&profile).unwrap();
-        let loaded = storage.load_connections().unwrap();
+        let loaded = storage.load_connections().unwrap().profiles;
 
         assert_eq!(loaded.len(), 1);
         assert_eq!(loaded[0].name, "Test DB");
@@ -237,7 +270,7 @@ mod tests {
         storage.save_connection(&profile).unwrap();
         storage.delete_connection(&id).unwrap();
 
-        let loaded = storage.load_connections().unwrap();
+        let loaded = storage.load_connections().unwrap().profiles;
         assert!(loaded.is_empty());
     }
 
@@ -272,7 +305,7 @@ mod tests {
         profile.ssl_root_cert = Some("/etc/ssl/pgblade-ca.pem".to_string());
 
         storage.save_connection(&profile).unwrap();
-        let loaded = storage.load_connections().unwrap();
+        let loaded = storage.load_connections().unwrap().profiles;
 
         assert_eq!(loaded[0].ssl_mode, SslMode::VerifyFull);
         assert_eq!(
@@ -317,12 +350,10 @@ mod tests {
 mod corrupt_row_tests {
     use super::*;
 
-    #[test]
-    fn corrupt_ssh_settings_fail_the_load() {
-        let storage = StorageManager::in_memory().unwrap();
-        let profile = ConnectionProfile {
+    fn sample_profile(name: &str) -> ConnectionProfile {
+        ConnectionProfile {
             id: ConnectionId::new(),
-            name: "broken".into(),
+            name: name.into(),
             host: "db.example.com".into(),
             port: 5432,
             database: "app".into(),
@@ -332,16 +363,48 @@ mod corrupt_row_tests {
             ssl_root_cert: None,
             read_only_default: false,
             ssh: SshConfig::default(),
-        };
-        storage.save_connection(&profile).unwrap();
+        }
+    }
+
+    #[test]
+    fn corrupt_row_is_reported_and_good_rows_still_load() {
+        let storage = StorageManager::in_memory().unwrap();
+        storage.save_connection(&sample_profile("dev")).unwrap();
+        storage.save_connection(&sample_profile("prod")).unwrap();
+        storage
+            .connection()
+            .execute(
+                "UPDATE connections SET ssh_config = 'not json' WHERE name = 'prod'",
+                [],
+            )
+            .unwrap();
+
+        let loaded = storage.load_connections().unwrap();
+
+        assert_eq!(loaded.profiles.len(), 1);
+        assert_eq!(loaded.profiles[0].name, "dev");
+        assert_eq!(loaded.unreadable.len(), 1);
+        assert_eq!(loaded.unreadable[0].name, "prod");
+        assert!(loaded.unreadable[0].id.is_some());
+    }
+
+    #[test]
+    fn unreadable_row_can_be_deleted_by_its_stored_id() {
+        let storage = StorageManager::in_memory().unwrap();
+        storage.save_connection(&sample_profile("prod")).unwrap();
         storage
             .connection()
             .execute("UPDATE connections SET ssh_config = 'not json'", [])
             .unwrap();
+        let loaded = storage.load_connections().unwrap();
 
-        let error = storage.load_connections().unwrap_err();
+        storage
+            .delete_stored_connection(&loaded.unreadable[0].stored_id)
+            .unwrap();
 
-        assert!(matches!(error, StorageError::Corrupt(_)));
+        let after = storage.load_connections().unwrap();
+        assert!(after.profiles.is_empty());
+        assert!(after.unreadable.is_empty());
     }
 
     #[test]

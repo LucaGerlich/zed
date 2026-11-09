@@ -281,7 +281,7 @@ mod tests {
         let legacy = storage.load_legacy_passwords().unwrap();
         assert_eq!(legacy.len(), 1);
         assert_eq!(legacy[0].password, "s3cret");
-        let loaded = storage.load_connections().unwrap();
+        let loaded = storage.load_connections().unwrap().profiles;
         assert_eq!(loaded.len(), 1);
         assert_eq!(loaded[0].port, 6432);
     }
@@ -306,7 +306,7 @@ mod tests {
         storage.save_connection(&profile).unwrap();
 
         assert!(storage.load_legacy_passwords().unwrap().is_empty());
-        assert_eq!(storage.load_connections().unwrap().len(), 1);
+        assert_eq!(storage.load_connections().unwrap().profiles.len(), 1);
     }
 
     #[test]
@@ -361,6 +361,6 @@ mod tests {
 
         storage.run_migrations().unwrap();
 
-        assert_eq!(storage.load_connections().unwrap().len(), 1);
+        assert_eq!(storage.load_connections().unwrap().profiles.len(), 1);
     }
 }

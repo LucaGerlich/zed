@@ -43,6 +43,10 @@ impl ConnectionId {
     pub fn new() -> Self {
         Self(Uuid::new_v4())
     }
+
+    pub fn credentials_url(&self) -> String {
+        format!("pgblade://{}", self.0)
+    }
 }
 
 impl Default for ConnectionId {
@@ -124,7 +128,7 @@ pub struct ConnectionProfile {
 impl ConnectionProfile {
     /// URL key under which the connection password lives in the OS credentials store.
     pub fn credentials_url(&self) -> String {
-        format!("pgblade://{}", self.id.0)
+        self.id.credentials_url()
     }
 }
 

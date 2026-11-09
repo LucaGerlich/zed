@@ -21,6 +21,7 @@ use pgblade_core::driver::{DatabaseDriver, DatabaseSession};
 use pgblade_core::error::QueryError;
 use pgblade_core::schema::{SchemaTree, TableEntry, TableKind};
 use pgblade_core::ssh::SshTunnel;
+use pgblade_core::storage::connections::UnreadableConnection;
 use pgblade_core::storage::{LegacyPassword, StorageManager};
 use pgblade_postgres::PostgresDriver;
 
@@ -380,6 +381,8 @@ pub struct ConnectionPanel {
     focus_handle: FocusHandle,
     active: bool,
     saved_connections: Vec<ConnectionProfile>,
+    // Saved rows that could not be loaded; listed so they can be deleted
+    unreadable_connections: Vec<UnreadableConnection>,
     show_form: bool,
     // Form editors
     host_editor: Entity<Editor>,
@@ -491,6 +494,7 @@ impl ConnectionPanel {
             focus_handle: cx.focus_handle(),
             active: false,
             saved_connections: Vec::new(),
+            unreadable_connections: Vec::new(),
             show_form: false,
             host_editor,
             port_editor,
@@ -528,10 +532,21 @@ impl ConnectionPanel {
         cx.notify();
     }
 
-    /// A failed load keeps the previous list and shows the error.
+    /// A failed load keeps the previous list and shows the error. Unreadable rows
+    /// are listed separately so the readable connections stay usable.
     fn reload_saved_connections(&mut self, cx: &mut Context<Self>) {
         match self.storage.load_connections() {
-            Ok(connections) => self.saved_connections = connections,
+            Ok(loaded) => {
+                for row in &loaded.unreadable {
+                    tracing::warn!(
+                        "saved connection '{}' cannot be loaded: {}",
+                        row.name,
+                        row.reason
+                    );
+                }
+                self.saved_connections = loaded.profiles;
+                self.unreadable_connections = loaded.unreadable;
+            }
             Err(error) => {
                 self.report_error(format!("Could not load saved connections: {error}"), cx);
             }
@@ -1292,7 +1307,7 @@ impl ConnectionPanel {
 
     /// Returns true if there are saved connections in storage.
     pub fn has_saved_connections(&self) -> bool {
-        !self.saved_connections.is_empty()
+        !self.saved_connections.is_empty() || !self.unreadable_connections.is_empty()
     }
 
     pub fn active_connection_id(&self) -> Option<ConnectionId> {
@@ -1452,6 +1467,24 @@ impl ConnectionPanel {
         }
         self.reload_saved_connections(cx);
         Self::delete_stored_password(credentials_url, cx);
+        cx.notify();
+    }
+
+    fn delete_unreadable_connection(&mut self, index: usize, cx: &mut Context<Self>) {
+        let Some(row) = self.unreadable_connections.get(index).cloned() else {
+            return;
+        };
+        if let Err(error) = self.storage.delete_stored_connection(&row.stored_id) {
+            self.report_error(
+                format!("Could not delete connection '{}': {error}", row.name),
+                cx,
+            );
+            return;
+        }
+        if let Some(id) = row.id {
+            Self::delete_stored_password(id.credentials_url(), cx);
+        }
+        self.reload_saved_connections(cx);
         cx.notify();
     }
 
@@ -3105,7 +3138,7 @@ impl ConnectionPanel {
     fn render_connection_list(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let mut list = v_flex();
 
-        if self.saved_connections.is_empty() {
+        if self.saved_connections.is_empty() && self.unreadable_connections.is_empty() {
             list = list.child(
                 v_flex()
                     .size_full()
@@ -3249,6 +3282,48 @@ impl ConnectionPanel {
                         })
                     }),
             );
+        }
+
+        for (i, row) in self.unreadable_connections.iter().enumerate() {
+            let idx = i;
+            let message = format!(
+                "Cannot be loaded. Delete it and add it again. ({})",
+                row.name
+            );
+            let unreadable_row = ListItem::new(SharedString::from(format!("unreadable-conn-{i}")))
+                .spacing(ListItemSpacing::Dense)
+                .inset(true)
+                .start_slot(
+                    div()
+                        .w(px(8.))
+                        .h(px(8.))
+                        .rounded_full()
+                        .bg(rgb(0xf14c4c))
+                        .flex_shrink_0(),
+                )
+                .end_slot_on_hover(
+                    IconButton::new(
+                        SharedString::from(format!("del-unreadable-conn-{i}")),
+                        IconName::Trash,
+                    )
+                    .icon_size(IconSize::XSmall)
+                    .icon_color(Color::Error)
+                    .style(ButtonStyle::Subtle)
+                    .tooltip(Tooltip::text("Delete Connection"))
+                    .on_click(cx.listener(move |this, _, _window, cx| {
+                        this.delete_unreadable_connection(idx, cx);
+                    })),
+                )
+                .child(
+                    v_flex()
+                        .child(Label::new(row.name.clone()).size(LabelSize::Small))
+                        .child(
+                            Label::new(message)
+                                .size(LabelSize::XSmall)
+                                .color(Color::Error),
+                        ),
+                );
+            list = list.child(unreadable_row);
         }
 
         list
