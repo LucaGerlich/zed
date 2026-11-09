@@ -1013,6 +1013,7 @@ impl ConnectionPanel {
                             },
                         );
                         tracing::info!("database connection established");
+                        panel.sync_completion_items();
                         cx.emit(PanelEvent::Activate);
                         cx.notify();
                         panel.fetch_schema(connection_id, cx);
@@ -1113,10 +1114,18 @@ impl ConnectionPanel {
                     .ok();
                 }
                 Ok(Err(e)) => {
-                    tracing::error!("schema introspection failed: {e}");
+                    let message = format!("Could not load the schema: {e}");
+                    this.update(cx, |panel, cx| {
+                        panel.apply_schema_failure(connection_id, &expected_session, message, cx);
+                    })
+                    .ok();
                 }
                 Err(e) => {
-                    tracing::error!("runtime error during schema fetch: {e}");
+                    let message = format!("Could not load the schema: runtime error: {e}");
+                    this.update(cx, |panel, cx| {
+                        panel.apply_schema_failure(connection_id, &expected_session, message, cx);
+                    })
+                    .ok();
                 }
             }
         });
@@ -1157,10 +1166,31 @@ impl ConnectionPanel {
         cx.notify();
     }
 
+    /// Drops the schema of a connection whose introspection failed, so completions
+    /// stop offering objects that may no longer be current.
+    fn apply_schema_failure(
+        &mut self,
+        connection_id: ConnectionId,
+        expected_session: &Arc<dyn DatabaseSession>,
+        message: String,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(entry) = self.connections.get_mut(connection_id) else {
+            return;
+        };
+        if !Arc::ptr_eq(&entry.session, expected_session) {
+            return;
+        }
+        entry.schema_tree = None;
+        self.sync_completion_items();
+        self.report_error(message, cx);
+    }
+
     /// Points the shared SQL completion provider at the active connection's schema.
     fn sync_completion_items(&self) {
         let items = self
-            .active_connection()
+            .connections
+            .active()
             .and_then(|connection| connection.schema_tree.as_ref())
             .map(crate::sql_completion::build_completion_items)
             .unwrap_or_default();
@@ -1195,6 +1225,7 @@ impl ConnectionPanel {
                     break;
                 };
 
+                let probed_session = session.clone();
                 let rt = runtime.clone();
                 let probe = rt
                     .spawn(async move {
@@ -1231,11 +1262,21 @@ impl ConnectionPanel {
                     HealthOutcome::Lost => {
                         tracing::warn!("health check failed, marking connection as lost");
                         this.update(cx, |panel, cx| {
-                            panel.error_message = Some(
-                                "Connection lost. Click a saved connection to reconnect."
-                                    .to_string(),
-                            );
-                            panel.disconnect(connection_id, cx);
+                            let still_current =
+                                panel
+                                    .connections
+                                    .get(connection_id)
+                                    .is_some_and(|connection| {
+                                        Arc::ptr_eq(&connection.session, &probed_session)
+                                    });
+                            if still_current {
+                                panel.report_error(
+                                    "Connection lost. Click a saved connection to reconnect."
+                                        .to_string(),
+                                    cx,
+                                );
+                                panel.disconnect(connection_id, cx);
+                            }
                         })
                         .ok();
                         break;
@@ -1254,67 +1295,56 @@ impl ConnectionPanel {
         !self.saved_connections.is_empty()
     }
 
-    /// Returns the id of the connection that editors and the navigator act on.
     pub fn active_connection_id(&self) -> Option<ConnectionId> {
         self.connections.active_id()
     }
 
-    /// Returns the connection the navigator selected, even if it is not active.
     pub fn selected_connection(&self) -> Option<ConnectionId> {
         self.connections.selected()
     }
 
-    /// Returns every open connection.
     pub fn connected_ids(&self) -> Vec<ConnectionId> {
         self.connections.connected_ids()
     }
 
-    /// Returns the database session of one open connection.
     pub fn session(&self, connection_id: ConnectionId) -> Option<Arc<dyn DatabaseSession>> {
         self.connections
             .get(connection_id)
             .map(|connection| connection.session.clone())
     }
 
-    /// Returns the profile of one open connection.
     pub fn profile(&self, connection_id: ConnectionId) -> Option<&ConnectionProfile> {
         self.connections
             .get(connection_id)
             .map(|connection| &connection.profile)
     }
 
-    /// Returns the introspected schema tree of one open connection, if loaded.
     pub fn schema_tree(&self, connection_id: ConnectionId) -> Option<&SchemaTree> {
         self.connections
             .get(connection_id)
             .and_then(|connection| connection.schema_tree.as_ref())
     }
 
-    /// Returns the environment of one open connection.
     pub fn environment(&self, connection_id: ConnectionId) -> Option<Environment> {
         self.profile(connection_id)
             .map(|profile| profile.environment)
     }
 
-    /// Returns the session of the active connection, if any.
     pub fn active_session(&self) -> Option<Arc<dyn DatabaseSession>> {
         self.active_connection_id()
             .and_then(|connection_id| self.session(connection_id))
     }
 
-    /// Returns the profile of the active connection, if any.
     pub fn active_profile(&self) -> Option<&ConnectionProfile> {
         self.active_connection()
             .map(|connection| &connection.profile)
     }
 
-    /// Returns the schema tree of the active connection, if loaded.
     pub fn active_schema_tree(&self) -> Option<&SchemaTree> {
         self.active_connection()
             .and_then(|connection| connection.schema_tree.as_ref())
     }
 
-    /// Returns the environment of the active connection, if any.
     pub fn active_environment(&self) -> Option<Environment> {
         self.active_profile().map(|profile| profile.environment)
     }

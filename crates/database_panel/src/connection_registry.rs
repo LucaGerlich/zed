@@ -22,19 +22,23 @@ impl<Entry> Default for ConnectionRegistry<Entry> {
 }
 
 impl<Entry> ConnectionRegistry<Entry> {
-    /// Adds or replaces the entry for `id` and selects it. Returns the replaced
-    /// entry, if any, so the caller decides when its resources are torn down.
-    pub fn insert(&mut self, id: ConnectionId, entry: Entry) -> Option<Entry> {
+    /// Adds or replaces the entry for `id` and selects it. A replaced entry is
+    /// dropped here, which tears down its session, tunnel and tasks.
+    pub fn insert(&mut self, id: ConnectionId, entry: Entry) {
         self.selected = Some(id);
-        self.entries.insert(id, entry)
+        self.entries.insert(id, entry);
     }
 
-    /// Removes the entry for `id` and clears the selection if it pointed at it.
-    pub fn remove(&mut self, id: ConnectionId) -> Option<Entry> {
+    /// Removes the entry for `id` (dropping it) and clears the selection if it pointed at it.
+    pub fn remove(&mut self, id: ConnectionId) {
         if self.selected == Some(id) {
             self.selected = None;
         }
-        self.entries.remove(&id)
+        self.entries.remove(&id);
+    }
+
+    pub fn active(&self) -> Option<&Entry> {
+        self.active_id().and_then(|id| self.entries.get(&id))
     }
 
     pub fn get(&self, id: ConnectionId) -> Option<&Entry> {
@@ -77,8 +81,8 @@ mod tests {
     fn connecting_two_connections_selects_the_latest() {
         let (first, second) = (ConnectionId::new(), ConnectionId::new());
         let mut registry = ConnectionRegistry::default();
-        assert!(registry.insert(first, "a").is_none());
-        assert!(registry.insert(second, "b").is_none());
+        registry.insert(first, "a");
+        registry.insert(second, "b");
         assert_eq!(registry.selected(), Some(second));
         assert_eq!(registry.active_id(), Some(second));
         assert_eq!(registry.connected_ids().len(), 2);
@@ -90,7 +94,8 @@ mod tests {
         let mut registry = ConnectionRegistry::default();
         registry.insert(first, "a");
         registry.insert(second, "b");
-        assert_eq!(registry.remove(first), Some("a"));
+        registry.remove(first);
+        assert_eq!(registry.get(first), None);
         assert_eq!(registry.connected_ids(), vec![second]);
         assert_eq!(registry.get(second), Some(&"b"));
         assert_eq!(registry.active_id(), Some(second));
@@ -102,7 +107,7 @@ mod tests {
         let mut registry = ConnectionRegistry::default();
         registry.insert(first, "a1");
         registry.insert(second, "b");
-        assert_eq!(registry.insert(first, "a2"), Some("a1"));
+        registry.insert(first, "a2");
         assert_eq!(registry.get(first), Some(&"a2"));
         assert_eq!(registry.get(second), Some(&"b"));
         assert_eq!(registry.connected_ids().len(), 2);
@@ -145,8 +150,28 @@ mod tests {
         let (first, unknown) = (ConnectionId::new(), ConnectionId::new());
         let mut registry = ConnectionRegistry::default();
         registry.insert(first, "a");
-        assert_eq!(registry.remove(unknown), None);
+        registry.remove(unknown);
         assert_eq!(registry.selected(), Some(first));
         assert_eq!(registry.connected_ids(), vec![first]);
+    }
+}
+
+#[cfg(test)]
+mod active_entry_tests {
+    use super::*;
+
+    #[test]
+    fn active_entry_follows_the_selection_and_closures() {
+        let (first, second) = (ConnectionId::new(), ConnectionId::new());
+        let mut registry = ConnectionRegistry::default();
+        assert_eq!(registry.active(), None);
+        registry.insert(first, "a");
+        assert_eq!(registry.active(), Some(&"a"));
+        registry.insert(second, "b");
+        assert_eq!(registry.active(), Some(&"b"));
+        registry.remove(second);
+        assert_eq!(registry.active(), Some(&"a"));
+        registry.remove(first);
+        assert_eq!(registry.active(), None);
     }
 }
