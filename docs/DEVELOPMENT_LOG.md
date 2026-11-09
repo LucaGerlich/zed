@@ -180,3 +180,14 @@ Plan: `docs/pgblade-plans/m3-data-editor.md`.
 - [x] Tables without a primary key open read-only; generated and `GENERATED ALWAYS` identity columns are not editable
 - [x] Unchanged cells are never written; edits stay on their rows across reloads; uncertain save outcomes block further saves until discarded
 - [x] PostgreSQL 12 or newer required (refused at connect time with a clear error)
+
+## Phase 11: PgBlade IDE — M4 Transactions & results (2026-11-09) -- COMPLETED
+Plan: `docs/pgblade-plans/m4-transactions-results.md`.
+- [x] Manual commit mode per connection (auto-commit stays the default): status bar toggle, "● Transaction" indicator with Commit / Rollback, actions `ToggleAutoCommit`, `CommitTransaction`, `RollbackTransaction`; disconnect, delete and closing the last bound editor ask Commit / Rollback / Cancel
+- [x] Accurate transaction state: typed BEGIN/COMMIT/ROLLBACK, savepoints, `AND [NO] CHAIN`, commits the server turned into rollbacks ("nothing was committed"), failed chained commits, aborted transactions, non-transactional statements (VACUUM, CREATE INDEX CONCURRENTLY, REINDEX CONCURRENTLY …) in manual mode
+- [x] Cell viewer (Enter in results, Shift+Enter in the data editor): full values, exact JSON pretty-printing (no number or key-order changes), hex dump with UTF-8 view, arrays one per line, NULL marked; edit + Apply / Set NULL / Set empty in the data editor; read-only for views, keyless tables, generated and identity columns
+- [x] Cell and row-range selection (shift-click), Cmd+C, "Copy as" CSV (RFC 4180) / TSV / JSON (exact numbers, unique keys for joined columns) / Markdown / SQL INSERT / SQL IN list
+- [x] Streaming export of results and tables to files (CSV, TSV, JSON lines, JSON array, SQL INSERT, Markdown): 5,000-row chunks from a server-side cursor, progress and Cancel, partial files deleted, existing files untouched when the query fails, reads only
+- [x] Resizable columns: drag header borders (up to 2,000 px), double-click to fit the visible rows, auto-fit on load (masked columns fit to the mask), widths kept across paging, sort, filter and same-column re-runs
+- [x] Safety: `SELECT … INTO` and row-locking reads (`FOR UPDATE` / `FOR SHARE`) are treated as writes
+- [x] Navigator row actions always run on the connection of the clicked object
