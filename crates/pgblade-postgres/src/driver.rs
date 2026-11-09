@@ -15,7 +15,7 @@ use pgblade_core::error::ConnectionError;
 use crate::error_map::map_connection_error;
 use crate::session::PostgresSession;
 
-const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+pub(crate) const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const APPLICATION_NAME: &str = "PgBlade";
 
 /// PostgreSQL driver implementation.
@@ -27,34 +27,42 @@ pub struct PostgresDriver {
     runtime: Arc<Runtime>,
 }
 
-/// Which certificate checks the TLS connector performs.
+const VERIFY_CA_REQUIRES_ROOT_CERT: &str = "verify-ca requires a root certificate (ssl_root_cert)";
+
+/// Certificate checks for one SSL mode, following libpq semantics.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct TlsVerification {
-    chain: bool,
-    hostname: bool,
+struct TlsPolicy {
+    verify_chain: bool,
+    verify_hostname: bool,
+    /// The configured root certificate becomes the only trust anchor.
+    pin_root_cert: bool,
 }
 
-impl TlsVerification {
-    /// Mirrors libpq: `prefer` and `require` skip verification unless a root
-    /// certificate is configured for `require`.
-    fn for_mode(mode: SslMode, has_root_cert: bool) -> Self {
+impl TlsPolicy {
+    /// `Err` means the profile is invalid for the mode and must fail before connecting.
+    fn for_mode(mode: SslMode, has_root_cert: bool) -> Result<Self, &'static str> {
         match mode {
-            SslMode::Disable | SslMode::Prefer => Self {
-                chain: false,
-                hostname: false,
-            },
-            SslMode::Require => Self {
-                chain: has_root_cert,
-                hostname: false,
-            },
-            SslMode::VerifyCa => Self {
-                chain: true,
-                hostname: false,
-            },
-            SslMode::VerifyFull => Self {
-                chain: true,
-                hostname: true,
-            },
+            SslMode::Disable | SslMode::Prefer => Ok(Self {
+                verify_chain: false,
+                verify_hostname: false,
+                pin_root_cert: false,
+            }),
+            SslMode::Require => Ok(Self {
+                verify_chain: has_root_cert,
+                verify_hostname: false,
+                pin_root_cert: has_root_cert,
+            }),
+            SslMode::VerifyCa if !has_root_cert => Err(VERIFY_CA_REQUIRES_ROOT_CERT),
+            SslMode::VerifyCa => Ok(Self {
+                verify_chain: true,
+                verify_hostname: false,
+                pin_root_cert: true,
+            }),
+            SslMode::VerifyFull => Ok(Self {
+                verify_chain: true,
+                verify_hostname: true,
+                pin_root_cert: has_root_cert,
+            }),
         }
     }
 }
@@ -104,16 +112,23 @@ impl PostgresDriver {
             .as_deref()
             .map(str::trim)
             .filter(|path| !path.is_empty());
-        let verification = TlsVerification::for_mode(profile.ssl_mode, root_cert_path.is_some());
+        let policy =
+            TlsPolicy::for_mode(profile.ssl_mode, root_cert_path.is_some()).map_err(|reason| {
+                ConnectionError::Ssl {
+                    reason: reason.to_string(),
+                }
+            })?;
 
         let mut builder = TlsConnector::builder();
-        if let Some(path) = root_cert_path {
+        if policy.pin_root_cert {
+            let path = root_cert_path.unwrap_or_default();
             builder.add_root_certificate(Self::load_root_certificate(path)?);
+            builder.disable_built_in_roots(true);
         }
-        if !verification.chain {
+        if !policy.verify_chain {
             builder.danger_accept_invalid_certs(true);
         }
-        if !verification.hostname {
+        if !policy.verify_hostname {
             builder.danger_accept_invalid_hostnames(true);
         }
 
@@ -239,42 +254,67 @@ mod tests {
     }
 
     #[test]
-    fn verification_matches_libpq_semantics() {
+    fn tls_policy_matches_libpq_semantics() {
+        let policy = |mode, has_root| TlsPolicy::for_mode(mode, has_root);
+        let open = TlsPolicy {
+            verify_chain: false,
+            verify_hostname: false,
+            pin_root_cert: false,
+        };
+        let chain_only_pinned = TlsPolicy {
+            verify_chain: true,
+            verify_hostname: false,
+            pin_root_cert: true,
+        };
+        let full_system = TlsPolicy {
+            verify_chain: true,
+            verify_hostname: true,
+            pin_root_cert: false,
+        };
+        let full_pinned = TlsPolicy {
+            verify_chain: true,
+            verify_hostname: true,
+            pin_root_cert: true,
+        };
+
+        assert_eq!(policy(SslMode::Prefer, false), Ok(open));
+        assert_eq!(policy(SslMode::Prefer, true), Ok(open));
+        assert_eq!(policy(SslMode::Require, false), Ok(open));
+        assert_eq!(policy(SslMode::Require, true), Ok(chain_only_pinned));
+        assert_eq!(policy(SslMode::VerifyCa, true), Ok(chain_only_pinned));
+        assert_eq!(policy(SslMode::VerifyFull, false), Ok(full_system));
+        assert_eq!(policy(SslMode::VerifyFull, true), Ok(full_pinned));
+    }
+
+    #[test]
+    fn verify_ca_without_root_cert_fails_closed() {
         assert_eq!(
-            TlsVerification::for_mode(SslMode::Prefer, false),
-            TlsVerification {
-                chain: false,
-                hostname: false
-            }
+            TlsPolicy::for_mode(SslMode::VerifyCa, false),
+            Err(VERIFY_CA_REQUIRES_ROOT_CERT)
         );
-        assert_eq!(
-            TlsVerification::for_mode(SslMode::Require, false),
-            TlsVerification {
-                chain: false,
-                hostname: false
-            }
+    }
+
+    #[test]
+    fn verify_ca_without_root_cert_fails_before_connector_is_built() {
+        let mut profile = test_profile(SslMode::VerifyCa);
+        profile.ssl_root_cert = None;
+
+        let error = PostgresDriver::build_tls_connector(&profile)
+            .err()
+            .expect("verify-ca without a root certificate must fail");
+        assert!(
+            matches!(&error, ConnectionError::Ssl { reason } if reason == VERIFY_CA_REQUIRES_ROOT_CERT),
+            "expected Ssl error with the fail-closed reason, got: {error:?}"
         );
-        assert_eq!(
-            TlsVerification::for_mode(SslMode::Require, true),
-            TlsVerification {
-                chain: true,
-                hostname: false
-            }
-        );
-        assert_eq!(
-            TlsVerification::for_mode(SslMode::VerifyCa, false),
-            TlsVerification {
-                chain: true,
-                hostname: false
-            }
-        );
-        assert_eq!(
-            TlsVerification::for_mode(SslMode::VerifyFull, false),
-            TlsVerification {
-                chain: true,
-                hostname: true
-            }
-        );
+    }
+
+    #[test]
+    fn prefer_ignores_unreadable_root_cert_path() {
+        let mut profile = test_profile(SslMode::Prefer);
+        profile.ssl_root_cert = Some("/nonexistent/pgblade-ca.pem".to_string());
+
+        let connector = PostgresDriver::build_tls_connector(&profile).unwrap();
+        assert!(connector.is_some());
     }
 
     #[test]

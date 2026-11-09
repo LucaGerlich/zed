@@ -85,7 +85,9 @@ pub fn map_connection_error(
     {
         ConnectionError::Refused { reason: msg }
     } else if lower.contains("timeout") || lower.contains("timed out") {
-        ConnectionError::Timeout { timeout_secs: 0 }
+        ConnectionError::Timeout {
+            timeout_secs: crate::driver::CONNECT_TIMEOUT.as_secs(),
+        }
     } else {
         ConnectionError::Other { message: msg }
     }

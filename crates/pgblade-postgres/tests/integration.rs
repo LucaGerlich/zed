@@ -1049,11 +1049,20 @@ fn require_ssl_test_db() -> bool {
     false
 }
 
-fn ssl_root_cert_path() -> String {
+fn ssl_test_dir_file(name: &str) -> String {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../../target/pgblade-test-ssl/ca.crt")
+        .join("../../target/pgblade-test-ssl")
+        .join(name)
         .to_string_lossy()
         .into_owned()
+}
+
+fn ssl_root_cert_path() -> String {
+    ssl_test_dir_file("ca.crt")
+}
+
+fn unrelated_ca_path() -> String {
+    ssl_test_dir_file("other-ca.crt")
 }
 
 fn ssl_profile(ssl_mode: SslMode, ssl_root_cert: Option<String>) -> ConnectionProfile {
@@ -1193,10 +1202,58 @@ fn ssl_verify_full_without_root_cert_fails_with_ssl_error() {
     let err = result
         .err()
         .expect("verify-full must reject the self-signed chain");
-    assert!(
-        matches!(err, ConnectionError::Ssl { .. }),
-        "expected Ssl error, got: {err:?}"
-    );
+    assert_ssl_certificate_error(&err);
+}
+
+#[test]
+fn ssl_verify_ca_without_root_cert_fails_closed() {
+    let runtime = test_runtime();
+    if !require_ssl_test_db() {
+        return;
+    }
+
+    let driver = PostgresDriver::new(runtime.clone());
+    let profile = ssl_profile(SslMode::VerifyCa, None);
+    let result = runtime.block_on(async { driver.connect(&profile, test_password()).await });
+
+    match result
+        .err()
+        .expect("verify-ca without a root certificate must fail")
+    {
+        ConnectionError::Ssl { reason } => assert_eq!(
+            reason, "verify-ca requires a root certificate (ssl_root_cert)",
+            "verify-ca must refuse to fall back to public roots"
+        ),
+        other => panic!("expected Ssl error, got: {other:?}"),
+    }
+}
+
+#[test]
+fn ssl_verify_full_with_unrelated_ca_fails_because_root_is_pinned() {
+    let runtime = test_runtime();
+    if !require_ssl_test_db() {
+        return;
+    }
+
+    let driver = PostgresDriver::new(runtime.clone());
+    let profile = ssl_profile(SslMode::VerifyFull, Some(unrelated_ca_path()));
+    let result = runtime.block_on(async { driver.connect(&profile, test_password()).await });
+
+    let err = result
+        .err()
+        .expect("a configured root must be the only trust anchor");
+    assert_ssl_certificate_error(&err);
+}
+
+/// Asserts a TLS failure caused by certificate validation, not by transport errors.
+fn assert_ssl_certificate_error(err: &ConnectionError) {
+    match err {
+        ConnectionError::Ssl { reason } => assert!(
+            reason.to_lowercase().contains("certificate"),
+            "expected a certificate validation error, got: {reason}"
+        ),
+        other => panic!("expected Ssl error, got: {other:?}"),
+    }
 }
 
 #[test]

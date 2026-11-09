@@ -98,11 +98,12 @@ cmd_psql() {
 }
 
 generate_ssl_certificates() {
+    mkdir -p "$SSL_DIR"
+    generate_other_ca_certificate
     if [[ -f "$SSL_DIR/ca.crt" && -f "$SSL_DIR/server.crt" && -f "$SSL_DIR/server.key" ]]; then
         return 0
     fi
 
-    mkdir -p "$SSL_DIR"
     local ca_key="$SSL_DIR/ca.key"
     local ca_cert="$SSL_DIR/ca.crt"
     local server_key="$SSL_DIR/server.key"
@@ -133,6 +134,18 @@ generate_ssl_certificates() {
     chmod 600 "$ca_key" "$server_key"
 }
 
+# A second, unrelated CA. Tests use it to prove verify-full pins the configured root.
+generate_other_ca_certificate() {
+    if [[ -f "$SSL_DIR/other-ca.crt" ]]; then
+        return 0
+    fi
+    openssl req -x509 -newkey rsa:2048 -nodes -keyout "$SSL_DIR/other-ca.key" -out "$SSL_DIR/other-ca.crt" \
+        -days 397 -subj "/CN=PgBlade Unrelated Test CA" \
+        -addext "basicConstraints=critical,CA:TRUE" \
+        -addext "keyUsage=critical,keyCertSign,cRLSign" >/dev/null 2>&1
+    rm -f "$SSL_DIR/other-ca.key"
+}
+
 cmd_start_ssl() {
     if [[ -n "$(docker ps --filter "name=^${SSL_CONTAINER}\$" --format '{{.Names}}')" ]]; then
         echo "$SSL_CONTAINER is already running"
@@ -147,7 +160,8 @@ cmd_start_ssl() {
             -e POSTGRES_USER="$PG_USER" \
             -e POSTGRES_PASSWORD="$PG_USER" \
             -e POSTGRES_DB="$PG_DB" \
-            -v "$SSL_DIR:/pgblade-ssl-src:ro" \
+            -v "$SSL_DIR/server.crt:/pgblade-ssl-src/server.crt:ro" \
+            -v "$SSL_DIR/server.key:/pgblade-ssl-src/server.key:ro" \
             --entrypoint sh \
             "$IMAGE" -c "
                 set -e
