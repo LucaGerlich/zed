@@ -948,3 +948,69 @@ fn dropping_execute_user_future_does_not_orphan_state() {
         assert!(!session.in_transaction());
     });
 }
+
+#[test]
+fn decodes_extended_builtin_types() {
+    let runtime = test_runtime();
+    if !require_test_db(&runtime) {
+        return;
+    }
+
+    let driver = PostgresDriver::new(runtime.clone());
+    let profile = test_profile();
+
+    let result = runtime.block_on(async {
+        let session = driver.connect(&profile, test_password()).await?;
+        session
+            .execute(
+                "SELECT 'a'::\"char\" AS single_char, \
+                 'pg_class'::regclass AS class_oid, \
+                 '0/16B3748'::pg_lsn AS lsn, \
+                 B'1011'::bit(4) AS bits, \
+                 0.1::float4 AS float_value, \
+                 '0044-03-15 10:00:00 BC'::timestamp AS bc_timestamp, \
+                 '0044-03-15 BC'::date AS bc_date, \
+                 '7'::xid8 AS xid8_value",
+            )
+            .await
+            .map_err(|e| ConnectionError::Other {
+                message: e.to_string(),
+            })
+    });
+
+    let result_set = result.expect("query should succeed");
+    let row = &result_set.rows[0];
+
+    match &row[0] {
+        CellValue::Text(v) => assert_eq!(v, "a"),
+        other => panic!("expected Text(\"a\"), got: {other:?}"),
+    }
+    match &row[1] {
+        CellValue::Integer(v) => assert!(*v > 0, "pg_class oid should be positive"),
+        other => panic!("expected Integer for regclass, got: {other:?}"),
+    }
+    match &row[2] {
+        CellValue::Text(v) => assert_eq!(v, "0/16B3748"),
+        other => panic!("expected Text for pg_lsn, got: {other:?}"),
+    }
+    match &row[3] {
+        CellValue::Text(v) => assert_eq!(v, "1011"),
+        other => panic!("expected Text for bit(4), got: {other:?}"),
+    }
+    match &row[4] {
+        CellValue::Float(v) => assert_eq!(v.to_string(), "0.1"),
+        other => panic!("expected Float(0.1), got: {other:?}"),
+    }
+    match &row[5] {
+        CellValue::Timestamp(v) => assert_eq!(v, "0044-03-15 10:00:00 BC"),
+        other => panic!("expected Timestamp, got: {other:?}"),
+    }
+    match &row[6] {
+        CellValue::Date(v) => assert_eq!(v, "0044-03-15 BC"),
+        other => panic!("expected Date, got: {other:?}"),
+    }
+    match &row[7] {
+        CellValue::Integer(v) => assert_eq!(*v, 7),
+        other => panic!("expected Integer(7) for xid8, got: {other:?}"),
+    }
+}

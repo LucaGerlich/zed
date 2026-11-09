@@ -88,15 +88,33 @@ fn decode_value(pg_type: &Type, raw: &[u8]) -> Result<CellValue, DecodeError> {
         Type::BOOL => CellValue::Boolean(fixed::<1>(raw)?[0] != 0),
         Type::INT2 => CellValue::Integer(i16::from_be_bytes(fixed(raw)?).into()),
         Type::INT4 => CellValue::Integer(i32::from_be_bytes(fixed(raw)?).into()),
-        Type::OID => CellValue::Integer(u32::from_be_bytes(fixed(raw)?).into()),
+        Type::OID
+        | Type::XID
+        | Type::CID
+        | Type::REGPROC
+        | Type::REGPROCEDURE
+        | Type::REGCLASS
+        | Type::REGTYPE
+        | Type::REGNAMESPACE
+        | Type::REGROLE => CellValue::Integer(u32::from_be_bytes(fixed(raw)?).into()),
         Type::INT8 => CellValue::Integer(i64::from_be_bytes(fixed(raw)?)),
-        Type::FLOAT4 => CellValue::Float(f32::from_be_bytes(fixed(raw)?).into()),
+        Type::FLOAT4 => CellValue::Float(float4_as_f64(f32::from_be_bytes(fixed(raw)?))?),
         Type::FLOAT8 => CellValue::Float(f64::from_be_bytes(fixed(raw)?)),
         Type::NUMERIC => CellValue::Numeric(decode_numeric(raw)?),
         Type::MONEY => CellValue::Numeric(format_money(i64::from_be_bytes(fixed(raw)?))),
         Type::TEXT | Type::VARCHAR | Type::BPCHAR | Type::NAME | Type::UNKNOWN | Type::XML => {
             CellValue::Text(utf8(raw)?)
         }
+        Type::CHAR => CellValue::Text(utf8(&fixed::<1>(raw)?)?),
+        Type::XID8 => {
+            let value = u64::from_be_bytes(fixed(raw)?);
+            match i64::try_from(value) {
+                Ok(integer) => CellValue::Integer(integer),
+                Err(_) => CellValue::Text(value.to_string()),
+            }
+        }
+        Type::PG_LSN => CellValue::Text(format_lsn(u64::from_be_bytes(fixed(raw)?))),
+        Type::BIT | Type::VARBIT => CellValue::Text(decode_bit_string(raw)?),
         Type::JSON => CellValue::Json(utf8(raw)?),
         Type::JSONB => match raw.split_first() {
             Some((1, text)) => CellValue::Json(utf8(text)?),
@@ -281,14 +299,49 @@ fn civil_from_unix_days(days: i64) -> (i64, u32, u32) {
     (year, month, day)
 }
 
-fn format_date(days_since_postgres_epoch: i64) -> String {
+/// Returns the calendar date without any era suffix, and whether it is BC.
+fn format_date_parts(days_since_postgres_epoch: i64) -> (String, bool) {
     let (year, month, day) =
         civil_from_unix_days(days_since_postgres_epoch + POSTGRES_EPOCH_DAYS_FROM_UNIX);
     if year <= 0 {
-        format!("{:04}-{month:02}-{day:02} BC", 1 - year)
+        (format!("{:04}-{month:02}-{day:02}", 1 - year), true)
     } else {
-        format!("{year:04}-{month:02}-{day:02}")
+        (format!("{year:04}-{month:02}-{day:02}"), false)
     }
+}
+
+/// The BC marker belongs at the very end of a value, after any time or zone.
+fn with_era(text: String, is_bc: bool) -> String {
+    if is_bc { format!("{text} BC") } else { text }
+}
+
+fn format_date(days_since_postgres_epoch: i64) -> String {
+    let (date, is_bc) = format_date_parts(days_since_postgres_epoch);
+    with_era(date, is_bc)
+}
+
+/// Formats an f32 with its shortest round-trip digits, so `0.1::float4` shows `0.1`
+/// instead of the f64 widening `0.10000000149011612`.
+fn float4_as_f64(value: f32) -> Result<f64, DecodeError> {
+    Ok(value.to_string().parse::<f64>()?)
+}
+
+/// Formats a pg_lsn like psql does, e.g. `0/16B3748`.
+fn format_lsn(value: u64) -> String {
+    format!("{:X}/{:X}", value >> 32, value & 0xFFFF_FFFF)
+}
+
+/// Decodes a bit or varbit value: an i32 bit length followed by the bits packed MSB first.
+fn decode_bit_string(raw: &[u8]) -> Result<String, DecodeError> {
+    let mut reader = Reader::new(raw);
+    let bit_length = usize::try_from(reader.i32()?).map_err(|_| "negative bit length")?;
+    let bytes = reader.take(bit_length.div_ceil(8))?;
+    Ok(bytes
+        .iter()
+        .flat_map(|byte| (0..8).map(move |bit| (byte >> (7 - bit)) & 1))
+        .take(bit_length)
+        .map(|bit| if bit == 1 { '1' } else { '0' })
+        .collect())
 }
 
 fn decode_date(days: i32) -> CellValue {
@@ -303,21 +356,22 @@ fn format_time_of_day(micros: i64) -> Result<String, DecodeError> {
     if !(0..=MICROS_PER_DAY).contains(&micros) {
         return Err("time of day out of range".into());
     }
-    Ok(format_clock(micros))
+    Ok(format_clock(micros.unsigned_abs()))
 }
 
-fn format_clock(micros: i64) -> String {
-    let hours = micros / MICROS_PER_HOUR;
-    let minutes = micros % MICROS_PER_HOUR / MICROS_PER_MINUTE;
-    let seconds = micros % MICROS_PER_MINUTE / MICROS_PER_SECOND;
-    let fraction = micros % MICROS_PER_SECOND;
+/// Takes an unsigned magnitude so that the interval minimum (`i64::MIN`) cannot wrap.
+fn format_clock(micros: u64) -> String {
+    let hours = micros / MICROS_PER_HOUR.unsigned_abs();
+    let minutes = micros % MICROS_PER_HOUR.unsigned_abs() / MICROS_PER_MINUTE.unsigned_abs();
+    let seconds = micros % MICROS_PER_MINUTE.unsigned_abs() / MICROS_PER_SECOND.unsigned_abs();
+    let fraction = micros % MICROS_PER_SECOND.unsigned_abs();
     format!(
         "{hours:02}:{minutes:02}:{seconds:02}{}",
         format_fraction(fraction)
     )
 }
 
-fn format_fraction(microseconds: i64) -> String {
+fn format_fraction(microseconds: u64) -> String {
     if microseconds == 0 {
         return String::new();
     }
@@ -352,11 +406,11 @@ fn decode_timestamp(micros: i64, suffix: &str) -> CellValue {
         _ => {}
     }
     let days = micros.div_euclid(MICROS_PER_DAY);
-    let time_of_day = micros.rem_euclid(MICROS_PER_DAY);
-    CellValue::Timestamp(format!(
-        "{} {}{suffix}",
-        format_date(days),
-        format_clock(time_of_day)
+    let time_of_day = micros.rem_euclid(MICROS_PER_DAY).unsigned_abs();
+    let (date, is_bc) = format_date_parts(days);
+    CellValue::Timestamp(with_era(
+        format!("{date} {}{suffix}", format_clock(time_of_day)),
+        is_bc,
     ))
 }
 
@@ -398,10 +452,7 @@ fn format_interval(micros: i64, days: i32, months: i32) -> String {
         } else {
             ""
         };
-        parts.push(format!(
-            "{sign}{}",
-            format_clock(micros.unsigned_abs() as i64)
-        ));
+        parts.push(format!("{sign}{}", format_clock(micros.unsigned_abs())));
     }
     parts.join(" ")
 }
@@ -743,5 +794,116 @@ mod tests {
             panic!("expected timestamp");
         };
         assert_eq!(text, "2026-01-15 09:23:45.123+00");
+    }
+
+    /// Days from 2000-01-01 to 0044-03-15 BC (astronomical year -43).
+    const BC_44_MARCH_15_DAYS: i64 = -746_117;
+
+    #[test]
+    fn bc_date_keeps_era_at_the_end() {
+        assert_eq!(format_date(BC_44_MARCH_15_DAYS), "0044-03-15 BC");
+    }
+
+    #[test]
+    fn bc_timestamp_puts_era_after_time_and_zone() {
+        let micros = BC_44_MARCH_15_DAYS * MICROS_PER_DAY + 10 * MICROS_PER_HOUR;
+        let CellValue::Timestamp(plain) = decode_timestamp(micros, "") else {
+            panic!("expected timestamp");
+        };
+        assert_eq!(plain, "0044-03-15 10:00:00 BC");
+        let CellValue::Timestamp(zoned) = decode_timestamp(micros, "+00") else {
+            panic!("expected timestamp");
+        };
+        assert_eq!(zoned, "0044-03-15 10:00:00+00 BC");
+    }
+
+    #[test]
+    fn float4_uses_single_precision_shortest_form() {
+        assert_eq!(
+            float4_as_f64(0.1).expect("finite float4").to_string(),
+            "0.1"
+        );
+        assert_eq!(
+            float4_as_f64(16_777_216.0)
+                .expect("finite float4")
+                .to_string(),
+            "16777216"
+        );
+    }
+
+    #[test]
+    fn interval_minimum_microseconds_do_not_wrap() {
+        assert_eq!(format_interval(i64::MIN, 0, 0), "-2562047788:00:54.775808");
+    }
+
+    fn decoded_text(pg_type: &Type, raw: &[u8]) -> String {
+        match decode_value(pg_type, raw).expect("value should decode") {
+            CellValue::Text(text) => text,
+            _ => panic!("expected text for {}", pg_type.name()),
+        }
+    }
+
+    fn decoded_integer(pg_type: &Type, raw: &[u8]) -> i64 {
+        match decode_value(pg_type, raw).expect("value should decode") {
+            CellValue::Integer(integer) => integer,
+            _ => panic!("expected integer for {}", pg_type.name()),
+        }
+    }
+
+    #[test]
+    fn char_decodes_as_text() {
+        assert_eq!(decoded_text(&Type::CHAR, b"a"), "a");
+    }
+
+    #[test]
+    fn transaction_and_reg_oids_decode_as_integers() {
+        for pg_type in [
+            Type::XID,
+            Type::CID,
+            Type::REGCLASS,
+            Type::REGTYPE,
+            Type::REGPROC,
+            Type::REGPROCEDURE,
+            Type::REGNAMESPACE,
+            Type::REGROLE,
+        ] {
+            assert_eq!(
+                decoded_integer(&pg_type, &u32::MAX.to_be_bytes()),
+                i64::from(u32::MAX),
+                "{}",
+                pg_type.name()
+            );
+        }
+    }
+
+    #[test]
+    fn xid8_is_integer_when_it_fits_and_text_otherwise() {
+        assert_eq!(decoded_integer(&Type::XID8, &42u64.to_be_bytes()), 42);
+        assert_eq!(
+            decoded_text(&Type::XID8, &u64::MAX.to_be_bytes()),
+            u64::MAX.to_string()
+        );
+    }
+
+    #[test]
+    fn pg_lsn_formats_like_psql() {
+        let lsn = (0x1_u64 << 32) | 0x16B_3748;
+        assert_eq!(decoded_text(&Type::PG_LSN, &lsn.to_be_bytes()), "1/16B3748");
+        assert_eq!(format_lsn(0), "0/0");
+    }
+
+    #[test]
+    fn bit_string_decodes_packed_bits_msb_first() {
+        let bit4 = [0, 0, 0, 4, 0b1011_0000];
+        assert_eq!(decode_bit_string(&bit4).expect("bit(4)"), "1011");
+        let varbit9 = [0, 0, 0, 9, 0xFF, 0x80];
+        assert_eq!(decode_bit_string(&varbit9).expect("varbit(9)"), "111111111");
+        assert_eq!(decode_bit_string(&[0, 0, 0, 0]).expect("empty"), "");
+    }
+
+    #[test]
+    fn bit_string_rejects_bad_lengths() {
+        assert!(decode_bit_string(&[0xFF, 0xFF, 0xFF, 0xFF]).is_err());
+        assert!(decode_bit_string(&[0, 0, 0, 16, 0xFF]).is_err());
     }
 }
