@@ -109,7 +109,9 @@ Commit: `feat: add Postgres-aware SQL statement splitter`.
 
 ### Task 4: Session execution model — metadata + user connection, server-side cursors
 
-Files: `crates/pgblade-core/src/driver.rs`, `crates/pgblade-core/src/result.rs`, `crates/pgblade-postgres/src/{driver.rs,session.rs,error_map.rs}`, `crates/pgblade-postgres/tests/integration.rs`, and only the minimal compile fixes needed in `crates/database_panel` (no UI redesign here).
+Files: `crates/pgblade-core/src/driver.rs`, `crates/pgblade-core/src/result.rs`, `crates/pgblade-postgres/src/{driver.rs,session.rs,error_map.rs,row_convert.rs}`, `crates/pgblade-postgres/tests/integration.rs`, and only the minimal compile fixes needed in `crates/database_panel` (no UI redesign here).
+
+0. Hardening first, as its own commit `fix: bound array header sizes when decoding rows`: in `row_convert.rs` array decoding, reject a dimension count outside `0..=6` before allocating (Postgres' MAXDIM is 6), and reject element counts whose product exceeds the remaining byte length (each element needs at least 4 length bytes) before looping. Unit tests with hand-built malformed headers (dims = 1_000_000; dims = 1 with length 2^30 on a 20-byte buffer) must return an error, not allocate or loop.
 
 1. `PostgresDriver::connect` opens **two** connections (concurrently): a metadata connection and a user connection. Both connection tasks run on the tokio runtime. If `profile.read_only_default` is true, run `SET SESSION CHARACTERISTICS AS TRANSACTION READ ONLY` on the user connection right after connecting.
 2. Add to `pgblade_core::result`:
@@ -242,7 +244,7 @@ Files: `crates/database_panel/src/result_panel.rs`.
 
 1. Per tab, keep `visible_rows: Vec<usize>` (indices into the tab's rows) recomputed only when rows, sort or filter change. Rendering, copy/export of visible rows, row selection, Edit Row and Delete Row use these indices. No `Vec<Vec<CellValue>>` clone anywhere in the render path.
 2. Typed sort with precomputed sort keys (compute each row's key once per sort, not per comparison): NULLs last ascending (first descending); Integer/Float/Numeric compare numerically (Numeric parsed to f64 for ordering, ties fall back to text); Boolean false < true; everything else by display text.
-3. Generated SQL in the result panel (Edit Row, Delete Row, INSERT/UPDATE/DELETE export): quote identifiers with the existing `escape_sql_identifier`; literals: text escapes `'`, Numeric/Integer/Float unquoted (`NaN`/`Infinity` quoted), Bytes `'\x…'::bytea`, Json `'…'::jsonb`, Array as `'{…}'` text literal with proper escaping, Null `NULL`, Unsupported → `NULL /* unsupported <type> */`.
+3. Generated SQL in the result panel (Edit Row, Delete Row, INSERT/UPDATE/DELETE export): quote identifiers with the existing `escape_sql_identifier`; literals: text escapes `'`, Numeric/Integer/Float unquoted (`NaN`/`Infinity` quoted), Bytes `'\x…'::bytea`, Json `'…'::jsonb`, Array as `'{…}'` text literal with every element escaped (array-literal quoting for `"`/`\` and SQL quoting for `'`), Null `NULL`, Unsupported → bare `NULL` (never interpolate the server-supplied type name into generated SQL, not even inside a comment — quoted type names can contain `*/`). In generated WHERE clauses, skip columns whose value is Unsupported, Json or Bytes (equality on them is unreliable) and add a unit test that a value containing `'`, `*/` and `--` round-trips into a safe literal.
 4. Extract the permutation logic into pure functions and unit-test them: sort by numeric column with NULLs, descending, filter + sort combined, filter matching is case-insensitive, Edit Row picks the right underlying row after sorting.
 
 Commit: `perf: index-based sorting and filtering in the result grid`.
