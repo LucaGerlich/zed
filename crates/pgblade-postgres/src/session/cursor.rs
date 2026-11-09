@@ -84,6 +84,7 @@ impl UserConnection {
             return Ok(());
         };
         let result = self.finish_cursor(&cursor).await;
+        self.note_failure(&result);
         match result {
             Ok(()) => Ok(()),
             Err(error) if strict => Err(error),
@@ -213,7 +214,13 @@ impl UserConnection {
         if has_more {
             cursor.lookahead = rows.split_off(page_size);
         } else {
-            self.close_cursor_locked(state, true).await?;
+            // The fetched rows are valid even when closing the cursor fails, so they are
+            // returned and the failure is recorded for the next statement.
+            let closed = self.close_cursor_locked(state, true).await;
+            if let Err(error) = &closed {
+                tracing::warn!(%error, "failed to close the exhausted cursor");
+            }
+            self.note_failure(&closed);
         }
 
         Ok(ExecutionOutcome::Rows {

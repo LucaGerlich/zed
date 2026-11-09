@@ -351,6 +351,9 @@ impl DatabaseSession for PostgresSession {
     }
 
     fn set_auto_commit(&self, enabled: bool) {
+        // Deliberately lock-free: this is called from the UI thread, which cannot wait on
+        // user_state. Each statement reads the mode once when it starts, under that lock, so a
+        // change applies from the next statement and never splits one statement's decision.
         self.user.auto_commit.store(enabled, Ordering::SeqCst);
     }
 
