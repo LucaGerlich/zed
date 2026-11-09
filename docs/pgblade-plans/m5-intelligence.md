@@ -74,7 +74,7 @@ Commit: `feat: search database objects across connections`.
 
 Files: `crates/database_panel/src/lib.rs` (+ `connection_panel.rs` DDL generation reuse).
 
-1. Action `GoToDatabaseObject` (SQL editor context menu + palette; do not override Zed's LSP go-to-definition bindings): resolves the identifier under the cursor with `completion::scope_at` (alias → relation; `schema.name`; bare name via the same lookup order as completion; column → its relation) on the editor's connection and opens the same DDL / source view the navigator shows. Unresolvable → a clear message, nothing opened.
+1. Make the navigator's `show_ddl` take the node's connection id (today it reads `active_schema_tree()`). Action `GoToDatabaseObject` (SQL editor context menu + palette; do not override Zed's LSP go-to-definition bindings): resolves the identifier under the cursor with `completion::scope_at` (alias → relation; `schema.name`; bare name via the same lookup order as completion; column → its relation) on the editor's connection and opens the same DDL / source view the navigator shows. Unresolvable → a clear message, nothing opened.
 2. Every editor-invoked command that today calls `execute_system_query` with the navigator's active connection resolves the editor's connection via `resolve_editor_target` instead (keep the navigator connection only for navigator-invoked actions). Tab labels keep naming the connection.
 3. Tests: resolution pure tests (alias, schema-qualified, CTE → message, unknown → None); a gpui test that an editor bound to B runs an editor command on B's session.
 
