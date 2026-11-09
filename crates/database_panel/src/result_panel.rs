@@ -22,13 +22,15 @@ use crate::data_grid::{
     CellCallback, CellClick, CellMenuAction, CellMenuCallback, ColumnPointerCallback, DataGrid,
     GridCallback, SortSpec, TableOptions, copy_as_popover, render_table,
 };
+use crate::error_highlight::{self, EditorRun, ErrorHighlight};
 use crate::export::{
     ExportFormat, ExportOutcome, ExportRequest, default_export_directory, export_popover,
     export_refusal, export_rows, suggested_file_name,
 };
+use crate::sql_error_position::error_range;
 use crate::{
-    CopySelection, PERFORMANCE_ITERATIONS, PERFORMANCE_PAGE_SIZE, PerformanceSample, ViewCell,
-    performance_report,
+    CopySelection, PERFORMANCE_ITERATIONS, PERFORMANCE_PAGE_SIZE, PerformanceSample,
+    StatementToRun, ViewCell, performance_report,
 };
 use pgblade_core::classifier::classify_sql;
 use pgblade_core::driver::DatabaseSession;
@@ -216,6 +218,8 @@ pub struct ResultPanel {
     copy_error: Option<String>,
     /// Where the save dialog opens for an export from a result tab.
     export_directory: PathBuf,
+    /// The server error most recently shown in an editor, cleared by the next run or edit.
+    pub(crate) error_highlight: Option<ErrorHighlight>,
 }
 
 /// One statement of a script run, with the output log accumulated so far.
@@ -227,8 +231,9 @@ struct ScriptLog {
 }
 
 struct Script {
-    statements: Vec<String>,
+    statements: Vec<StatementToRun>,
     context: QueryContext,
+    editor_run: Option<EditorRun>,
 }
 
 /// Rows pulled from the cursor by "Load All", plus how the pull ended.
@@ -257,6 +262,7 @@ impl ResultPanel {
             operation: None,
             copy_error: None,
             export_directory: default_export_directory(None),
+            error_highlight: None,
         }
     }
 
@@ -292,6 +298,38 @@ impl ResultPanel {
         source_table: Option<(String, String)>,
         cx: &mut Context<Self>,
     ) {
+        let statements = statements
+            .into_iter()
+            .map(|text| StatementToRun {
+                text,
+                buffer_range: None,
+            })
+            .collect();
+        self.start_script(statements, None, session, runtime, source_table, cx);
+    }
+
+    /// Runs statements taken from an editor. A server error is highlighted in that editor when
+    /// the statement's buffer range is known.
+    pub(crate) fn run_editor_statements(
+        &mut self,
+        statements: Vec<StatementToRun>,
+        editor_run: EditorRun,
+        session: Arc<dyn DatabaseSession>,
+        runtime: Arc<Runtime>,
+        cx: &mut Context<Self>,
+    ) {
+        self.start_script(statements, Some(editor_run), session, runtime, None, cx);
+    }
+
+    fn start_script(
+        &mut self,
+        statements: Vec<StatementToRun>,
+        editor_run: Option<EditorRun>,
+        session: Arc<dyn DatabaseSession>,
+        runtime: Arc<Runtime>,
+        source_table: Option<(String, String)>,
+        cx: &mut Context<Self>,
+    ) {
         if statements.is_empty() {
             return;
         }
@@ -299,6 +337,7 @@ impl ResultPanel {
             self.reject_busy(cx);
             return;
         }
+        self.dismiss_error_highlight(cx);
         let context = QueryContext {
             session,
             runtime,
@@ -313,6 +352,7 @@ impl ResultPanel {
         let script = Script {
             statements,
             context,
+            editor_run,
         };
         cx.spawn(async move |this, cx| {
             run_script(this, cx, script).await;
@@ -800,11 +840,65 @@ impl ResultPanel {
         sql: Option<String>,
         cx: &mut Context<Self>,
     ) {
+        self.add_error_tab(label, message, sql, cx);
+    }
+
+    /// Opens an error tab and returns its id, so the caller can tie a highlight to it.
+    fn add_error_tab(
+        &mut self,
+        label: &str,
+        message: String,
+        sql: Option<String>,
+        cx: &mut Context<Self>,
+    ) -> u64 {
         let tab_id = self.allocate_tab_id();
         let mut tab = ResultTab::new(tab_id, label.to_string(), ResultState::Error(message));
         tab.sql = sql;
         self.push_tab(tab);
         cx.notify();
+        tab_id
+    }
+
+    /// Removes the editor highlight of the last server error. The editor is cleared from a
+    /// deferred task, because an edit that triggers this may be running inside that editor.
+    pub(crate) fn dismiss_error_highlight(&mut self, cx: &mut Context<Self>) {
+        if let Some(highlight) = self.error_highlight.take() {
+            cx.defer(move |cx| highlight.clear(cx));
+        }
+    }
+
+    /// Highlights the error position in the editor the statement came from. Internal
+    /// positions and statements without a buffer range are not highlighted.
+    fn show_error_position(
+        &mut self,
+        tab_id: u64,
+        editor_run: Option<&EditorRun>,
+        statement: &StatementToRun,
+        error: &QueryError,
+        cx: &mut Context<Self>,
+    ) {
+        let (Some(editor_run), Some(buffer_range), Some(position)) = (
+            editor_run,
+            statement.buffer_range.as_ref(),
+            error_position(error),
+        ) else {
+            return;
+        };
+        let Some(within_statement) = error_range(&statement.text, position) else {
+            return;
+        };
+        let start = buffer_range.start + within_statement.start;
+        let end = buffer_range.start + within_statement.end;
+        self.error_highlight = error_highlight::show(editor_run, start..end, tab_id, cx);
+    }
+
+    fn go_to_error(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(highlight) = self.error_highlight.as_ref() else {
+            return;
+        };
+        if highlight.is_current(cx) {
+            highlight.reveal(window, cx);
+        }
     }
 
     fn open_rows_tab(&mut self, tab: ResultTab) {
@@ -1929,6 +2023,11 @@ impl ResultPanel {
         };
 
         let error_text = message.to_string();
+        let can_go_to_error = self.tabs.get(self.active_tab).is_some_and(|tab| {
+            self.error_highlight
+                .as_ref()
+                .is_some_and(|highlight| highlight.tab_id == tab.id && highlight.is_current(cx))
+        });
 
         v_flex()
             .size_full()
@@ -1983,17 +2082,30 @@ impl ResultPanel {
                     .child(Label::new(sql).size(LabelSize::XSmall).color(Color::Muted))
             }))
             .child(
-                h_flex().mt_1().child(
-                    Button::new("copy-error", "Copy Error")
-                        .style(ButtonStyle::Subtle)
-                        .label_size(LabelSize::XSmall)
-                        .on_click({
-                            let err = error_text.clone();
-                            cx.listener(move |_this, _, _window, cx| {
-                                cx.write_to_clipboard(ClipboardItem::new_string(err.clone()));
-                            })
-                        }),
-                ),
+                h_flex()
+                    .mt_1()
+                    .gap_1()
+                    .child(
+                        Button::new("copy-error", "Copy Error")
+                            .style(ButtonStyle::Subtle)
+                            .label_size(LabelSize::XSmall)
+                            .on_click({
+                                let err = error_text.clone();
+                                cx.listener(move |_this, _, _window, cx| {
+                                    cx.write_to_clipboard(ClipboardItem::new_string(err.clone()));
+                                })
+                            }),
+                    )
+                    .when(can_go_to_error, |row| {
+                        row.child(
+                            Button::new("go-to-error", "Go to error")
+                                .style(ButtonStyle::Subtle)
+                                .label_size(LabelSize::XSmall)
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.go_to_error(window, cx);
+                                })),
+                        )
+                    }),
             )
     }
 
@@ -2540,8 +2652,9 @@ impl ScriptLog {
 async fn run_script(this: WeakEntity<ResultPanel>, cx: &mut AsyncApp, script: Script) {
     let total = script.statements.len();
     let mut log = ScriptLog::default();
-    for (index, statement) in script.statements.iter().enumerate() {
+    for (index, script_statement) in script.statements.iter().enumerate() {
         let number = index + 1;
+        let statement = &script_statement.text;
         let may_continue = this
             .update(cx, |panel, cx| panel.begin_statement(number, total, cx))
             .unwrap_or(false);
@@ -2609,8 +2722,11 @@ async fn run_script(this: WeakEntity<ResultPanel>, cx: &mut AsyncApp, script: Sc
                     format_query_error(&error)
                 );
                 let sql = statement.clone();
+                let failed = script_statement.clone();
+                let editor_run = script.editor_run.clone();
                 this.update(cx, move |panel, cx| {
-                    panel.open_error_tab("Error", message, Some(sql), cx);
+                    let tab_id = panel.add_error_tab("Error", message, Some(sql), cx);
+                    panel.show_error_position(tab_id, editor_run.as_ref(), &failed, &error, cx);
                 })
                 .ok();
                 break;
@@ -2849,6 +2965,15 @@ pub(crate) fn format_query_error(error: &QueryError) -> String {
             .map(|position| format!("Position: {position}")),
     );
     lines.join("\n")
+}
+
+/// The character position the server reported in the statement text. Positions inside
+/// function bodies are internal and do not locate anything the user wrote.
+fn error_position(error: &QueryError) -> Option<u32> {
+    match error {
+        QueryError::Postgres(details) => details.position,
+        _ => None,
+    }
 }
 
 /// The WHERE condition that identifies `row`. Unsupported columns cannot be compared, so they are

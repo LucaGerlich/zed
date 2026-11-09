@@ -188,6 +188,7 @@ pub enum HighlightKey {
     Rename,
     SearchWithinRange,
     SelectedTextHighlight,
+    SqlErrorPosition,
     SyntaxTreeView(usize),
     VimExchange,
 }

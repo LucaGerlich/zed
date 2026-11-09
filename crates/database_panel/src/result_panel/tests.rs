@@ -18,6 +18,12 @@ use tokio::runtime::Runtime;
 use super::{PAGE_SIZE, ResultPanel, ResultPanelEvent, ResultState};
 use super::{apply_row_cap, delete_row_sql, row_predicate, table_name_sql, update_row_sql};
 use crate::copy_formats::sql_literal;
+use crate::error_highlight::EditorRun;
+use crate::{RunMode, statements_to_run};
+use editor::{Editor, HighlightKey, MultiBufferOffset};
+use language::Buffer;
+use ui::ActiveTheme as _;
+use workspace::AppState;
 
 const BIG_TABLE_ROWS: usize = 1_200;
 
@@ -1290,4 +1296,114 @@ fn cmd_c_copies_only_the_value_of_a_single_cell(cx: &mut TestAppContext) {
         panel.copy_selection(cx);
     });
     assert_eq!(clipboard_text(cx).as_deref(), Some("2"));
+}
+
+#[gpui::test]
+async fn failed_editor_statement_highlights_the_error_until_an_edit_or_next_run(
+    cx: &mut TestAppContext,
+) {
+    init_editor_test(cx);
+    let runtime = new_runtime();
+    let session = Arc::new(FakeSession::default());
+    let text = "SELECT 1;\nBOGUS nope;";
+    let buffer = cx.new(|cx| Buffer::local(text, cx));
+    let editor_window = cx.add_window({
+        let buffer = buffer.clone();
+        move |window, cx| Editor::for_buffer(buffer, None, window, cx)
+    });
+    let editor = editor_window.root(cx).expect("editor window has a root");
+    let run = cx
+        .update(|cx| EditorRun::new(&editor, cx))
+        .expect("editor shows a single buffer");
+    let panel = cx.new(ResultPanel::new);
+
+    let failing = statements_to_run(text, None, 0, RunMode::Script, true);
+    panel.update(cx, |panel, cx| {
+        panel.run_editor_statements(failing, run.clone(), session.clone(), runtime.clone(), cx);
+    });
+    wait_until(cx, &panel, idle);
+
+    // "BOGUS" starts at byte 10 of the buffer and the server reports position 1.
+    let highlighted = editor.update(cx, |editor, cx| {
+        let whole_buffer = editor.buffer().read(cx).snapshot(cx);
+        let whole = whole_buffer.anchor_before(MultiBufferOffset(0))
+            ..whole_buffer.anchor_after(MultiBufferOffset(text.len()));
+        let snapshot = editor.display_snapshot(cx);
+        let theme = cx.theme().clone();
+        editor.background_highlights_in_range(whole, &snapshot, &theme)
+    });
+    assert_eq!(highlighted.len(), 1);
+    let (range, _) = &highlighted[0];
+    assert_eq!(range.start.row().0, 1);
+    assert_eq!(range.start.column(), 0);
+    assert_eq!(range.end.column(), "BOGUS".len() as u32);
+    assert!(panel.read_with(cx, |panel, cx| {
+        panel
+            .error_highlight
+            .as_ref()
+            .is_some_and(|highlight| highlight.is_current(cx))
+    }));
+
+    buffer.update(cx, |buffer, cx| {
+        buffer.edit([(0..0, "-")], None, cx);
+    });
+    cx.run_until_parked();
+    editor.read_with(cx, |editor, _| {
+        assert!(!editor.has_background_highlights(HighlightKey::SqlErrorPosition));
+    });
+    panel.read_with(cx, |panel, _| assert!(panel.error_highlight.is_none()));
+}
+
+#[gpui::test]
+async fn next_editor_run_clears_the_error_highlight(cx: &mut TestAppContext) {
+    init_editor_test(cx);
+    let runtime = new_runtime();
+    let session = Arc::new(FakeSession::default());
+    let text = "BOGUS nope;";
+    let buffer = cx.new(|cx| Buffer::local(text, cx));
+    let editor_window = cx.add_window({
+        let buffer = buffer.clone();
+        move |window, cx| Editor::for_buffer(buffer, None, window, cx)
+    });
+    let editor = editor_window.root(cx).expect("editor window has a root");
+    let run = cx
+        .update(|cx| EditorRun::new(&editor, cx))
+        .expect("editor shows a single buffer");
+    let panel = cx.new(ResultPanel::new);
+
+    panel.update(cx, |panel, cx| {
+        panel.run_editor_statements(
+            statements_to_run(text, None, 0, RunMode::Script, true),
+            run.clone(),
+            session.clone(),
+            runtime.clone(),
+            cx,
+        );
+    });
+    wait_until(cx, &panel, idle);
+    editor.read_with(cx, |editor, _| {
+        assert!(editor.has_background_highlights(HighlightKey::SqlErrorPosition));
+    });
+
+    panel.update(cx, |panel, cx| {
+        panel.run_editor_statements(
+            statements_to_run("SELECT 1", None, 0, RunMode::Script, true),
+            run.clone(),
+            session.clone(),
+            runtime.clone(),
+            cx,
+        );
+    });
+    wait_until(cx, &panel, idle);
+    cx.run_until_parked();
+    editor.read_with(cx, |editor, _| {
+        assert!(!editor.has_background_highlights(HighlightKey::SqlErrorPosition));
+    });
+}
+
+fn init_editor_test(cx: &mut TestAppContext) {
+    cx.update(|cx| {
+        AppState::test(cx);
+        editor::init(cx);
+    });
 }

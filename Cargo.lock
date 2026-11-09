@@ -4660,6 +4660,7 @@ dependencies = [
  "anyhow",
  "async-trait",
  "chrono",
+ "clock",
  "credentials_provider",
  "dirs",
  "editor",

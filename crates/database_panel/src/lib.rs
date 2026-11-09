@@ -8,11 +8,13 @@ mod data_grid;
 mod database_status;
 mod derived_connection;
 mod editor_binding;
+mod error_highlight;
 mod export;
 mod navigator_key;
 mod result_panel;
 mod sql_completion;
 pub mod sql_completion_provider;
+mod sql_error_position;
 mod table_data_editor;
 
 use std::rc::Rc;
@@ -27,6 +29,7 @@ use workspace::Workspace;
 
 use crate::connection_form::{env_load_note, form_prefill_from_url, parse_connection_url};
 use crate::editor_binding::editor_key;
+use crate::error_highlight::EditorRun;
 use pgblade_core::classifier::classify_sql;
 use pgblade_core::connection::{ConnectionId, Environment};
 use pgblade_core::driver::DatabaseSession;
@@ -911,6 +914,14 @@ pub(crate) enum RunMode {
     Script,
 }
 
+/// A statement ready to run. `buffer_range` locates `text` in the buffer it came from, so a
+/// server error can be pointed back at the editor. None when the text was altered first.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct StatementToRun {
+    pub text: String,
+    pub buffer_range: Option<std::ops::Range<usize>>,
+}
+
 /// `selection` is a byte range into `text`; an empty range is treated as no selection.
 /// Non-SQL buffers (Python, JS, ...) only run an explicit selection, which is unquoted
 /// before splitting, because surrounding source code is not SQL. SQL buffers are never
@@ -921,35 +932,45 @@ pub(crate) fn statements_to_run(
     cursor: usize,
     mode: RunMode,
     is_sql_buffer: bool,
-) -> Vec<String> {
-    let prepare = |source: &str| -> String {
-        if is_sql_buffer {
-            source.to_string()
-        } else {
-            strip_string_delimiters(source)
-        }
-    };
-
+) -> Vec<StatementToRun> {
     let selection = selection.filter(|range| !range.is_empty());
-    if let Some(selected) = selection.and_then(|range| text.get(range)) {
-        return split_to_strings(&prepare(selected));
+    if let Some(range) = selection.clone()
+        && let Some(selected) = text.get(range.clone())
+    {
+        return statements_from_source(selected, range.start, is_sql_buffer);
     }
     if !is_sql_buffer {
         return Vec::new();
     }
 
     match mode {
-        RunMode::Script => split_to_strings(&prepare(text)),
+        RunMode::Script => statements_from_source(text, 0, is_sql_buffer),
         RunMode::Current => pgblade_core::sql_split::statement_at(text, cursor)
-            .map(|span| split_to_strings(&prepare(span.text(text))))
+            .map(|span| statements_from_source(span.text(text), span.range.start, is_sql_buffer))
             .unwrap_or_default(),
     }
 }
 
-fn split_to_strings(source: &str) -> Vec<String> {
-    pgblade_core::sql_split::split_statements(source)
+/// Splits `source`, which starts at byte `source_start` of the buffer. Each statement keeps its
+/// buffer range only when the text was not altered by unquoting.
+fn statements_from_source(
+    source: &str,
+    source_start: usize,
+    is_sql_buffer: bool,
+) -> Vec<StatementToRun> {
+    let prepared = if is_sql_buffer {
+        source.to_string()
+    } else {
+        strip_string_delimiters(source)
+    };
+    let unaltered = prepared == source;
+    pgblade_core::sql_split::split_statements(&prepared)
         .iter()
-        .map(|span| span.text(source).to_string())
+        .map(|span| StatementToRun {
+            text: span.text(&prepared).to_string(),
+            buffer_range: unaltered
+                .then(|| source_start + span.range.start..source_start + span.range.end),
+        })
         .collect()
 }
 
@@ -1020,11 +1041,18 @@ fn statement_source_from_editor(
     })
 }
 
+fn statement_texts(statements: Vec<StatementToRun>) -> Vec<String> {
+    statements
+        .into_iter()
+        .map(|statement| statement.text)
+        .collect()
+}
+
 fn resolve_run_statements(
     editor: &Entity<Editor>,
     mode: RunMode,
     cx: &mut Context<Workspace>,
-) -> Result<Vec<String>, &'static str> {
+) -> Result<Vec<StatementToRun>, &'static str> {
     if editor.read(cx).buffer().read(cx).as_singleton().is_none() {
         return Err(MULTI_EXCERPT_RUN_MESSAGE);
     }
@@ -1071,6 +1099,9 @@ fn execute_query_action(
             return;
         }
     };
+    let Some(editor_run) = EditorRun::new(&editor, cx) else {
+        return;
+    };
 
     let Some(conn_panel) = workspace.panel::<ConnectionPanel>(cx) else {
         return;
@@ -1099,10 +1130,13 @@ fn execute_query_action(
         return;
     };
 
-    let history_entry = statements.join(";\n");
-    let confirmed_statements = statements.clone();
+    let texts: Vec<String> = statements
+        .iter()
+        .map(|statement| statement.text.clone())
+        .collect();
+    let history_entry = texts.join(";\n");
     run_with_confirmation(
-        &statements,
+        &texts,
         environment,
         from_non_sql_buffer,
         window,
@@ -1110,7 +1144,7 @@ fn execute_query_action(
         move |app| {
             conn_panel.update(app, |panel, cx| panel.save_to_history(&history_entry, cx));
             result_panel.update(app, |panel, cx| {
-                panel.run_statements(confirmed_statements, session, runtime, None, cx);
+                panel.run_editor_statements(statements, editor_run, session, runtime, cx);
             });
         },
     );
@@ -1312,7 +1346,7 @@ fn explain_analyze_action(
         return;
     };
     let statements = match resolve_run_statements(&editor, RunMode::Current, cx) {
-        Ok(statements) => statements,
+        Ok(statements) => statement_texts(statements),
         Err(message) => {
             show_result_message(workspace, message, window, cx);
             return;
@@ -4211,7 +4245,7 @@ fn analyze_query_performance_action(
         return;
     };
     let statements = match resolve_run_statements(&editor, RunMode::Current, cx) {
-        Ok(statements) => statements,
+        Ok(statements) => statement_texts(statements),
         Err(message) => {
             show_result_message(workspace, message, window, cx);
             return;
@@ -5336,11 +5370,73 @@ mod tests {
 
     const THREE_STATEMENTS: &str = "SELECT 1;\nSELECT 2;\nSELECT 3;";
 
+    fn texts(statements: &[StatementToRun]) -> Vec<String> {
+        statements
+            .iter()
+            .map(|statement| statement.text.clone())
+            .collect()
+    }
+
+    #[test]
+    fn current_statement_reports_its_buffer_range() {
+        let cursor = THREE_STATEMENTS.find("SELECT 2").unwrap() + 3;
+        let statements = statements_to_run(THREE_STATEMENTS, None, cursor, RunMode::Current, true);
+        let start = THREE_STATEMENTS.find("SELECT 2").unwrap();
+        assert_eq!(
+            statements[0].buffer_range,
+            Some(start..start + "SELECT 2".len())
+        );
+    }
+
+    #[test]
+    fn script_statements_report_their_own_ranges() {
+        let statements = statements_to_run(THREE_STATEMENTS, None, 0, RunMode::Script, true);
+        for statement in &statements {
+            let range = statement.buffer_range.clone().unwrap();
+            assert_eq!(&THREE_STATEMENTS[range], statement.text);
+        }
+    }
+
+    #[test]
+    fn selection_ranges_are_offset_by_the_selection_start() {
+        let start = THREE_STATEMENTS.find("SELECT 2").unwrap();
+        let end = THREE_STATEMENTS.len();
+        let statements = statements_to_run(
+            THREE_STATEMENTS,
+            Some(start..end),
+            start,
+            RunMode::Current,
+            true,
+        );
+        let ranges: Vec<_> = statements
+            .iter()
+            .map(|statement| statement.buffer_range.clone())
+            .collect();
+        assert_eq!(
+            ranges,
+            vec![
+                Some(start..start + "SELECT 2".len()),
+                Some(end - "SELECT 3;".len()..end - 1),
+            ]
+        );
+    }
+
+    #[test]
+    fn altered_non_sql_selection_has_no_buffer_range() {
+        let source = "cur.execute(\"\"\"SELECT id FROM users;\"\"\")";
+        let start = source.find("\"\"\"").unwrap();
+        let end = source.rfind("\"\"\"").unwrap() + 3;
+        let statements =
+            statements_to_run(source, Some(start..end), start, RunMode::Current, false);
+        assert_eq!(statements.len(), 1);
+        assert_eq!(statements[0].buffer_range, None);
+    }
+
     #[test]
     fn current_mode_picks_statement_under_cursor() {
         let cursor = THREE_STATEMENTS.find("SELECT 2").unwrap() + 3;
         let statements = statements_to_run(THREE_STATEMENTS, None, cursor, RunMode::Current, true);
-        assert_eq!(statements, vec!["SELECT 2".to_string()]);
+        assert_eq!(texts(&statements), vec!["SELECT 2".to_string()]);
     }
 
     #[test]
@@ -5355,7 +5451,7 @@ mod tests {
             true,
         );
         assert_eq!(
-            statements,
+            texts(&statements),
             vec!["SELECT 1".to_string(), "SELECT 2".to_string()]
         );
     }
@@ -5364,7 +5460,7 @@ mod tests {
     fn script_mode_without_selection_runs_whole_buffer() {
         let statements = statements_to_run(THREE_STATEMENTS, None, 0, RunMode::Script, true);
         assert_eq!(statements.len(), 3);
-        assert_eq!(statements[2], "SELECT 3");
+        assert_eq!(statements[2].text, "SELECT 3");
     }
 
     #[test]
@@ -5377,7 +5473,7 @@ mod tests {
             RunMode::Script,
             true,
         );
-        assert_eq!(statements, vec!["SELECT 3".to_string()]);
+        assert_eq!(texts(&statements), vec!["SELECT 3".to_string()]);
     }
 
     #[test]
@@ -5387,14 +5483,14 @@ mod tests {
         let end = source.rfind("\"\"\"").unwrap() + 3;
         let statements =
             statements_to_run(source, Some(start..end), start, RunMode::Current, false);
-        assert_eq!(statements, vec!["SELECT id FROM users".to_string()]);
+        assert_eq!(texts(&statements), vec!["SELECT id FROM users".to_string()]);
     }
 
     #[test]
     fn sql_buffer_with_escaped_newline_stays_byte_identical() {
         let source = "SELECT 'a\\nb';";
         let statements = statements_to_run(source, None, 0, RunMode::Script, true);
-        assert_eq!(statements, vec!["SELECT 'a\\nb'".to_string()]);
+        assert_eq!(texts(&statements), vec!["SELECT 'a\\nb'".to_string()]);
     }
 
     #[test]
@@ -5421,7 +5517,7 @@ mod tests {
             RunMode::Current,
             true,
         );
-        assert_eq!(statements, vec!["SELECT 3".to_string()]);
+        assert_eq!(texts(&statements), vec!["SELECT 3".to_string()]);
     }
 
     #[test]
