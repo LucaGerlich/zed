@@ -10,7 +10,7 @@ PgBlade is a fork of [Zed](https://zed.dev) that adds a comprehensive PostgreSQL
 - Save, edit, delete connection profiles with right-click context menu
 - SSH tunnel support (agent and key file authentication)
 - SSL mode configuration (Disable / Prefer / Require)
-- Passwords stored locally (base64 encoded in SQLite, keychain fallback)
+- Passwords stored in the OS keychain (legacy SQLite copies are migrated and cleared)
 - Test connection before saving
 - Auto-detect DATABASE_URL from project `.env` files
 - Connection health ping (SELECT 1 every 30s, auto-disconnect on failure)
@@ -213,14 +213,13 @@ PgBlade adds 4 crates to Zed's 220+ crate workspace:
 | `database_panel` | Zed panels (ConnectionPanel, ResultPanel, DatabaseStatusItem), 102 workspace actions, SQL completion provider |
 | `pgblade-core` | Domain types, SQLite storage (connections, history, bookmarks), SQL classifier, schema types, SSH tunnel |
 | `pgblade-postgres` | Async PostgreSQL driver (tokio-postgres), schema introspection, error mapping, row type conversion |
-| `pgblade-security` | macOS Keychain credential storage (keyring crate) |
 
 ### Key Design Decisions
 - **Zed's Table component** for result grid (virtualized, column resize, built-in scrolling)
 - **CompletionProvider trait** for inline auto-completion (merges with LSP, not a separate picker)
-- **SQLite-first password storage** with keychain as fallback (Zed fork binary lacks keychain entitlements)
+- **OS keychain password storage** through Zed's credentials provider; new passwords are never written to the connection database
 - **System SSH binary** for tunnels (leverages user's ~/.ssh/config, no Rust SSH library needed)
-- **base64 password encoding** in SQLite (obfuscation, same level as DBeaver default)
+- **Legacy base64 password column** is only read to migrate older connections into the keychain, then cleared
 - **Async tokio runtime** in ConnectionPanel for non-blocking query execution
 - **EventEmitter pattern** for schema refresh after DDL queries
 - **WeakEntity references** for cross-panel communication (ConnectionPanel <-> ResultPanel)
@@ -228,7 +227,7 @@ PgBlade adds 4 crates to Zed's 220+ crate workspace:
 ## License
 
 PgBlade is a fork of Zed. The fork inherits Zed's GPL-3.0-or-later license.
-The pgblade-core, pgblade-postgres, and pgblade-security crates are Apache-2.0 licensed.
+The pgblade-core and pgblade-postgres crates are Apache-2.0 licensed.
 
 ## Comparison with DBeaver
 
