@@ -1,5 +1,6 @@
 use std::net::TcpListener;
 use std::process::{Child, Command, Stdio};
+use std::sync::mpsc;
 use std::time::Duration;
 
 use crate::connection::{SshAuth, SshConfig};
@@ -96,16 +97,40 @@ impl Drop for SshTunnel {
         if let Err(error) = child.kill() {
             tracing::warn!("failed to stop SSH tunnel process: {error}");
         }
-        let reaper = std::thread::Builder::new()
-            .name("ssh-tunnel-reaper".to_string())
-            .spawn(move || {
-                if let Err(error) = child.wait() {
-                    tracing::warn!("failed to reap SSH tunnel process: {error}");
-                }
-            });
-        if let Err(error) = reaper {
+        reap_in_background(child);
+    }
+}
+
+/// Waits for an already-killed child on a detached thread. The child is handed over only
+/// after the thread exists, so if the thread cannot start, this thread still owns the child
+/// and waits for it directly. SIGKILL has been sent, so that wait is prompt.
+fn reap_in_background(child: Child) {
+    let (sender, receiver) = mpsc::channel::<Child>();
+    let spawned = std::thread::Builder::new()
+        .name("ssh-tunnel-reaper".to_string())
+        .spawn(move || {
+            let Ok(child) = receiver.recv() else {
+                return;
+            };
+            wait_for_child(child);
+        });
+
+    let child = match spawned {
+        Ok(_) => match sender.send(child) {
+            Ok(()) => return,
+            Err(mpsc::SendError(child)) => child,
+        },
+        Err(error) => {
             tracing::warn!("failed to start SSH tunnel reaper thread: {error}");
+            child
         }
+    };
+    wait_for_child(child);
+}
+
+fn wait_for_child(mut child: Child) {
+    if let Err(error) = child.wait() {
+        tracing::warn!("failed to reap SSH tunnel process: {error}");
     }
 }
 
@@ -154,20 +179,39 @@ fn wait_for_port(port: u16, timeout: Duration) -> Result<(), SshTunnelError> {
 
 #[cfg(test)]
 mod tests {
-    use std::process::Command;
+    use std::process::{Command, Stdio};
+    use std::thread;
     use std::time::{Duration, Instant};
 
     use super::SshTunnel;
 
+    /// `kill -0` succeeds for zombies too, so this returns false only once the child is reaped.
+    #[allow(clippy::disallowed_methods)]
+    fn process_exists(pid: u32) -> bool {
+        Command::new("kill")
+            .arg("-0")
+            .arg(pid.to_string())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|status| status.success())
+    }
+
     #[test]
     #[allow(clippy::disallowed_methods)]
-    fn dropping_tunnel_does_not_wait_for_its_process() {
+    fn dropping_tunnel_kills_and_reaps_its_process_without_blocking() {
         let child = Command::new("sleep").arg("5").spawn().unwrap();
+        let pid = child.id();
         let tunnel = SshTunnel::from_child(child, 0);
 
         let started = Instant::now();
         drop(tunnel);
-
         assert!(started.elapsed() < Duration::from_secs(1));
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while process_exists(pid) && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(20));
+        }
+        assert!(!process_exists(pid));
     }
 }

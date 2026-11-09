@@ -243,11 +243,13 @@ fn decode_legacy_row(
     };
     let uuid = uuid::Uuid::parse_str(id_text)
         .map_err(|error| format!("connection id is not a UUID: {error}"))?;
+    // Decoder errors can echo the offending input (base64 names the bad symbol), so
+    // these messages stay fixed to keep password material out of the logs.
     let bytes = base64::engine::general_purpose::STANDARD
         .decode(encoded_text)
-        .map_err(|error| format!("stored password is not base64: {error}"))?;
-    let password = String::from_utf8(bytes)
-        .map_err(|error| format!("stored password is not UTF-8: {error}"))?;
+        .map_err(|_| "stored password is not base64".to_string())?;
+    let password =
+        String::from_utf8(bytes).map_err(|_| "stored password is not UTF-8".to_string())?;
     Ok(LegacyPassword {
         id: crate::connection::ConnectionId(uuid),
         password,
@@ -373,6 +375,19 @@ mod tests {
             .unwrap();
 
         assert!(storage.load_legacy_passwords().unwrap().is_empty());
+    }
+
+    #[test]
+    fn legacy_decode_errors_do_not_echo_password_bytes() {
+        use rusqlite::types::Value;
+
+        let id = Value::Text(ConnectionId::new().0.to_string());
+        let reason = super::decode_legacy_row(&id, &Value::Text("s3cret!".to_string()))
+            .err()
+            .unwrap();
+
+        assert_eq!(reason, "stored password is not base64");
+        assert!(!reason.contains('!'));
     }
 
     #[test]
