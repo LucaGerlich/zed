@@ -367,6 +367,9 @@ pub struct ConnectionPanel {
     health_check_task: Option<Task<()>>,
     // SQL completion provider shared with editors for inline completions
     sql_completion_provider: Rc<SqlCompletionProvider>,
+    // Connections whose keychain password was written by the user this session;
+    // startup migration must not overwrite them with legacy values
+    user_written_connection_ids: HashSet<pgblade_core::connection::ConnectionId>,
 }
 
 impl ConnectionPanel {
@@ -490,6 +493,7 @@ impl ConnectionPanel {
             connected_at: None,
             health_check_task: None,
             sql_completion_provider,
+            user_written_connection_ids: HashSet::new(),
         }
     }
 
@@ -623,6 +627,11 @@ impl ConnectionPanel {
                 .await;
             this.update(cx, |panel, cx| match written {
                 Ok(()) => {
+                    panel.user_written_connection_ids.insert(profile.id);
+                    // The keychain now holds the authoritative password; drop the stale legacy copy.
+                    if let Err(error) = panel.storage.clear_legacy_password(&profile.id) {
+                        tracing::error!("failed to clear legacy password: {error}");
+                    }
                     panel.show_form = false;
                     panel.connect(profile, password, cx);
                 }
@@ -648,8 +657,17 @@ impl ConnectionPanel {
         let provider = zed_credentials_provider::global(cx);
         cx.spawn(async move |this, cx| {
             for migration in migrations {
+                let Ok(user_written) = this.update(cx, |panel, _| {
+                    panel.user_written_connection_ids.contains(&migration.id)
+                }) else {
+                    break;
+                };
+                if user_written {
+                    continue;
+                }
+                // Create-only write: if a credential already exists it is newer than this legacy copy.
                 let written = provider
-                    .write_credentials(
+                    .write_credentials_if_not_exists(
                         &migration.credentials_url,
                         &migration.username,
                         migration.password.as_bytes(),

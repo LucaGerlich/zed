@@ -249,12 +249,56 @@ mod tests {
         }
     }
 
+    fn set_legacy_password(storage: &StorageManager, profile: &ConnectionProfile, password: &str) {
+        let encoded = base64::engine::general_purpose::STANDARD.encode(password);
+        storage
+            .connection()
+            .execute(
+                "UPDATE connections SET password = ?1 WHERE id = ?2",
+                rusqlite::params![encoded, profile.id.0.to_string()],
+            )
+            .unwrap();
+    }
+
     #[test]
-    fn saving_a_connection_never_writes_the_legacy_password_column() {
+    fn re_saving_a_connection_preserves_its_legacy_password() {
+        let storage = StorageManager::in_memory().unwrap();
+        let mut profile = test_profile();
+        storage.save_connection(&profile).unwrap();
+        set_legacy_password(&storage, &profile, "s3cret");
+
+        profile.port = 6432;
+        storage.save_connection(&profile).unwrap();
+
+        let legacy = storage.load_legacy_passwords().unwrap();
+        assert_eq!(legacy.len(), 1);
+        assert_eq!(legacy[0].password, "s3cret");
+        let loaded = storage.load_connections().unwrap();
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(loaded[0].port, 6432);
+    }
+
+    #[test]
+    fn new_connection_starts_without_a_legacy_password() {
         let storage = StorageManager::in_memory().unwrap();
         storage.save_connection(&test_profile()).unwrap();
 
         assert!(storage.load_legacy_passwords().unwrap().is_empty());
+    }
+
+    #[test]
+    fn user_write_path_clears_the_legacy_password_while_keeping_the_profile() {
+        let storage = StorageManager::in_memory().unwrap();
+        let profile = test_profile();
+        storage.save_connection(&profile).unwrap();
+        set_legacy_password(&storage, &profile, "stale");
+
+        // Mirrors the form-save path: the keychain write succeeded, so the legacy copy goes.
+        storage.clear_legacy_password(&profile.id).unwrap();
+        storage.save_connection(&profile).unwrap();
+
+        assert!(storage.load_legacy_passwords().unwrap().is_empty());
+        assert_eq!(storage.load_connections().unwrap().len(), 1);
     }
 
     #[test]

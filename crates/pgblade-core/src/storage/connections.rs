@@ -36,14 +36,27 @@ impl StorageManager {
         }
     }
 
-    /// Persists a connection profile, replacing any existing entry with the same ID.
+    /// Persists a connection profile, updating any existing entry with the same ID.
+    /// Never touches the legacy `password` column or `created_at`.
     pub fn save_connection(&self, profile: &ConnectionProfile) -> Result<(), StorageError> {
         let now = chrono::Utc::now().to_rfc3339();
         let ssh_json = serde_json::to_string(&profile.ssh).unwrap_or_else(|_| "{}".to_string());
         self.conn.execute(
-            "INSERT OR REPLACE INTO connections
+            "INSERT INTO connections
                 (id, name, host, port, database_name, username, environment, ssl_mode, ssl_root_cert, read_only_default, ssh_config, created_at, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
+             ON CONFLICT(id) DO UPDATE SET
+                name = excluded.name,
+                host = excluded.host,
+                port = excluded.port,
+                database_name = excluded.database_name,
+                username = excluded.username,
+                environment = excluded.environment,
+                ssl_mode = excluded.ssl_mode,
+                ssl_root_cert = excluded.ssl_root_cert,
+                read_only_default = excluded.read_only_default,
+                ssh_config = excluded.ssh_config,
+                updated_at = excluded.updated_at",
             params![
                 profile.id.0.to_string(),
                 profile.name,
