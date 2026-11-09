@@ -129,6 +129,31 @@ pub fn is_unbounded_write(sql: &str) -> bool {
     }
 }
 
+/// Whether any statement in `sql` is a TRUNCATE, including one run by `EXPLAIN ANALYZE`.
+/// Text that does not parse counts when its first word is TRUNCATE.
+pub fn is_truncate(sql: &str) -> bool {
+    let dialect = PostgreSqlDialect {};
+    match Parser::parse_sql(&dialect, sql) {
+        Ok(statements) => statements.iter().any(statement_is_truncate),
+        Err(_) => leading_words(sql, 1)
+            .first()
+            .is_some_and(|word| word == "TRUNCATE"),
+    }
+}
+
+fn statement_is_truncate(statement: &Statement) -> bool {
+    match statement {
+        Statement::Truncate { .. } => true,
+        Statement::Explain {
+            analyze,
+            options,
+            statement,
+            ..
+        } if explain_executes_statement(*analyze, options) => statement_is_truncate(statement),
+        _ => false,
+    }
+}
+
 fn statement_is_unbounded_write(statement: &Statement) -> bool {
     match statement {
         Statement::Update { selection, .. } => selection.is_none(),

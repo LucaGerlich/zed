@@ -1,7 +1,8 @@
-use crate::classifier::{classify_sql, is_unbounded_write};
+use crate::classifier::{classify_sql, is_truncate, is_unbounded_write};
 use crate::connection::Environment;
 use crate::query::QueryClassification;
 
+const TRUNCATE_REASON: &str = "TRUNCATE removes every row";
 const UNBOUNDED_WRITE_REASON: &str = "UPDATE/DELETE without WHERE affects every row";
 const PRODUCTION_WRITE_REASON: &str = "Writing to a production database";
 const NON_SQL_MULTI_STATEMENT_REASON: &str =
@@ -16,12 +17,25 @@ pub struct ConfirmationRequest {
 
 /// Returns the confirmation a batch needs, listing only the statements that triggered it.
 ///
-/// Unbounded UPDATE/DELETE always needs confirmation. On production, anything that is not
-/// a read or transaction control (including unparseable text) needs confirmation too.
+/// TRUNCATE always needs confirmation, on every environment. Unbounded UPDATE/DELETE always
+/// needs confirmation. On production, anything that is not a read or transaction control
+/// (including unparseable text) needs confirmation too.
 pub fn confirmation_needed(
     statements: &[String],
     environment: Environment,
 ) -> Option<ConfirmationRequest> {
+    let truncates: Vec<String> = statements
+        .iter()
+        .filter(|statement| is_truncate(statement))
+        .cloned()
+        .collect();
+    if !truncates.is_empty() {
+        return Some(ConfirmationRequest {
+            reason: TRUNCATE_REASON.to_string(),
+            statements: truncates,
+        });
+    }
+
     let unbounded: Vec<String> = statements
         .iter()
         .filter(|statement| is_unbounded_write(statement))
@@ -426,5 +440,86 @@ mod tests {
             ),
             None
         );
+    }
+
+    #[test]
+    fn development_truncate_needs_confirmation() {
+        let request = confirmation_needed(
+            &statements(&["TRUNCATE public.users"]),
+            Environment::Development,
+        )
+        .expect("truncate needs confirmation");
+        assert_eq!(request.reason, TRUNCATE_REASON);
+        assert_eq!(request.statements, statements(&["TRUNCATE public.users"]));
+    }
+
+    #[test]
+    fn development_truncate_with_cascade_needs_confirmation() {
+        let request = confirmation_needed(
+            &statements(&["TRUNCATE a, b CASCADE"]),
+            Environment::Development,
+        )
+        .expect("truncate cascade needs confirmation");
+        assert_eq!(request.reason, TRUNCATE_REASON);
+    }
+
+    #[test]
+    fn truncate_needs_confirmation_on_every_environment() {
+        for environment in [
+            Environment::Development,
+            Environment::Staging,
+            Environment::Production,
+        ] {
+            assert!(
+                confirmation_needed(&statements(&["TRUNCATE t"]), environment).is_some(),
+                "truncate must be confirmed on {environment:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn explain_analyze_truncate_needs_confirmation() {
+        assert_eq!(
+            confirmation_needed(
+                &statements(&["EXPLAIN ANALYZE TRUNCATE t"]),
+                Environment::Development
+            )
+            .map(|request| request.reason),
+            Some(TRUNCATE_REASON.to_string())
+        );
+    }
+
+    #[test]
+    fn truncate_is_listed_alone_among_other_statements() {
+        let request = confirmation_needed(
+            &statements(&["SELECT 1", "TRUNCATE t", "DELETE FROM u WHERE id = 1"]),
+            Environment::Development,
+        )
+        .expect("truncate needs confirmation");
+        assert_eq!(request.reason, TRUNCATE_REASON);
+        assert_eq!(request.statements, statements(&["TRUNCATE t"]));
+    }
+
+    #[test]
+    fn truncate_takes_precedence_over_unbounded_write_reason() {
+        let request = confirmation_needed(
+            &statements(&["DELETE FROM t", "TRUNCATE t"]),
+            Environment::Development,
+        )
+        .expect("batch needs confirmation");
+        assert_eq!(request.reason, TRUNCATE_REASON);
+        assert_eq!(request.statements, statements(&["TRUNCATE t"]));
+    }
+
+    #[test]
+    fn truncate_is_combined_with_non_sql_multi_statement_reason() {
+        let request = run_confirmation(
+            &statements(&["TRUNCATE t", "SELECT 1"]),
+            Environment::Development,
+            true,
+        )
+        .expect("non-sql batch needs confirmation");
+        assert!(request.reason.starts_with(NON_SQL_MULTI_STATEMENT_REASON));
+        assert!(request.reason.ends_with(TRUNCATE_REASON));
     }
 }
