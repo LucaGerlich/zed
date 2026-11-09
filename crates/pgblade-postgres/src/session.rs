@@ -6,6 +6,7 @@ use async_trait::async_trait;
 use futures::StreamExt;
 use tokio::runtime::Runtime;
 use tokio::sync::Mutex;
+use tokio_postgres::error::SqlState;
 use tokio_postgres::types::ToSql;
 use tokio_postgres::{CancelToken, Client, NoTls, Statement};
 
@@ -24,6 +25,10 @@ const CURSOR_NAME: &str = "pgblade_cursor";
 const APPLY_SAVEPOINT_OPEN: &str = "SAVEPOINT pgblade_apply";
 const APPLY_SAVEPOINT_ROLLBACK: &str = "ROLLBACK TO SAVEPOINT pgblade_apply";
 const APPLY_SAVEPOINT_RELEASE: &str = "RELEASE SAVEPOINT pgblade_apply";
+/// COMMIT on a failed transaction succeeds at the protocol level and ends it as a ROLLBACK,
+/// so the caller must be told that nothing was committed.
+const FAILED_TRANSACTION_ROLLED_BACK: &str =
+    "The transaction had failed and was rolled back \u{2014} nothing was committed";
 
 type NoParams = Vec<&'static (dyn ToSql + Sync)>;
 
@@ -130,6 +135,14 @@ impl UserConnection {
         let mut state = self.user_state.lock().await;
         self.close_cursor_locked(&mut state, false).await?;
 
+        if self.in_transaction.load(Ordering::SeqCst)
+            && matches!(leading_keyword(sql).as_deref(), Some("COMMIT" | "END"))
+            && self.transaction_failed_on_server().await?
+        {
+            self.roll_back_failed_transaction().await;
+            return Err(failed_transaction_error());
+        }
+
         if is_cursor_eligible(sql) {
             return self.execute_cursor(&mut state, sql, page_size).await;
         }
@@ -152,6 +165,25 @@ impl UserConnection {
             && matches!(effect, TransactionEffect::None)
     }
 
+    /// Asks the server whether the open transaction is aborted by an earlier error. Any
+    /// statement is refused in that state with SQLSTATE 25P02.
+    async fn transaction_failed_on_server(&self) -> Result<bool, QueryError> {
+        match self.user.simple_query("SELECT 1").await {
+            Ok(_) => Ok(false),
+            Err(error) if error.code() == Some(&SqlState::IN_FAILED_SQL_TRANSACTION) => Ok(true),
+            Err(error) => Err(map_query_error(error)),
+        }
+    }
+
+    /// Ends a transaction the server has already aborted. Its ROLLBACK is best effort: the
+    /// caller reports the failure the user needs to see.
+    async fn roll_back_failed_transaction(&self) {
+        match self.batch("ROLLBACK").await {
+            Ok(()) => self.in_transaction.store(false, Ordering::SeqCst),
+            Err(error) => tracing::warn!(%error, "failed to roll back an aborted transaction"),
+        }
+    }
+
     async fn open_user_transaction(&self) -> Result<(), QueryError> {
         self.batch("BEGIN").await?;
         self.in_transaction.store(true, Ordering::SeqCst);
@@ -165,6 +197,10 @@ impl UserConnection {
         self.close_cursor_locked(&mut state, true).await?;
         if !self.in_transaction.load(Ordering::SeqCst) {
             return Ok(());
+        }
+        if verb == "COMMIT" && self.transaction_failed_on_server().await? {
+            self.roll_back_failed_transaction().await;
+            return Err(failed_transaction_error());
         }
         match self.batch(verb).await {
             Ok(()) => {
@@ -713,6 +749,12 @@ impl DatabaseSession for PostgresSession {
 
     async fn load_schema_tree(&self) -> Result<pgblade_core::schema::SchemaTree, QueryError> {
         crate::introspection::fetch_schema_tree(&self.metadata).await
+    }
+}
+
+fn failed_transaction_error() -> QueryError {
+    QueryError::Other {
+        message: FAILED_TRANSACTION_ROLLED_BACK.to_string(),
     }
 }
 

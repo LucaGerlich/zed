@@ -2373,3 +2373,58 @@ fn manual_mode_apply_changes_uses_savepoint_and_keeps_transaction_open() {
     runtime.block_on(session.rollback()).unwrap();
     assert_eq!(count_rows(&runtime, &table), 0);
 }
+
+#[test]
+fn commit_of_a_failed_transaction_reports_rollback_and_persists_nothing() {
+    let runtime = test_runtime();
+    if !require_test_db(&runtime) {
+        return;
+    }
+    let session = manual_session(&runtime);
+    let table = unique_table("t_manual_failed_commit");
+    let _scratch = ScratchTable {
+        runtime: runtime.clone(),
+        name: table.clone(),
+    };
+    create_scratch_table(&runtime, &table);
+    runtime.block_on(async {
+        session
+            .execute_user(&format!("INSERT INTO {table} VALUES (9)"), 500)
+            .await
+            .unwrap();
+        assert!(session.execute_user("SELECT 1/0", 500).await.is_err());
+    });
+
+    let result = runtime.block_on(session.commit());
+    assert!(
+        result.is_err(),
+        "commit of a failed transaction must not report success"
+    );
+    assert!(!session.in_transaction());
+    assert_eq!(count_rows(&runtime, &table), 0);
+}
+
+#[test]
+fn typed_commit_of_a_failed_transaction_reports_rollback_and_persists_nothing() {
+    let runtime = test_runtime();
+    if !require_test_db(&runtime) {
+        return;
+    }
+    let session = manual_session(&runtime);
+    let table = unique_table("t_manual_failed_typed_commit");
+    let _scratch = ScratchTable {
+        runtime: runtime.clone(),
+        name: table.clone(),
+    };
+    create_scratch_table(&runtime, &table);
+    runtime.block_on(async {
+        session
+            .execute_user(&format!("INSERT INTO {table} VALUES (9)"), 500)
+            .await
+            .unwrap();
+        assert!(session.execute_user("SELECT 1/0", 500).await.is_err());
+        assert!(session.execute_user("COMMIT", 500).await.is_err());
+        assert!(!session.in_transaction());
+    });
+    assert_eq!(count_rows(&runtime, &table), 0);
+}
