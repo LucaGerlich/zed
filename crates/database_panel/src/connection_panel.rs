@@ -32,7 +32,7 @@ use crate::connection_form::{
     FormPrefill, SaveIdentity, TargetFields, parse_connection_url, parse_port, password_for_test,
     resolve_save_identity, ssl_mode_uses_root_cert, stored_root_cert, validate_target,
 };
-use crate::connection_picker::ConnectionChoice;
+use crate::connection_picker::{ConnectionChoice, environment_color};
 use crate::connection_registry::ConnectionRegistry;
 use crate::derived_connection::{
     FileBindingWrite, LateConnect, OpenConnection, connections_to_close, derive_profile,
@@ -4321,14 +4321,6 @@ impl ConnectionPanel {
         list
     }
 
-    fn environment_color(environment: Environment) -> Rgba {
-        match environment {
-            Environment::Production => rgb(0xf14c4c),
-            Environment::Staging => rgb(0xccaa00),
-            _ => rgb(0x4ec94e),
-        }
-    }
-
     fn environment_label(environment: Environment) -> &'static str {
         match environment {
             Environment::Production => "PROD",
@@ -4353,9 +4345,9 @@ impl ConnectionPanel {
         };
         let connected = self.connections.get(connection_id).is_some();
         let expanded = self.is_expanded(&NodeKey::Connection(connection_id));
-        let env_color = Self::environment_color(profile.environment);
+        let env_color = environment_color(profile.environment).color(cx);
         let host_info = format!("{}:{} / {}", profile.host, profile.port, profile.database);
-        let badge_bg: Hsla = env_color.into();
+        let badge_bg = env_color;
         let faded_bg = Hsla {
             a: 0.15,
             ..badge_bg
@@ -4565,7 +4557,7 @@ impl ConnectionPanel {
                     .w(px(8.))
                     .h(px(8.))
                     .rounded_full()
-                    .bg(rgb(0xf14c4c))
+                    .bg(cx.theme().status().error)
                     .flex_shrink_0(),
             )
             .end_slot_on_hover(
