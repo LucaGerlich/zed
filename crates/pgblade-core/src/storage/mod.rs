@@ -183,20 +183,23 @@ impl StorageManager {
             .prepare("SELECT id, password FROM connections WHERE password <> ''")?;
         let rows = statement
             .query_map([], |row| {
-                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+                Ok((
+                    row.get::<_, rusqlite::types::Value>(0)?,
+                    row.get::<_, rusqlite::types::Value>(1)?,
+                ))
             })?
             .collect::<Result<Vec<_>, _>>()?;
 
-        Ok(rows
-            .into_iter()
-            .filter_map(|(id_text, encoded)| {
-                let legacy = decode_legacy_row(&id_text, &encoded);
-                if legacy.is_none() {
-                    tracing::warn!(connection_id = %id_text, "skipping undecodable legacy password");
+        let mut legacy = Vec::new();
+        for (id, encoded) in &rows {
+            match decode_legacy_row(id, encoded) {
+                Ok(entry) => legacy.push(entry),
+                Err(reason) => {
+                    tracing::warn!(reason = %reason, "skipping undecodable legacy password");
                 }
-                legacy
-            })
-            .collect())
+            }
+        }
+        Ok(legacy)
     }
 
     /// Empties the legacy password column for a connection once its password
@@ -220,14 +223,27 @@ pub struct LegacyPassword {
     pub password: String,
 }
 
-fn decode_legacy_row(id_text: &str, encoded: &str) -> Option<LegacyPassword> {
+fn decode_legacy_row(
+    id: &rusqlite::types::Value,
+    encoded: &rusqlite::types::Value,
+) -> Result<LegacyPassword, String> {
     use base64::Engine;
-    let uuid = uuid::Uuid::parse_str(id_text).ok()?;
+    use rusqlite::types::Value;
+
+    let Value::Text(id_text) = id else {
+        return Err("connection id is not text".to_string());
+    };
+    let Value::Text(encoded_text) = encoded else {
+        return Err("stored password is not text".to_string());
+    };
+    let uuid = uuid::Uuid::parse_str(id_text)
+        .map_err(|error| format!("connection id is not a UUID: {error}"))?;
     let bytes = base64::engine::general_purpose::STANDARD
-        .decode(encoded)
-        .ok()?;
-    let password = String::from_utf8(bytes).ok()?;
-    Some(LegacyPassword {
+        .decode(encoded_text)
+        .map_err(|error| format!("stored password is not base64: {error}"))?;
+    let password = String::from_utf8(bytes)
+        .map_err(|error| format!("stored password is not UTF-8: {error}"))?;
+    Ok(LegacyPassword {
         id: crate::connection::ConnectionId(uuid),
         password,
     })

@@ -1474,7 +1474,7 @@ impl ConnectionPanel {
         let Some(row) = self.unreadable_connections.get(index).cloned() else {
             return;
         };
-        if let Err(error) = self.storage.delete_stored_connection(&row.stored_id) {
+        if let Err(error) = self.storage.delete_connection_row(row.rowid) {
             self.report_error(
                 format!("Could not delete connection '{}': {error}", row.name),
                 cx,

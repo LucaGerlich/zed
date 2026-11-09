@@ -1,4 +1,5 @@
 use rusqlite::params;
+use rusqlite::types::Value;
 
 use crate::connection::{ConnectionId, ConnectionProfile, Environment, SshConfig, SslMode};
 
@@ -71,45 +72,43 @@ impl StorageManager {
         Ok(())
     }
 
-    /// Loads every saved connection ordered by name. A row that cannot be read is
-    /// returned in `unreadable` instead of failing the load, so one bad row never
-    /// hides the others. A profile is never returned without its SSH configuration.
+    /// Loads every saved connection ordered by name. Each row is validated on its own:
+    /// a row that cannot be read goes into `unreadable` and never fails the load.
     pub fn load_connections(&self) -> Result<LoadedConnections, StorageError> {
         let mut stmt = self.conn.prepare(
-            "SELECT id, name, host, port, database_name, username, environment, ssl_mode, read_only_default, ssh_config, ssl_root_cert
+            "SELECT rowid, id, name, host, port, database_name, username, environment, ssl_mode, read_only_default, ssh_config, ssl_root_cert
              FROM connections
              ORDER BY name",
         )?;
 
         let rows = stmt
             .query_map([], |row| {
-                Ok(StoredConnectionRow {
-                    id: row.get(0)?,
-                    name: row.get(1)?,
-                    host: row.get(2)?,
-                    port: row.get(3)?,
-                    database: row.get(4)?,
-                    username: row.get(5)?,
-                    environment: row.get(6)?,
-                    ssl_mode: row.get(7)?,
-                    read_only_default: row.get(8)?,
-                    ssh_config: row.get(9)?,
-                    ssl_root_cert: row.get(10)?,
+                Ok(RawConnectionRow {
+                    rowid: row.get(0)?,
+                    id: row.get(1)?,
+                    name: row.get(2)?,
+                    host: row.get(3)?,
+                    port: row.get(4)?,
+                    database: row.get(5)?,
+                    username: row.get(6)?,
+                    environment: row.get(7)?,
+                    ssl_mode: row.get(8)?,
+                    read_only_default: row.get(9)?,
+                    ssh_config: row.get(10)?,
+                    ssl_root_cert: row.get(11)?,
                 })
             })?
             .collect::<Result<Vec<_>, _>>()?;
 
         let mut loaded = LoadedConnections::default();
-        for row in rows {
-            let stored_id = row.id.clone();
-            let name = row.name.clone();
-            match row.into_profile() {
+        for row in &rows {
+            match row.profile() {
                 Ok(profile) => loaded.profiles.push(profile),
-                Err(error) => loaded.unreadable.push(UnreadableConnection {
-                    id: parse_connection_id(&stored_id).ok(),
-                    stored_id,
-                    name,
-                    reason: error.to_string(),
+                Err(reason) => loaded.unreadable.push(UnreadableConnection {
+                    rowid: row.rowid,
+                    id: connection_id_from(&row.id).ok(),
+                    name: display_name(&row.name),
+                    reason,
                 }),
             }
         }
@@ -118,14 +117,24 @@ impl StorageManager {
 
     /// Deletes a connection profile by its ID.
     pub fn delete_connection(&self, id: &ConnectionId) -> Result<(), StorageError> {
-        self.delete_stored_connection(&id.0.to_string())
+        let affected = self.conn.execute(
+            "DELETE FROM connections WHERE id = ?1",
+            params![id.0.to_string()],
+        )?;
+
+        if affected == 0 {
+            return Err(StorageError::NotFound);
+        }
+
+        Ok(())
     }
 
-    /// Deletes the row with the given stored id, including rows that cannot be read.
-    pub fn delete_stored_connection(&self, stored_id: &str) -> Result<(), StorageError> {
+    /// Deletes a row by rowid. Used for rows that cannot be loaded, including rows
+    /// whose id is NULL.
+    pub fn delete_connection_row(&self, rowid: i64) -> Result<(), StorageError> {
         let affected = self
             .conn
-            .execute("DELETE FROM connections WHERE id = ?1", params![stored_id])?;
+            .execute("DELETE FROM connections WHERE rowid = ?1", params![rowid])?;
 
         if affected == 0 {
             return Err(StorageError::NotFound);
@@ -142,47 +151,47 @@ pub struct LoadedConnections {
     pub unreadable: Vec<UnreadableConnection>,
 }
 
-/// A saved row that cannot be turned into a profile. `stored_id` is the raw
-/// key used to delete it; `id` is set only when that key is a valid UUID.
+/// A saved row that cannot be turned into a profile. `rowid` is the key used to
+/// delete it; `id` is set only when the stored id is a valid UUID.
 #[derive(Debug, Clone)]
 pub struct UnreadableConnection {
-    pub stored_id: String,
+    pub rowid: i64,
     pub id: Option<ConnectionId>,
     pub name: String,
     pub reason: String,
 }
 
-/// One `connections` row before its text columns are parsed.
-struct StoredConnectionRow {
-    id: String,
-    name: String,
-    host: String,
-    port: i64,
-    database: String,
-    username: String,
-    environment: String,
-    ssl_mode: String,
-    read_only_default: i64,
-    ssh_config: String,
-    ssl_root_cert: Option<String>,
+/// One `connections` row with every column kept as stored, so a bad value in one
+/// column cannot fail the whole query.
+struct RawConnectionRow {
+    rowid: i64,
+    id: Value,
+    name: Value,
+    host: Value,
+    port: Value,
+    database: Value,
+    username: Value,
+    environment: Value,
+    ssl_mode: Value,
+    read_only_default: Value,
+    ssh_config: Value,
+    ssl_root_cert: Value,
 }
 
-impl StoredConnectionRow {
-    fn into_profile(self) -> Result<ConnectionProfile, StorageError> {
-        let id = parse_connection_id(&self.id)?;
-        let ssh = parse_ssh_config(&self.ssh_config, id)?;
+impl RawConnectionRow {
+    fn profile(&self) -> Result<ConnectionProfile, String> {
         Ok(ConnectionProfile {
-            id,
-            name: self.name,
-            host: self.host,
-            port: self.port as u16,
-            database: self.database,
-            username: self.username,
+            id: connection_id_from(&self.id)?,
+            name: required_text(&self.name, "name")?,
+            host: required_text(&self.host, "host")?,
+            port: parse_port(&self.port)?,
+            database: required_text(&self.database, "database")?,
+            username: required_text(&self.username, "username")?,
             environment: parse_environment(&self.environment),
-            ssl_mode: parse_ssl_mode(&self.ssl_mode),
-            ssl_root_cert: self.ssl_root_cert,
-            read_only_default: self.read_only_default != 0,
-            ssh,
+            ssl_mode: parse_ssl_mode(&self.ssl_mode)?,
+            ssl_root_cert: parse_optional_text(&self.ssl_root_cert, "ssl_root_cert")?,
+            read_only_default: parse_read_only(&self.read_only_default)?,
+            ssh: parse_ssh_config(&self.ssh_config)?,
         })
     }
 }
@@ -193,35 +202,92 @@ fn parse_connection_id(text: &str) -> Result<ConnectionId, StorageError> {
         .map_err(|_| StorageError::Corrupt(format!("connection id '{text}' is not a UUID")))
 }
 
-fn parse_ssh_config(json: &str, id: ConnectionId) -> Result<SshConfig, StorageError> {
-    serde_json::from_str(json).map_err(|error| {
-        StorageError::Corrupt(format!(
-            "SSH settings of connection {} are unreadable: {error}",
-            id.0
-        ))
-    })
-}
-
-/// Parses an environment string back into the `Environment` enum.
-fn parse_environment(s: &str) -> Environment {
-    match s {
-        "Local" => Environment::Local,
-        "Development" => Environment::Development,
-        "Staging" => Environment::Staging,
-        "Production" => Environment::Production,
-        _ => Environment::Development,
+fn required_text(value: &Value, field: &str) -> Result<String, String> {
+    match value {
+        Value::Text(text) => Ok(text.clone()),
+        Value::Null => Err(format!("{field} is missing")),
+        _ => Err(format!("{field} is not text")),
     }
 }
 
-/// Parses an SSL mode string back into the `SslMode` enum.
-fn parse_ssl_mode(s: &str) -> SslMode {
-    match s {
-        "Disable" => SslMode::Disable,
-        "Prefer" => SslMode::Prefer,
-        "Require" => SslMode::Require,
-        "VerifyCa" => SslMode::VerifyCa,
-        "VerifyFull" => SslMode::VerifyFull,
-        _ => SslMode::Prefer,
+fn display_name(value: &Value) -> String {
+    match value {
+        Value::Text(text) => text.clone(),
+        _ => "(unnamed)".to_string(),
+    }
+}
+
+fn connection_id_from(value: &Value) -> Result<ConnectionId, String> {
+    match value {
+        Value::Text(text) => uuid::Uuid::parse_str(text)
+            .map(ConnectionId)
+            .map_err(|_| format!("id '{text}' is not a UUID")),
+        Value::Null => Err("id is missing".to_string()),
+        _ => Err("id is not text".to_string()),
+    }
+}
+
+fn parse_port(value: &Value) -> Result<u16, String> {
+    match value {
+        Value::Integer(port) => u16::try_from(*port)
+            .ok()
+            .filter(|port| *port != 0)
+            .ok_or_else(|| format!("port {port} is outside 1-65535")),
+        _ => Err("port is not a number".to_string()),
+    }
+}
+
+/// An unrecognised environment is treated as Production, so confirmations stay on.
+fn parse_environment(value: &Value) -> Environment {
+    match value {
+        Value::Text(text) => match text.as_str() {
+            "Local" => Environment::Local,
+            "Development" => Environment::Development,
+            "Staging" => Environment::Staging,
+            _ => Environment::Production,
+        },
+        _ => Environment::Production,
+    }
+}
+
+fn parse_ssl_mode(value: &Value) -> Result<SslMode, String> {
+    match value {
+        Value::Text(text) => match text.as_str() {
+            "Disable" => Ok(SslMode::Disable),
+            "Prefer" => Ok(SslMode::Prefer),
+            "Require" => Ok(SslMode::Require),
+            "VerifyCa" => Ok(SslMode::VerifyCa),
+            "VerifyFull" => Ok(SslMode::VerifyFull),
+            other => Err(format!("SSL mode '{other}' is not recognised")),
+        },
+        _ => Err("SSL mode is missing".to_string()),
+    }
+}
+
+fn parse_read_only(value: &Value) -> Result<bool, String> {
+    match value {
+        Value::Integer(flag) => Ok(*flag != 0),
+        _ => Err("read-only flag is not a number".to_string()),
+    }
+}
+
+fn parse_optional_text(value: &Value, field: &str) -> Result<Option<String>, String> {
+    match value {
+        Value::Null => Ok(None),
+        Value::Text(text) => Ok(Some(text.clone())),
+        _ => Err(format!("{field} is not text")),
+    }
+}
+
+/// A missing or empty SSH configuration means SSH is disabled. A non-empty value
+/// that does not parse makes the row unreadable, so no connection silently skips its tunnel.
+fn parse_ssh_config(value: &Value) -> Result<SshConfig, String> {
+    match value {
+        Value::Null => Ok(SshConfig::default()),
+        Value::Text(json) if json.trim().is_empty() => Ok(SshConfig::default()),
+        Value::Text(json) => serde_json::from_str(json)
+            .map_err(|error| format!("SSH configuration is unreadable: {error}")),
+        _ => Err("SSH configuration is not text".to_string()),
     }
 }
 
@@ -283,18 +349,30 @@ mod tests {
 
     #[test]
     fn parses_environment_variants() {
-        assert_eq!(parse_environment("Local"), Environment::Local);
-        assert_eq!(parse_environment("Production"), Environment::Production);
-        assert_eq!(parse_environment("unknown"), Environment::Development);
+        let text = |value: &str| Value::Text(value.to_string());
+        assert_eq!(parse_environment(&text("Local")), Environment::Local);
+        assert_eq!(
+            parse_environment(&text("Production")),
+            Environment::Production
+        );
+        assert_eq!(parse_environment(&text("Mars")), Environment::Production);
+        assert_eq!(parse_environment(&Value::Null), Environment::Production);
     }
 
     #[test]
     fn parses_ssl_mode_variants() {
-        assert_eq!(parse_ssl_mode("Disable"), SslMode::Disable);
-        assert_eq!(parse_ssl_mode("Require"), SslMode::Require);
-        assert_eq!(parse_ssl_mode("VerifyCa"), SslMode::VerifyCa);
-        assert_eq!(parse_ssl_mode("VerifyFull"), SslMode::VerifyFull);
-        assert_eq!(parse_ssl_mode("unknown"), SslMode::Prefer);
+        let text = |value: &str| Value::Text(value.to_string());
+        assert_eq!(parse_ssl_mode(&text("Disable")).unwrap(), SslMode::Disable);
+        assert_eq!(parse_ssl_mode(&text("Require")).unwrap(), SslMode::Require);
+        assert_eq!(
+            parse_ssl_mode(&text("VerifyCa")).unwrap(),
+            SslMode::VerifyCa
+        );
+        assert_eq!(
+            parse_ssl_mode(&text("VerifyFull")).unwrap(),
+            SslMode::VerifyFull
+        );
+        assert!(parse_ssl_mode(&text("unknown")).is_err());
     }
 
     #[test]
@@ -399,7 +477,7 @@ mod corrupt_row_tests {
         let loaded = storage.load_connections().unwrap();
 
         storage
-            .delete_stored_connection(&loaded.unreadable[0].stored_id)
+            .delete_connection_row(loaded.unreadable[0].rowid)
             .unwrap();
 
         let after = storage.load_connections().unwrap();
@@ -413,5 +491,89 @@ mod corrupt_row_tests {
             parse_connection_id("not-a-uuid"),
             Err(StorageError::Corrupt(_))
         ));
+    }
+
+    fn corrupt(storage: &StorageManager, name: &str, assignment: &str) {
+        storage
+            .connection()
+            .execute(
+                &format!("UPDATE connections SET {assignment} WHERE name = ?1"),
+                params![name],
+            )
+            .unwrap();
+    }
+
+    #[test]
+    fn each_row_is_validated_on_its_own() {
+        let storage = StorageManager::in_memory().unwrap();
+        for name in [
+            "good",
+            "null-id",
+            "null-ssh",
+            "bad-ssh",
+            "text-port",
+            "port-70000",
+            "unknown-env",
+            "unknown-ssl",
+        ] {
+            storage.save_connection(&sample_profile(name)).unwrap();
+        }
+        corrupt(&storage, "null-id", "id = NULL");
+        corrupt(&storage, "null-ssh", "ssh_config = NULL");
+        corrupt(&storage, "bad-ssh", "ssh_config = 'not json'");
+        corrupt(&storage, "text-port", "port = 'abc'");
+        corrupt(&storage, "port-70000", "port = 70000");
+        corrupt(&storage, "unknown-env", "environment = 'Mars'");
+        corrupt(&storage, "unknown-ssl", "ssl_mode = 'Sometimes'");
+
+        let loaded = storage.load_connections().unwrap();
+
+        let mut profile_names: Vec<&str> =
+            loaded.profiles.iter().map(|p| p.name.as_str()).collect();
+        profile_names.sort();
+        assert_eq!(profile_names, ["good", "null-ssh", "unknown-env"]);
+        let mut unreadable_names: Vec<&str> =
+            loaded.unreadable.iter().map(|u| u.name.as_str()).collect();
+        unreadable_names.sort();
+        assert_eq!(
+            unreadable_names,
+            [
+                "bad-ssh",
+                "null-id",
+                "port-70000",
+                "text-port",
+                "unknown-ssl"
+            ]
+        );
+        let unknown_env = loaded
+            .profiles
+            .iter()
+            .find(|p| p.name == "unknown-env")
+            .unwrap();
+        assert_eq!(unknown_env.environment, Environment::Production);
+        let null_ssh = loaded
+            .profiles
+            .iter()
+            .find(|p| p.name == "null-ssh")
+            .unwrap();
+        assert!(!null_ssh.ssh.enabled);
+    }
+
+    #[test]
+    fn null_id_row_is_listed_and_deletable_by_rowid() {
+        let storage = StorageManager::in_memory().unwrap();
+        storage.save_connection(&sample_profile("orphan")).unwrap();
+        corrupt(&storage, "orphan", "id = NULL");
+        let loaded = storage.load_connections().unwrap();
+        assert_eq!(loaded.unreadable.len(), 1);
+        assert!(loaded.unreadable[0].id.is_none());
+
+        storage
+            .delete_connection_row(loaded.unreadable[0].rowid)
+            .unwrap();
+
+        let after = storage.load_connections().unwrap();
+        assert!(after.profiles.is_empty());
+        assert!(after.unreadable.is_empty());
     }
 }
