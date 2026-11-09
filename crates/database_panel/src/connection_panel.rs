@@ -28,6 +28,9 @@ use pgblade_postgres::PostgresDriver;
 
 use crate::ResultPanel;
 use crate::SqlCompletionProvider;
+use crate::connection_form::{
+    TargetFields, parse_connection_url, ssl_mode_uses_root_cert, validate_target,
+};
 use crate::connection_picker::ConnectionChoice;
 use crate::connection_registry::ConnectionRegistry;
 use crate::editor_binding::{
@@ -329,7 +332,6 @@ fn legacy_password_migrations(
         .collect()
 }
 
-const DEFAULT_POSTGRES_PORT: u16 = 5432;
 const DEFAULT_SSH_PORT: u16 = 22;
 
 /// Reads a port field. An empty field means the default. Anything else must be a
@@ -413,8 +415,15 @@ pub struct ConnectionPanel {
     database_editor: Entity<Editor>,
     username_editor: Entity<Editor>,
     password_editor: Entity<Editor>,
+    name_editor: Entity<Editor>,
+    ssl_root_cert_editor: Entity<Editor>,
+    url_editor: Entity<Editor>,
     form_environment: Environment,
     form_ssl_mode: SslMode,
+    form_read_only: bool,
+    // True while the form holds a copy of a saved profile; the copy must not
+    // overwrite the original when saved
+    form_is_copy: bool,
     // SSH tunnel form fields
     ssh_enabled: bool,
     ssh_host_editor: Entity<Editor>,
@@ -492,6 +501,28 @@ impl ConnectionPanel {
             editor
         });
 
+        let name_editor = cx.new(|cx| {
+            let mut editor = Editor::single_line(window, cx);
+            editor.set_placeholder_text("defaults to database@host", window, cx);
+            editor
+        });
+
+        let ssl_root_cert_editor = cx.new(|cx| {
+            let mut editor = Editor::single_line(window, cx);
+            editor.set_placeholder_text("/path/to/root.crt", window, cx);
+            editor
+        });
+
+        let url_editor = cx.new(|cx| {
+            let mut editor = Editor::single_line(window, cx);
+            editor.set_placeholder_text(
+                "postgres://user:password@host:5432/db?sslmode=require",
+                window,
+                cx,
+            );
+            editor
+        });
+
         let ssh_host_editor = cx.new(|cx| {
             let mut editor = Editor::single_line(window, cx);
             editor.set_placeholder_text("ssh.example.com", window, cx);
@@ -530,8 +561,13 @@ impl ConnectionPanel {
             database_editor,
             username_editor,
             password_editor,
+            name_editor,
+            ssl_root_cert_editor,
+            url_editor,
             form_environment: Environment::Local,
             form_ssl_mode: SslMode::Disable,
+            form_read_only: false,
+            form_is_copy: false,
             ssh_enabled: false,
             ssh_host_editor,
             ssh_port_editor,
@@ -621,8 +657,19 @@ impl ConnectionPanel {
             self.password_editor.update(cx, |editor, cx| {
                 editor.set_text("", window, cx);
             });
+            self.name_editor.update(cx, |editor, cx| {
+                editor.set_text("", window, cx);
+            });
+            self.ssl_root_cert_editor.update(cx, |editor, cx| {
+                editor.set_text("", window, cx);
+            });
+            self.url_editor.update(cx, |editor, cx| {
+                editor.set_text("", window, cx);
+            });
             self.form_environment = Environment::Local;
             self.form_ssl_mode = SslMode::Disable;
+            self.form_read_only = false;
+            self.form_is_copy = false;
 
             // Reset SSH fields
             self.ssh_enabled = false;
@@ -643,14 +690,52 @@ impl ConnectionPanel {
         cx.notify();
     }
 
-    fn save_connection(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+    /// Fills the form from a pasted URL. The name and environment keep their current values.
+    fn apply_url_to_form(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let input = self.url_editor.read(cx).text(cx);
+        let url = match parse_connection_url(&input) {
+            Ok(url) => url,
+            Err(message) => {
+                self.report_error(message, cx);
+                return;
+            }
+        };
+        self.host_editor
+            .update(cx, |e, cx| e.set_text(url.host, window, cx));
+        self.port_editor
+            .update(cx, |e, cx| e.set_text(url.port.to_string(), window, cx));
+        self.database_editor
+            .update(cx, |e, cx| e.set_text(url.database, window, cx));
+        self.username_editor
+            .update(cx, |e, cx| e.set_text(url.username, window, cx));
+        self.password_editor
+            .update(cx, |e, cx| e.set_text(url.password, window, cx));
+        self.ssl_root_cert_editor
+            .update(cx, |e, cx| e.set_text(url.ssl_root_cert, window, cx));
+        self.form_ssl_mode = url.ssl_mode;
+        self.url_editor
+            .update(cx, |e, cx| e.set_text("", window, cx));
+        self.error_message = None;
+        cx.notify();
+    }
+
+    fn save_connection(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let name = self.name_editor.read(cx).text(cx);
         let host = self.host_editor.read(cx).text(cx);
         let port_text = self.port_editor.read(cx).text(cx);
         let database = self.database_editor.read(cx).text(cx);
         let username = self.username_editor.read(cx).text(cx);
         let password = self.password_editor.read(cx).text(cx);
+        let ssl_root_cert = self.ssl_root_cert_editor.read(cx).text(cx);
 
-        let port = match parse_port(&port_text, DEFAULT_POSTGRES_PORT) {
+        let port = match validate_target(&TargetFields {
+            host: &host,
+            port: &port_text,
+            database: &database,
+            username: &username,
+            ssl_mode: self.form_ssl_mode,
+            ssl_root_cert: &ssl_root_cert,
+        }) {
             Ok(port) => port,
             Err(message) => {
                 self.report_error(message, cx);
@@ -665,36 +750,48 @@ impl ConnectionPanel {
             }
         };
 
-        // Keep the edited id until the save succeeds, so a failed save can be retried
-        let connection_id = self.editing_connection_id.unwrap_or_default();
+        let existing_id = self.editing_connection_id;
+        let host = host.trim().to_string();
+        let database = database.trim().to_string();
+        let name = match name.trim() {
+            "" => format!("{database}@{host}"),
+            trimmed => trimmed.to_string(),
+        };
+        let root_cert_path = ssl_root_cert.trim();
 
         let profile = ConnectionProfile {
-            id: connection_id,
-            name: format!("{}@{}", database, host),
+            id: existing_id.unwrap_or_default(),
+            name,
             host,
             port,
             database,
-            username,
+            username: username.trim().to_string(),
             environment: self.form_environment,
             ssl_mode: self.form_ssl_mode,
-            ssl_root_cert: None,
-            read_only_default: self.form_environment.is_production(),
+            ssl_root_cert: (!root_cert_path.is_empty()).then(|| root_cert_path.to_string()),
+            read_only_default: self.form_read_only,
             ssh,
         };
 
-        let profile = match self.storage.find_duplicate(&profile) {
-            Ok(Some(existing_id)) => ConnectionProfile {
-                id: existing_id,
-                ..profile
-            },
-            Ok(None) => profile,
-            Err(error) => {
-                self.report_error(
-                    format!("Could not check for existing connections: {error}"),
-                    cx,
-                );
-                return;
+        // Only a brand-new connection may reuse an existing profile with the same target.
+        // Edits and copies keep their own id, so they never overwrite another profile.
+        let profile = if existing_id.is_none() && !self.form_is_copy {
+            match self.storage.find_duplicate(&profile) {
+                Ok(Some(existing_id)) => ConnectionProfile {
+                    id: existing_id,
+                    ..profile
+                },
+                Ok(None) => profile,
+                Err(error) => {
+                    self.report_error(
+                        format!("Could not check for existing connections: {error}"),
+                        cx,
+                    );
+                    return;
+                }
             }
+        } else {
+            profile
         };
 
         if let Err(error) = self.storage.save_connection(&profile) {
@@ -703,8 +800,16 @@ impl ConnectionPanel {
         }
 
         self.editing_connection_id = None;
+        self.form_is_copy = false;
         self.reload_saved_connections(cx);
-        self.store_password_and_connect(profile, password, cx);
+
+        // An empty password on an edit keeps the keychain entry as it is
+        if existing_id.is_some() && password.is_empty() {
+            self.show_form = false;
+            self.connect_with_stored_password(profile, window, cx);
+        } else {
+            self.store_password_and_connect(profile, password, cx);
+        }
     }
 
     /// Reads the SSH section of the form. Fails with a message on an invalid port.
@@ -831,8 +936,16 @@ impl ConnectionPanel {
         let database = self.database_editor.read(cx).text(cx);
         let username = self.username_editor.read(cx).text(cx);
         let password = self.password_editor.read(cx).text(cx);
+        let ssl_root_cert = self.ssl_root_cert_editor.read(cx).text(cx);
 
-        let port = match parse_port(&port_str, DEFAULT_POSTGRES_PORT) {
+        let port = match validate_target(&TargetFields {
+            host: &host,
+            port: &port_str,
+            database: &database,
+            username: &username,
+            ssl_mode: self.form_ssl_mode,
+            ssl_root_cert: &ssl_root_cert,
+        }) {
             Ok(port) => port,
             Err(message) => {
                 self.report_error(message, cx);
@@ -849,7 +962,7 @@ impl ConnectionPanel {
             username,
             environment: self.form_environment,
             ssl_mode: self.form_ssl_mode,
-            ssl_root_cert: None,
+            ssl_root_cert: Some(ssl_root_cert.trim().to_string()).filter(|path| !path.is_empty()),
             read_only_default: false,
             ssh: SshConfig::default(),
         };
@@ -892,7 +1005,16 @@ impl ConnectionPanel {
         let Some(profile) = self.saved_connections.get(index).cloned() else {
             return;
         };
+        self.connect_with_stored_password(profile, window, cx);
+    }
 
+    /// Connects with the password held in the keychain. Opens the form to ask for it when none is stored.
+    fn connect_with_stored_password(
+        &mut self,
+        profile: ConnectionProfile,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let provider = zed_credentials_provider::global(cx);
         let credentials_url = profile.credentials_url();
         cx.spawn_in(window, async move |this, cx| {
@@ -962,6 +1084,14 @@ impl ConnectionPanel {
         let port = profile.port.to_string();
         let database = profile.database.clone();
         let username = profile.username.clone();
+        let name = profile.name.clone();
+        let ssl_root_cert = profile.ssl_root_cert.clone().unwrap_or_default();
+        self.name_editor
+            .update(cx, |e, cx| e.set_text(name, window, cx));
+        self.ssl_root_cert_editor
+            .update(cx, |e, cx| e.set_text(ssl_root_cert, window, cx));
+        self.url_editor
+            .update(cx, |e, cx| e.set_text("", window, cx));
         self.host_editor
             .update(cx, |e, cx| e.set_text(host, window, cx));
         self.port_editor
@@ -974,6 +1104,7 @@ impl ConnectionPanel {
             .update(cx, |e, cx| e.set_text("", window, cx));
         self.form_environment = profile.environment;
         self.form_ssl_mode = profile.ssl_mode;
+        self.form_read_only = profile.read_only_default;
 
         if profile.ssh.enabled {
             self.ssh_enabled = true;
@@ -1757,12 +1888,31 @@ impl ConnectionPanel {
         Some(format!("{}@{} ({uptime})", profile.database, profile.host))
     }
 
-    fn delete_connection(&mut self, index: usize, cx: &mut Context<Self>) {
+    /// Asks before deleting. The profile is captured by id, so the answer
+    /// cannot delete a different row if the list changes while the prompt is open.
+    fn delete_connection(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
         let Some(conn) = self.saved_connections.get(index) else {
             return;
         };
         let id = conn.id;
-        let credentials_url = conn.credentials_url();
+        let message = format!("Delete connection '{}'?", conn.name);
+        let answer = window.prompt(
+            PromptLevel::Warning,
+            &message,
+            Some("Its saved password will be removed from the keychain."),
+            &["Delete", "Cancel"],
+            cx,
+        );
+        cx.spawn(async move |this, cx| {
+            if let Ok(0) = answer.await {
+                this.update(cx, |panel, cx| panel.remove_connection(id, cx))
+                    .ok();
+            }
+        })
+        .detach();
+    }
+
+    fn remove_connection(&mut self, id: ConnectionId, cx: &mut Context<Self>) {
         if let Err(error) = self.storage.delete_connection(&id) {
             self.error_message = Some(format!("Could not delete connection: {error}"));
             cx.notify();
@@ -1774,7 +1924,7 @@ impl ConnectionPanel {
         }
         self.editor_bindings.retain(|_, bound| *bound != id);
         self.sync_completion_items();
-        Self::delete_stored_password(credentials_url, cx);
+        Self::delete_stored_password(id.credentials_url(), cx);
         cx.notify();
     }
 
@@ -1881,6 +2031,7 @@ impl ConnectionPanel {
             return;
         };
         self.prefill_form_from_profile(&profile, window, cx);
+        self.form_is_copy = false;
         self.show_form = true;
         self.error_message = None;
         cx.notify();
@@ -1899,6 +2050,7 @@ impl ConnectionPanel {
         };
         self.prefill_form_from_profile(&copy, window, cx);
         self.editing_connection_id = None;
+        self.form_is_copy = true;
         self.show_form = true;
         self.error_message = None;
         cx.notify();
@@ -3694,8 +3846,8 @@ impl ConnectionPanel {
                 .icon_color(Color::Error)
                 .style(ButtonStyle::Subtle)
                 .tooltip(Tooltip::text("Delete Connection"))
-                .on_click(cx.listener(move |this, _, _window, cx| {
-                    this.delete_connection(index, cx);
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.delete_connection(index, window, cx);
                 })),
             )
             .child(
@@ -3786,8 +3938,8 @@ impl ConnectionPanel {
                     })
                     .separator()
                     .entry("Delete Connection", None, move |window, cx| {
-                        Self::run_on_panel(&delete_handle, window, cx, |panel, _window, cx| {
-                            panel.delete_connection(index, cx);
+                        Self::run_on_panel(&delete_handle, window, cx, |panel, window, cx| {
+                            panel.delete_connection(index, window, cx);
                         });
                     })
                 })
@@ -3931,6 +4083,9 @@ impl ConnectionPanel {
                     })
                     .on_click(cx.listener(move |this, _, _window, cx| {
                         this.form_environment = env;
+                        if env.is_production() {
+                            this.form_read_only = true;
+                        }
                         cx.notify();
                     })),
             );
@@ -3946,11 +4101,77 @@ impl ConnectionPanel {
             .child(row)
     }
 
+    fn render_url_row(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        v_flex()
+            .gap(px(4.))
+            .child(
+                Label::new("Paste URL")
+                    .size(LabelSize::XSmall)
+                    .color(Color::Muted),
+            )
+            .child(
+                h_flex()
+                    .gap_1()
+                    .child(
+                        div()
+                            .flex_1()
+                            .h(px(28.))
+                            .px_1()
+                            .bg(cx.theme().colors().editor_background)
+                            .border_1()
+                            .border_color(cx.theme().colors().border)
+                            .rounded_sm()
+                            .child(self.url_editor.clone()),
+                    )
+                    .child(
+                        Button::new("fill-from-url", "Fill")
+                            .style(ButtonStyle::Subtle)
+                            .label_size(LabelSize::XSmall)
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.apply_url_to_form(window, cx);
+                            })),
+                    ),
+            )
+    }
+
+    fn render_read_only_toggle(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let is_read_only = self.form_read_only;
+        v_flex()
+            .gap(px(4.))
+            .child(
+                Label::new("Access")
+                    .size(LabelSize::XSmall)
+                    .color(Color::Muted),
+            )
+            .child(
+                Button::new(
+                    "read-only-toggle",
+                    if is_read_only {
+                        "Read-only"
+                    } else {
+                        "Read-write"
+                    },
+                )
+                .label_size(LabelSize::XSmall)
+                .style(if is_read_only {
+                    ButtonStyle::Filled
+                } else {
+                    ButtonStyle::Subtle
+                })
+                .on_click(cx.listener(|this, _, _window, cx| {
+                    this.form_read_only = !this.form_read_only;
+                    cx.notify();
+                })),
+            )
+    }
+
     fn render_ssl_mode_selector(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let modes = [
             (SslMode::Disable, "Disable"),
             (SslMode::Prefer, "Prefer"),
             (SslMode::Require, "Require"),
+            (SslMode::VerifyCa, "Verify CA"),
+            (SslMode::VerifyFull, "Verify Full"),
         ];
 
         let mut row = h_flex().gap_1();
@@ -4076,6 +4297,20 @@ impl ConnectionPanel {
             )
     }
 
+    fn render_password_field(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let hint = if self.editing_connection_id.is_some() {
+            Some("Stored in the keychain. Leave empty to keep it.")
+        } else if self.form_is_copy {
+            Some("Not copied from the original. Enter the password for this connection.")
+        } else {
+            None
+        };
+        v_flex()
+            .gap(px(4.))
+            .child(self.render_editor_field("Password", &self.password_editor, cx))
+            .children(hint.map(|text| Label::new(text).size(LabelSize::XSmall).color(Color::Muted)))
+    }
+
     fn render_form(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let form_title = if self.editing_connection_id.is_some() {
             "Edit Connection"
@@ -4099,13 +4334,23 @@ impl ConnectionPanel {
                     .size(LabelSize::Small)
                     .weight(FontWeight::SEMIBOLD),
             )
+            .child(self.render_url_row(cx))
+            .child(self.render_editor_field("Name", &self.name_editor, cx))
             .child(self.render_editor_field("Host", &self.host_editor, cx))
             .child(self.render_editor_field("Port", &self.port_editor, cx))
             .child(self.render_editor_field("Database", &self.database_editor, cx))
             .child(self.render_editor_field("Username", &self.username_editor, cx))
-            .child(self.render_editor_field("Password", &self.password_editor, cx))
+            .child(self.render_password_field(cx))
             .child(self.render_environment_selector(cx))
+            .child(self.render_read_only_toggle(cx))
             .child(self.render_ssl_mode_selector(cx))
+            .when(ssl_mode_uses_root_cert(self.form_ssl_mode), |form| {
+                form.child(self.render_editor_field(
+                    "Root certificate",
+                    &self.ssl_root_cert_editor,
+                    cx,
+                ))
+            })
             .child(self.render_ssh_section(cx))
             .child(
                 h_flex()

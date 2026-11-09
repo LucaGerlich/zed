@@ -1,3 +1,4 @@
+mod connection_form;
 mod connection_panel;
 mod connection_picker;
 mod connection_registry;
@@ -18,9 +19,10 @@ use picker::Picker;
 use tokio::runtime::Runtime;
 use workspace::Workspace;
 
+use crate::connection_form::parse_connection_url;
 use crate::editor_binding::editor_key;
 use pgblade_core::classifier::classify_sql;
-use pgblade_core::connection::{ConnectionId, ConnectionProfile, Environment, SshConfig, SslMode};
+use pgblade_core::connection::{ConnectionId, ConnectionProfile, Environment, SshConfig};
 use pgblade_core::driver::DatabaseSession;
 use pgblade_core::query::QueryClassification;
 use pgblade_core::result::ExecutionOutcome;
@@ -3381,41 +3383,6 @@ fn admin_commands_action(
 // Feature 1: .env File Integration
 // ---------------------------------------------------------------------------
 
-struct ParsedDatabaseUrl {
-    host: String,
-    port: u16,
-    database: String,
-    username: String,
-    password: String,
-    sslmode: bool,
-}
-
-/// Parse a postgres:// or postgresql:// connection URL into its components.
-fn parse_database_url(url: &str) -> Option<ParsedDatabaseUrl> {
-    let url = url
-        .strip_prefix("postgres://")
-        .or_else(|| url.strip_prefix("postgresql://"))?;
-
-    let (auth, rest) = url.split_once('@')?;
-    let (username, password) = auth.split_once(':').unwrap_or((auth, ""));
-
-    let (host_port, db_params) = rest.split_once('/').unwrap_or((rest, ""));
-    let (host, port_str) = host_port.split_once(':').unwrap_or((host_port, "5432"));
-    let port: u16 = port_str.parse().unwrap_or(5432);
-
-    let (database, params) = db_params.split_once('?').unwrap_or((db_params, ""));
-    let sslmode = params.contains("sslmode=require");
-
-    Some(ParsedDatabaseUrl {
-        host: host.to_string(),
-        port,
-        database: database.to_string(),
-        username: username.to_string(),
-        password: password.to_string(),
-        sslmode,
-    })
-}
-
 /// Detect DATABASE_URL from .env files in the current working directory and auto-connect.
 fn detect_env_database_action(
     workspace: &mut Workspace,
@@ -3492,7 +3459,7 @@ fn detect_env_database_action(
 
     let (file, key, url) = &database_urls[0];
 
-    if let Some(parsed) = parse_database_url(url) {
+    if let Ok(parsed) = parse_connection_url(url) {
         let info = format!(
             "Found {} database URL(s) in project:\n\n{}\n\n\
              Parsed from {} in {}:\n  Host: {}\n  Port: {}\n  Database: {}\n  Username: {}",
@@ -3524,12 +3491,8 @@ fn detect_env_database_action(
                 } else {
                     Environment::Development
                 },
-                ssl_mode: if parsed.sslmode {
-                    SslMode::Require
-                } else {
-                    SslMode::Disable
-                },
-                ssl_root_cert: None,
+                ssl_mode: parsed.ssl_mode,
+                ssl_root_cert: Some(parsed.ssl_root_cert.clone()).filter(|path| !path.is_empty()),
                 read_only_default: file.contains("production"),
                 ssh: SshConfig::default(),
             };
