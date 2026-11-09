@@ -763,7 +763,7 @@
       "ctrl-shift-g": "git_panel::ToggleFocus",
       "cmd-shift-d": "debug_panel::ToggleFocus",
       "ctrl-shift-d": "database_panel::ToggleFocus",
-      "cmd-alt-o": "database_panel::SearchDatabaseObjects",
+      "cmd-alt-shift-o": "database_panel::SearchDatabaseObjects",
       "cmd-?": "agent::ToggleFocus",
       "cmd-alt-s": "workspace::SaveAll",
       "cmd-k n": "encoding_selector::Toggle",
