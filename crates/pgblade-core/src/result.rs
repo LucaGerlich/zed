@@ -8,7 +8,7 @@ pub struct ColumnMeta {
 
 /// A single cell value in a result row.
 /// Extended with more variants as PgBlade supports more Postgres types.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum CellValue {
     Null,
     Boolean(bool),

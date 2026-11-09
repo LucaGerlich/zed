@@ -10,36 +10,20 @@ pub struct TableRef {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EditableColumn {
     pub name: String,
-    /// Catalog output from `format_type`, for example `numeric(12,2)` or `sales.order_status`.
+    /// Catalog output from `format_type`. Display only: generated SQL never contains type names,
+    /// because Postgres coerces untyped string literals to the target column type.
     pub type_name: String,
     pub nullable: bool,
     pub has_default: bool,
 }
 
 /// Primary key values in primary key column order.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct RowKey(pub Vec<CellValue>);
-
-impl PartialEq for RowKey {
-    fn eq(&self, other: &Self) -> bool {
-        self.0.len() == other.0.len()
-            && self
-                .0
-                .iter()
-                .zip(&other.0)
-                .all(|(left, right)| cell_identity(left) == cell_identity(right))
-    }
-}
-
-/// `CellValue` does not implement `PartialEq`. Its `Debug` output differs for every variant and
-/// value, which is all that row identity needs.
-fn cell_identity(value: &CellValue) -> String {
-    format!("{value:?}")
-}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CellEdit {
-    /// Text typed by the user, sent as `<literal>::<column type>`.
+    /// Text typed by the user, sent as an untyped string literal.
     Value(String),
     Null,
     Default,
@@ -60,7 +44,8 @@ pub struct PendingChanges {
 }
 
 impl PendingChanges {
-    /// Fails for a row that is marked for deletion, because its edits were dropped.
+    /// Rejects edits to a row marked for deletion. Saving would drop them silently, so the caller
+    /// must unmark the row first.
     pub fn set_cell(
         &mut self,
         target: CellTarget,
@@ -186,8 +171,6 @@ pub enum DataEditError {
     KeyLengthMismatch { expected: usize, actual: usize },
     #[error("a value of type {type_name} cannot be used to match a row")]
     UnsupportedKeyValue { type_name: String },
-    #[error("type name '{type_name}' contains characters that are not allowed")]
-    InvalidTypeName { type_name: String },
     #[error("the row is marked for deletion and cannot be edited")]
     RowDeleted,
     #[error("insert row {index} does not exist")]
@@ -226,8 +209,8 @@ pub fn generate_statements(
             .iter()
             .map(|(name, edit)| {
                 let column = find_column(columns, name)?;
-                let value = assignment_value(column, edit)?;
-                Ok(format!("{} = {value}", quote_identifier(name)))
+                let value = assignment_value(edit);
+                Ok(format!("{} = {value}", quote_identifier(&column.name)))
             })
             .collect::<Result<Vec<_>, DataEditError>>()?;
         let condition = key_condition(columns, primary_key, key)?;
@@ -262,7 +245,7 @@ fn insert_statement(
         if matches!(edit, CellEdit::Default) {
             continue;
         }
-        listed.push((quote_identifier(name), assignment_value(column, edit)?));
+        listed.push((quote_identifier(&column.name), assignment_value(edit)));
     }
 
     let sql = if listed.is_empty() {
@@ -306,11 +289,12 @@ fn find_column<'columns>(
         })
 }
 
-fn assignment_value(column: &EditableColumn, edit: &CellEdit) -> Result<String, DataEditError> {
+/// Untyped literals let Postgres coerce the text to the column type, so no cast is emitted.
+fn assignment_value(edit: &CellEdit) -> String {
     match edit {
-        CellEdit::Value(text) => cast_literal(text, &column.type_name),
-        CellEdit::Null => Ok("NULL".to_string()),
-        CellEdit::Default => Ok("DEFAULT".to_string()),
+        CellEdit::Value(text) => string_literal(text),
+        CellEdit::Null => "NULL".to_string(),
+        CellEdit::Default => "DEFAULT".to_string(),
     }
 }
 
@@ -328,36 +312,35 @@ fn key_condition(
     let mut conditions = Vec::with_capacity(primary_key.len());
     for (name, value) in primary_key.iter().zip(&key.0) {
         let column = find_column(columns, name)?;
-        let Some(text) = cell_text(value)? else {
-            return Err(DataEditError::NullPrimaryKey {
-                column: name.clone(),
-            });
-        };
-        let literal = cast_literal(&text, &column.type_name)?;
-        conditions.push(format!("{} = {literal}", quote_identifier(name)));
+        let literal = key_literal(&column.name, value)?;
+        conditions.push(format!("{} = {literal}", quote_identifier(&column.name)));
     }
     Ok(conditions.join(" AND "))
 }
 
-fn cast_literal(text: &str, type_name: &str) -> Result<String, DataEditError> {
-    Ok(format!(
-        "{}::{}",
-        string_literal(text),
-        validated_type_name(type_name)?
-    ))
-}
-
-/// Type names come from the catalog, but they are interpolated into SQL, so anything outside
-/// the characters `format_type` emits is rejected.
-fn validated_type_name(type_name: &str) -> Result<&str, DataEditError> {
-    let is_allowed =
-        |character: char| character.is_ascii_alphanumeric() || " ._\"[](),".contains(character);
-    if type_name.is_empty() || !type_name.chars().all(is_allowed) {
-        return Err(DataEditError::InvalidTypeName {
-            type_name: type_name.to_string(),
-        });
+/// Plain numbers and booleans are used where Postgres parses them unambiguously. Values Postgres
+/// only accepts as text (NaN, infinities) are quoted so they still coerce to the column type.
+fn key_literal(column_name: &str, value: &CellValue) -> Result<String, DataEditError> {
+    match value {
+        CellValue::Null => Err(DataEditError::NullPrimaryKey {
+            column: column_name.to_string(),
+        }),
+        CellValue::Boolean(flag) => Ok(flag.to_string()),
+        CellValue::Integer(number) => Ok(number.to_string()),
+        CellValue::Float(number) if number.is_nan() => Ok("'NaN'".to_string()),
+        CellValue::Float(number) if number.is_infinite() && number.is_sign_positive() => {
+            Ok("'Infinity'".to_string())
+        }
+        CellValue::Float(number) if number.is_infinite() => Ok("'-Infinity'".to_string()),
+        CellValue::Float(number) => Ok(number.to_string()),
+        CellValue::Unsupported { type_name } => Err(DataEditError::UnsupportedKeyValue {
+            type_name: type_name.clone(),
+        }),
+        other => {
+            let text = cell_text(other)?.unwrap_or_default();
+            Ok(string_literal(&text))
+        }
     }
-    Ok(type_name)
 }
 
 /// The text Postgres accepts as this value's input. `None` means SQL NULL.
@@ -480,8 +463,8 @@ mod tests {
         assert_eq!(
             sql_of(&changes),
             vec![
-                "UPDATE \"public\".\"orders\" SET \"amount\" = '12.50'::numeric(12,2) \
-                 WHERE \"tenant_id\" = '7'::integer AND \"order_no\" = 'A-1'::text"
+                "UPDATE \"public\".\"orders\" SET \"amount\" = '12.50' \
+                 WHERE \"tenant_id\" = 7 AND \"order_no\" = 'A-1'"
             ]
         );
     }
@@ -511,13 +494,13 @@ mod tests {
             sql_of(&changes),
             vec![
                 "UPDATE \"public\".\"orders\" SET \"amount\" = NULL, \"placed_on\" = DEFAULT \
-                 WHERE \"tenant_id\" = '1'::integer AND \"order_no\" = 'x'::text"
+                 WHERE \"tenant_id\" = 1 AND \"order_no\" = 'x'"
             ]
         );
     }
 
     #[test]
-    fn json_array_enum_and_date_text_are_cast_to_the_column_type() {
+    fn json_array_enum_and_date_text_are_untyped_literals() {
         let mut changes = PendingChanges::default();
         let target = CellTarget::Existing(key(1, "x"));
         changes
@@ -534,15 +517,12 @@ mod tests {
             .expect("edit should apply");
         let sql = sql_of(&changes).remove(0);
         assert!(
-            sql.contains("\"payload\" = E'{\"a\": \"b\\\\\\\\c\"}'::jsonb"),
+            sql.contains("\"payload\" = E'{\"a\": \"b\\\\\\\\c\"}'"),
             "{sql}"
         );
-        assert!(sql.contains("\"tags\" = '{a,b}'::text[]"), "{sql}");
-        assert!(
-            sql.contains("\"status\" = 'shipped'::sales.order_status"),
-            "{sql}"
-        );
-        assert!(sql.contains("\"placed_on\" = '2026-01-31'::date"), "{sql}");
+        assert!(sql.contains("\"tags\" = '{a,b}'"), "{sql}");
+        assert!(sql.contains("\"status\" = 'shipped'"), "{sql}");
+        assert!(sql.contains("\"placed_on\" = '2026-01-31'"), "{sql}");
     }
 
     #[test]
@@ -558,8 +538,8 @@ mod tests {
             .expect("statements should generate");
         assert_eq!(
             statements[0].sql,
-            "UPDATE \"pub\"\"lic\".\"we\"\"ird; DROP\" SET \"we\"\"ird\" = 'x'::text \
-             WHERE \"id\" = '3'::integer"
+            "UPDATE \"pub\"\"lic\".\"we\"\"ird; DROP\" SET \"we\"\"ird\" = 'x' \
+             WHERE \"id\" = 3"
         );
     }
 
@@ -570,8 +550,8 @@ mod tests {
         let sql = sql_of(&changes).remove(0);
         assert_eq!(
             sql,
-            "UPDATE \"public\".\"orders\" SET \"order_no\" = E'it''s a \\\\ test */ -- \n;DROP'::text \
-             WHERE \"tenant_id\" = '1'::integer AND \"order_no\" = 'x'::text"
+            "UPDATE \"public\".\"orders\" SET \"order_no\" = E'it''s a \\\\ test */ -- \n;DROP' \
+             WHERE \"tenant_id\" = 1 AND \"order_no\" = 'x'"
         );
     }
 
@@ -579,10 +559,40 @@ mod tests {
     fn hostile_primary_key_values_are_escaped_in_where() {
         let changes = one_update(key(1, "o'brien\\"), "amount", value("1"));
         let sql = sql_of(&changes).remove(0);
-        assert!(
-            sql.ends_with("AND \"order_no\" = E'o''brien\\\\'::text"),
-            "{sql}"
+        assert!(sql.ends_with("AND \"order_no\" = E'o''brien\\\\'"), "{sql}");
+    }
+
+    #[test]
+    fn generated_statements_never_contain_a_cast() {
+        let mut columns = orders_columns();
+        columns.push(column("ids", "integer[]"));
+        columns.push(column("blob", "bytea"));
+        let primary_key = vec!["ids".to_string(), "blob".to_string()];
+        let mut changes = one_update(
+            RowKey(vec![
+                CellValue::Array(vec![CellValue::Integer(1), CellValue::Null]),
+                CellValue::Bytes(vec![0x0a]),
+            ]),
+            "status",
+            value("shipped"),
         );
+        changes.mark_delete(RowKey(vec![
+            CellValue::Array(vec![CellValue::Integer(2)]),
+            CellValue::Bytes(vec![0x01]),
+        ]));
+        let index = changes.add_insert_row();
+        changes
+            .set_cell(CellTarget::Inserted(index), "amount", value("3.00"))
+            .expect("edit should apply");
+        changes
+            .set_cell(CellTarget::Inserted(index), "tags", CellEdit::Null)
+            .expect("edit should apply");
+        let statements = generate_statements(&table(), &columns, &primary_key, &changes)
+            .expect("statements should generate");
+        assert_eq!(statements.len(), 3);
+        for statement in &statements {
+            assert!(!statement.sql.contains("::"), "{}", statement.sql);
+        }
     }
 
     #[test]
@@ -592,7 +602,7 @@ mod tests {
         assert_eq!(
             sql_of(&changes),
             vec![
-                "DELETE FROM \"public\".\"orders\" WHERE \"tenant_id\" = '1'::integer AND \"order_no\" = 'x'::text"
+                "DELETE FROM \"public\".\"orders\" WHERE \"tenant_id\" = 1 AND \"order_no\" = 'x'"
             ]
         );
     }
@@ -643,7 +653,7 @@ mod tests {
         assert_eq!(
             sql_of(&changes),
             vec![
-                "INSERT INTO \"public\".\"orders\" (\"tenant_id\", \"amount\") VALUES ('5'::integer, NULL)"
+                "INSERT INTO \"public\".\"orders\" (\"tenant_id\", \"amount\") VALUES ('5', NULL)"
             ]
         );
     }
@@ -676,7 +686,7 @@ mod tests {
         assert_eq!(changes.change_count(), 1);
         assert_eq!(
             sql_of(&changes),
-            vec!["INSERT INTO \"public\".\"orders\" (\"order_no\") VALUES ('second'::text)"]
+            vec!["INSERT INTO \"public\".\"orders\" (\"order_no\") VALUES ('second')"]
         );
     }
 
@@ -712,8 +722,7 @@ mod tests {
         assert_eq!(
             sql_of(&changes),
             vec![
-                "UPDATE \"public\".\"orders\" SET \"amount\" = NULL \
-                 WHERE \"tenant_id\" = '1'::integer AND \"order_no\" = 'x'::text"
+                "UPDATE \"public\".\"orders\" SET \"amount\" = NULL WHERE \"tenant_id\" = 1 AND \"order_no\" = 'x'"
             ]
         );
     }
@@ -793,7 +802,7 @@ mod tests {
     }
 
     #[test]
-    fn array_and_bytes_key_values_render_as_typed_literals() {
+    fn array_and_bytes_key_values_render_as_text_literals() {
         let mut columns = orders_columns();
         columns.push(column("ids", "integer[]"));
         columns.push(column("blob", "bytea"));
@@ -809,9 +818,56 @@ mod tests {
         let statements = generate_statements(&table(), &columns, &primary_key, &changes)
             .expect("statements should generate");
         assert!(
-            statements[0].sql.ends_with(
-                "WHERE \"ids\" = '{\"1\",NULL}'::integer[] AND \"blob\" = E'\\\\x0aff'::bytea"
-            ),
+            statements[0]
+                .sql
+                .ends_with("WHERE \"ids\" = '{\"1\",NULL}' AND \"blob\" = E'\\\\x0aff'"),
+            "{}",
+            statements[0].sql
+        );
+    }
+
+    #[test]
+    fn float_key_values_quote_only_non_finite_numbers() {
+        let columns = vec![column("amount", "numeric")];
+        let primary_key = vec!["amount".to_string()];
+        let cases = [
+            (1.5, "1.5"),
+            (f64::NAN, "'NaN'"),
+            (f64::INFINITY, "'Infinity'"),
+            (f64::NEG_INFINITY, "'-Infinity'"),
+        ];
+        for (number, expected) in cases {
+            let changes = one_update(RowKey(vec![CellValue::Float(number)]), "amount", value("1"));
+            let statements = generate_statements(&table(), &columns, &primary_key, &changes)
+                .expect("statements should generate");
+            assert!(
+                statements[0]
+                    .sql
+                    .ends_with(&format!("WHERE \"amount\" = {expected}")),
+                "{}",
+                statements[0].sql
+            );
+        }
+    }
+
+    #[test]
+    fn boolean_and_numeric_key_values_use_their_literal_forms() {
+        let columns = vec![column("active", "boolean"), column("code", "numeric")];
+        let primary_key = vec!["active".to_string(), "code".to_string()];
+        let changes = one_update(
+            RowKey(vec![
+                CellValue::Boolean(true),
+                CellValue::Numeric("12.50".to_string()),
+            ]),
+            "code",
+            value("1"),
+        );
+        let statements = generate_statements(&table(), &columns, &primary_key, &changes)
+            .expect("statements should generate");
+        assert!(
+            statements[0]
+                .sql
+                .ends_with("WHERE \"active\" = true AND \"code\" = '12.50'"),
             "{}",
             statements[0].sql
         );
@@ -839,43 +895,8 @@ mod tests {
     }
 
     #[test]
-    fn type_name_validation_rejects_injected_sql() {
-        let columns = vec![
-            column("id", "text; DROP TABLE orders"),
-            column("amount", "integer"),
-        ];
-        let changes = one_update(
-            RowKey(vec![CellValue::Text("1".to_string())]),
-            "id",
-            value("x"),
-        );
-        let result = generate_statements(&table(), &columns, &["amount".to_string()], &changes);
-        assert_eq!(
-            result,
-            Err(DataEditError::InvalidTypeName {
-                type_name: "text; DROP TABLE orders".to_string()
-            })
-        );
-    }
-
-    #[test]
-    fn type_name_validation_accepts_catalog_output() {
-        for type_name in [
-            "numeric(12,2)",
-            "text[]",
-            "sales.order_status",
-            "character varying(10)[]",
-            "timestamp(3) with time zone",
-        ] {
-            assert_eq!(validated_type_name(type_name), Ok(type_name));
-        }
-    }
-
-    #[test]
-    fn type_name_validation_rejects_empty_and_operator_characters() {
-        assert!(validated_type_name("").is_err());
-        assert!(validated_type_name("int'").is_err());
-        assert!(validated_type_name("int=1").is_err());
-        assert!(validated_type_name("int--").is_err());
+    fn row_key_equality_compares_values() {
+        assert_eq!(key(1, "x"), key(1, "x"));
+        assert_ne!(key(1, "x"), key(2, "x"));
     }
 }
