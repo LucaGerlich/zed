@@ -27,7 +27,8 @@ pub(crate) struct CellOverride {
 /// Returns the override for a cell, given its row index in `DataGrid::rows` and its column index.
 pub(crate) type CellOverrides = Rc<dyn Fn(usize, usize) -> Option<CellOverride>>;
 
-/// Invoked from a header or row click with the column index or the visible row position.
+/// Invoked from a header click with the column index, or from a row click with the row's index
+/// into `rows`.
 pub(crate) type GridCallback = Rc<dyn Fn(usize, &mut Window, &mut App)>;
 
 /// Rows shared behind an `Arc`, plus the view state over them. Cloning shares the rows.
@@ -36,7 +37,7 @@ pub(crate) struct DataGrid {
     columns: Vec<ColumnMeta>,
     rows: Arc<Vec<Vec<CellValue>>>,
     sort: Option<SortSpec>,
-    /// Position in the visible (filtered and sorted) order.
+    /// Index into `rows`, so the selection follows its row through sorting and filtering.
     selected: Option<usize>,
     visible: Option<VisibleRows>,
 }
@@ -86,8 +87,15 @@ impl DataGrid {
         self.sort
     }
 
+    /// The selected row's index into `rows`.
     pub(crate) fn selected(&self) -> Option<usize> {
         self.selected
+    }
+
+    /// The selected row's index into `rows` when the row is visible under `filter`, else None.
+    pub(crate) fn visible_selection(&self, filter: &str) -> Option<usize> {
+        let row = self.selected?;
+        self.visible_indices(filter).contains(&row).then_some(row)
     }
 
     /// Sorts by `column`, or flips the direction when it already is the sort column.
@@ -104,12 +112,13 @@ impl DataGrid {
         });
     }
 
-    /// Selects `position`, or clears the selection when it is already selected.
-    pub(crate) fn toggle_selection(&mut self, position: usize) {
-        self.selected = if self.selected == Some(position) {
+    /// Selects the row at `row_index` in `rows`, or clears the selection when it is already
+    /// selected.
+    pub(crate) fn toggle_selection(&mut self, row_index: usize) {
+        self.selected = if self.selected == Some(row_index) {
             None
         } else {
-            Some(position)
+            Some(row_index)
         };
     }
 
@@ -264,6 +273,7 @@ pub(crate) fn render_table(
 
     let row_count = visible.len();
     let col_count = columns.len() + 1; // +1 for row number column
+    let visible_for_clicks = Arc::clone(&visible);
 
     Table::new(col_count)
         .header(header_cells)
@@ -307,12 +317,15 @@ pub(crate) fn render_table(
         })
         .interactable(&interaction)
         .map_row({
-            move |(index, row_div), _window, _cx| {
+            move |(position, row_div), _window, _cx| {
+                let Some(&row_index) = visible_for_clicks.get(position) else {
+                    return row_div.into_any_element();
+                };
                 let on_select = Rc::clone(&on_select);
                 row_div
-                    .when(selected == Some(index), |row| row.bg(selection_bg))
+                    .when(selected == Some(row_index), |row| row.bg(selection_bg))
                     .cursor_pointer()
-                    .on_click(move |_, window, cx| on_select(index, window, cx))
+                    .on_click(move |_, window, cx| on_select(row_index, window, cx))
                     .into_any_element()
             }
         })
@@ -402,15 +415,6 @@ fn visible_row_indices(
         }
     });
     keyed.into_iter().map(|(_, index)| index).collect()
-}
-
-/// The row at `position` in the visible order, or None when out of range.
-pub(crate) fn row_at_visible_position<'a>(
-    rows: &'a [Vec<CellValue>],
-    visible: &[usize],
-    position: usize,
-) -> Option<&'a Vec<CellValue>> {
-    visible.get(position).and_then(|&index| rows.get(index))
 }
 
 fn visible_row_refs<'a>(rows: &'a [Vec<CellValue>], visible: &[usize]) -> Vec<&'a Vec<CellValue>> {

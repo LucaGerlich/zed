@@ -10,6 +10,7 @@ mod navigator_key;
 mod result_panel;
 mod sql_completion;
 pub mod sql_completion_provider;
+mod table_data_editor;
 
 use std::rc::Rc;
 use std::sync::Arc;
@@ -694,18 +695,48 @@ pub fn init(cx: &mut App) {
                 let results = cx.new(ResultPanel::new);
 
                 // Subscribe to ResultPanel events for schema change detection (Feature 4)
-                cx.subscribe(
+                cx.subscribe_in(
                     &results,
-                    |workspace: &mut Workspace, _panel, event: &ResultPanelEvent, cx| match event {
-                        ResultPanelEvent::SchemaChanged(session) => {
-                            if let Some(conn_panel) = workspace.panel::<ConnectionPanel>(cx) {
-                                conn_panel.update(cx, |panel, cx| {
-                                    if let Some(connection_id) =
-                                        panel.connection_for_session(session)
-                                    {
-                                        panel.fetch_schema(connection_id, cx);
-                                    }
-                                });
+                    window,
+                    |workspace: &mut Workspace, _panel, event: &ResultPanelEvent, window, cx| {
+                        match event {
+                            ResultPanelEvent::SchemaChanged(session) => {
+                                if let Some(conn_panel) = workspace.panel::<ConnectionPanel>(cx) {
+                                    conn_panel.update(cx, |panel, cx| {
+                                        if let Some(connection_id) =
+                                            panel.connection_for_session(session)
+                                        {
+                                            panel.fetch_schema(connection_id, cx);
+                                        }
+                                    });
+                                }
+                            }
+                            ResultPanelEvent::OpenDataEditor {
+                                session,
+                                schema,
+                                table,
+                            } => {
+                                let Some(conn_panel) = workspace.panel::<ConnectionPanel>(cx)
+                                else {
+                                    return;
+                                };
+                                let source = {
+                                    let panel = conn_panel.read(cx);
+                                    panel.connection_for_session(session).and_then(
+                                        |connection_id| {
+                                            panel.data_editor_source(connection_id, schema, table)
+                                        },
+                                    )
+                                };
+                                if let Some(source) = source {
+                                    table_data_editor::open_table_data_editor(
+                                        workspace,
+                                        source,
+                                        Some(conn_panel),
+                                        window,
+                                        cx,
+                                    );
+                                }
                             }
                         }
                     },

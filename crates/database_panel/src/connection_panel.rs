@@ -43,6 +43,7 @@ use crate::editor_binding::{
     resolve_editor_connection, stale_binding_paths,
 };
 use crate::navigator_key::{Category, NodeKey, Section};
+use crate::table_data_editor::{EditorSource, TableMeta, TableTarget, open_table_data_editor};
 
 /// A complete string literal for `value`, valid under either setting of
 /// standard_conforming_strings. Plain text is single-quoted. Text with a backslash becomes an
@@ -2498,31 +2499,47 @@ impl ConnectionPanel {
         self.expanded_nodes.contains(key)
     }
 
-    /// Preview table data by executing SELECT * FROM ... (result panel handles LIMIT).
-    fn preview_table(
+    /// What a table's data editor reads from this panel's connection for `connection_id`. None
+    /// while that connection is not open.
+    pub(crate) fn data_editor_source(
         &self,
+        connection_id: ConnectionId,
+        schema: &str,
+        table: &str,
+    ) -> Option<EditorSource> {
+        let session = self.session(connection_id)?;
+        Some(EditorSource {
+            target: TableTarget {
+                connection_id,
+                schema: schema.to_string(),
+                table: table.to_string(),
+            },
+            connection_name: self.connection_name(connection_id),
+            session,
+            runtime: self.runtime(),
+            meta: TableMeta::for_table(self.schema_tree(connection_id), schema, table),
+        })
+    }
+
+    /// Opens the data editor for a table on `connection_id`, or focuses the one already open.
+    pub(crate) fn open_data_editor(
+        &self,
+        connection_id: ConnectionId,
         schema: &str,
         table: &str,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(session) = self.active_session() else {
+        let Some(workspace) = self.workspace.upgrade() else {
             return;
         };
-        let runtime = self.runtime.clone();
-        let sql = format!("SELECT * FROM {}", qualified_table_name(schema, table));
-        let source_table = Some((schema.to_string(), table.to_string()));
-
-        if let Some(workspace) = self.workspace.upgrade() {
-            workspace.update(cx, |workspace, cx| {
-                workspace.open_panel::<ResultPanel>(window, cx);
-                if let Some(result_panel) = workspace.panel::<ResultPanel>(cx) {
-                    result_panel.update(cx, |panel, cx| {
-                        panel.run_statements(vec![sql], session, runtime, source_table, cx);
-                    });
-                }
-            });
-        }
+        let Some(source) = self.data_editor_source(connection_id, schema, table) else {
+            return;
+        };
+        let panel = cx.entity();
+        workspace.update(cx, |workspace, cx| {
+            open_table_data_editor(workspace, source, Some(panel), window, cx);
+        });
     }
 
     /// Generate a SELECT statement for a table and insert it into the active editor.
@@ -3333,7 +3350,7 @@ impl ConnectionPanel {
                     })),
             );
 
-        ListItem::new(id)
+        let table_row = ListItem::new(id)
             .indent_level(depth)
             .indent_step_size(px(12.))
             .spacing(ListItemSpacing::ExtraDense)
@@ -3346,10 +3363,14 @@ impl ConnectionPanel {
             }))
             .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
                 if event.click_count() >= 2 && actionable {
-                    // Double-click: preview table data
-                    this.preview_table(&schema_owned, &table_owned, window, cx);
+                    this.open_data_editor(
+                        key_owned.connection(),
+                        &schema_owned,
+                        &table_owned,
+                        window,
+                        cx,
+                    );
                 } else {
-                    // Single-click: expand/collapse
                     this.toggle_node(&key_owned, cx);
                 }
             }))
@@ -3359,7 +3380,30 @@ impl ConnectionPanel {
                     .gap_1()
                     .child(Icon::new(icon).size(IconSize::XSmall).color(Color::Muted))
                     .child(Label::new(label.to_string()).size(LabelSize::Small)),
-            )
+            );
+
+        if !actionable {
+            return table_row.into_any_element();
+        }
+
+        let panel_handle = cx.entity().downgrade();
+        let connection_id = key.connection();
+        let menu_schema = schema_name.to_string();
+        let menu_table = table_name.to_string();
+        right_click_menu(SharedString::from(format!("table-ctx-{node_id}")))
+            .trigger(move |_, _, _| table_row)
+            .menu(move |window, cx| {
+                let open_handle = panel_handle.clone();
+                let schema = menu_schema.clone();
+                let table = menu_table.clone();
+                ContextMenu::build(window, cx, move |menu, _window, _cx| {
+                    menu.entry("Open data", None, move |window, cx| {
+                        Self::run_on_panel(&open_handle, window, cx, |panel, window, cx| {
+                            panel.open_data_editor(connection_id, &schema, &table, window, cx);
+                        });
+                    })
+                })
+            })
             .into_any_element()
     }
 

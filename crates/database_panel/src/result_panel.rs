@@ -13,9 +13,7 @@ use workspace::Workspace;
 use workspace::dock::{DockPosition, Panel, PanelEvent};
 
 use crate::connection_panel::{escape_sql_identifier, sql_string_literal};
-use crate::data_grid::{
-    DataGrid, GridCallback, SortSpec, TableOptions, render_table, row_at_visible_position,
-};
+use crate::data_grid::{DataGrid, GridCallback, SortSpec, TableOptions, render_table};
 use crate::{PERFORMANCE_ITERATIONS, PERFORMANCE_PAGE_SIZE, PerformanceSample, performance_report};
 use pgblade_core::classifier::classify_sql;
 use pgblade_core::driver::DatabaseSession;
@@ -25,7 +23,7 @@ use pgblade_core::result::{CellValue, ColumnMeta, ExecutionOutcome, METADATA_ROW
 use pgblade_core::sql_split::leading_keyword;
 
 /// Rows requested per round trip for the first page and each "Load more".
-const PAGE_SIZE: usize = 500;
+pub(crate) const PAGE_SIZE: usize = 500;
 /// Rows requested per round trip while "Load all" drains the cursor.
 const LOAD_ALL_CHUNK_SIZE: usize = 5_000;
 /// The grid holds at most this many rows; "Load all" stops here.
@@ -41,6 +39,12 @@ pub enum ResultPanelEvent {
     /// A DDL query (CREATE, ALTER, DROP, TRUNCATE) completed successfully on
     /// this session, so the schema tree of its connection should be refreshed.
     SchemaChanged(Arc<dyn DatabaseSession>),
+    /// The user asked to edit the source table of a result tab in its data editor.
+    OpenDataEditor {
+        session: Arc<dyn DatabaseSession>,
+        schema: String,
+        table: String,
+    },
 }
 
 pub fn register(workspace: &mut Workspace) {
@@ -1159,9 +1163,10 @@ impl ResultPanel {
     }
 
     /// Select a row by index for inline editing.
-    fn select_row(&mut self, row_idx: usize, cx: &mut Context<Self>) {
+    /// `row_index` indexes the grid's rows, so the selection survives sorting and filtering.
+    fn select_row(&mut self, row_index: usize, cx: &mut Context<Self>) {
         if let Some(grid) = self.active_grid_mut() {
-            grid.toggle_selection(row_idx);
+            grid.toggle_selection(row_index);
         }
         cx.notify();
     }
@@ -1175,17 +1180,16 @@ impl ResultPanel {
 
     /// Generate an UPDATE statement for the selected row and open it in a new DDL tab.
     fn edit_selected_row(&mut self, cx: &mut Context<Self>) {
-        let Some(position) = self.active_grid().and_then(DataGrid::selected) else {
-            return;
-        };
         let Some(origin) = self.tabs.get(self.active_tab) else {
             return;
         };
         let ResultState::Success { grid, .. } = &origin.state else {
             return;
         };
-        let visible = grid.visible_indices(&self.filter_text);
-        let Some(row) = row_at_visible_position(grid.rows(), &visible, position) else {
+        let Some(row_index) = grid.visible_selection(&self.filter_text) else {
+            return;
+        };
+        let Some(row) = grid.rows().get(row_index) else {
             return;
         };
         let sql = update_row_sql(
@@ -1197,26 +1201,25 @@ impl ResultPanel {
             "-- Edit the values below and execute with Cmd+Enter\n\
              -- Original row #{}\n\
              -- (Also copied to clipboard)\n\n{sql}",
-            position + 1
+            row_index + 1
         );
         cx.write_to_clipboard(ClipboardItem::new_string(sql));
-        self.open_generated_tab(format!("Edit Row {}", position + 1), text);
+        self.open_generated_tab(format!("Edit Row {}", row_index + 1), text);
         cx.notify();
     }
 
     /// Generate a DELETE statement for the selected row and open it in a new DDL tab.
     fn delete_selected_row(&mut self, cx: &mut Context<Self>) {
-        let Some(position) = self.active_grid().and_then(DataGrid::selected) else {
-            return;
-        };
         let Some(origin) = self.tabs.get(self.active_tab) else {
             return;
         };
         let ResultState::Success { grid, .. } = &origin.state else {
             return;
         };
-        let visible = grid.visible_indices(&self.filter_text);
-        let Some(row) = row_at_visible_position(grid.rows(), &visible, position) else {
+        let Some(row_index) = grid.visible_selection(&self.filter_text) else {
+            return;
+        };
+        let Some(row) = grid.rows().get(row_index) else {
             return;
         };
         let sql = delete_row_sql(
@@ -1228,10 +1231,10 @@ impl ResultPanel {
             "-- Review the DELETE below and execute with Cmd+Enter\n\
              -- Original row #{}\n\
              -- (Also copied to clipboard)\n\n{sql}",
-            position + 1
+            row_index + 1
         );
         cx.write_to_clipboard(ClipboardItem::new_string(sql));
-        self.open_generated_tab(format!("Delete Row {}", position + 1), text);
+        self.open_generated_tab(format!("Delete Row {}", row_index + 1), text);
         cx.notify();
     }
 
@@ -1957,7 +1960,7 @@ impl ResultPanel {
                 grid.row_count(),
                 visible_count,
                 duration_ms,
-                grid.selected(),
+                grid.visible_selection(&self.filter_text),
                 cx,
             ))
     }
@@ -2001,7 +2004,7 @@ impl ResultPanel {
         let center_info = format!("Tab {} / {}", self.active_tab + 1, self.tabs.len());
         // Selected row info
         let selected_info = selected
-            .map(|r| format!("Row {}", r + 1))
+            .map(|row_index| format!("Row {}", row_index + 1))
             .unwrap_or_default();
 
         let mut footer = h_flex()
@@ -2086,6 +2089,25 @@ impl ResultPanel {
                         .tooltip(Tooltip::text("Delete Row"))
                         .on_click(cx.listener(|this, _, _window, cx| this.delete_selected_row(cx))),
                 );
+        }
+
+        let edit_data_target = active.and_then(|tab| {
+            let (schema, table) = tab.source_table.clone()?;
+            Some((tab.session.clone()?, schema, table))
+        });
+        if let Some((session, schema, table)) = edit_data_target {
+            buttons = buttons.child(
+                Button::new("edit-data-btn", "Edit data")
+                    .style(ButtonStyle::Subtle)
+                    .label_size(LabelSize::XSmall)
+                    .on_click(cx.listener(move |_, _, _window, cx| {
+                        cx.emit(ResultPanelEvent::OpenDataEditor {
+                            session: session.clone(),
+                            schema: schema.clone(),
+                            table: table.clone(),
+                        });
+                    })),
+            );
         }
 
         let masking_active = self.data_masking_enabled;
@@ -2269,7 +2291,7 @@ async fn run_script(this: WeakEntity<ResultPanel>, cx: &mut AsyncApp, script: Sc
 
 /// Await a session future on the tokio runtime, turning a join failure into a query error.
 #[cfg(not(test))]
-async fn run_on_runtime<T, Fut>(runtime: &Runtime, future: Fut) -> Result<T, QueryError>
+pub(crate) async fn run_on_runtime<T, Fut>(runtime: &Runtime, future: Fut) -> Result<T, QueryError>
 where
     T: Send + 'static,
     Fut: Future<Output = Result<T, QueryError>> + Send + 'static,
@@ -2285,7 +2307,7 @@ where
 /// The gpui test scheduler rejects activity on tokio worker threads, so tests await the
 /// session future inline. The fake sessions in the tests never block.
 #[cfg(test)]
-async fn run_on_runtime<T, Fut>(_runtime: &Runtime, future: Fut) -> Result<T, QueryError>
+pub(crate) async fn run_on_runtime<T, Fut>(_runtime: &Runtime, future: Fut) -> Result<T, QueryError>
 where
     T: Send + 'static,
     Fut: Future<Output = Result<T, QueryError>> + Send + 'static,
@@ -2319,7 +2341,7 @@ async fn time_read_query(
     })
 }
 
-async fn close_cursor(session: Arc<dyn DatabaseSession>, runtime: &Runtime) {
+pub(crate) async fn close_cursor(session: Arc<dyn DatabaseSession>, runtime: &Runtime) {
     if let Err(error) = run_on_runtime(runtime, async move { session.close_cursor().await }).await {
         tracing::warn!(%error, "failed to close result cursor");
     }
@@ -2453,7 +2475,7 @@ fn statement_preview(statement: &str) -> String {
 }
 
 /// The driver error text followed by the PostgreSQL detail, hint and position when present.
-fn format_query_error(error: &QueryError) -> String {
+pub(crate) fn format_query_error(error: &QueryError) -> String {
     let QueryError::Postgres(details) = error else {
         return error.to_string();
     };

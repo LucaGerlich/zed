@@ -78,16 +78,51 @@ fn filter_is_case_insensitive_and_combines_with_sort() {
 }
 
 #[test]
-fn edit_row_picks_the_underlying_row_after_sorting() {
+fn selection_follows_its_row_through_sorting() {
+    let mut grid = DataGrid::new(vec![integer_column("id")], integer_rows(&[3, 1, 2]));
+    grid.toggle_selection(0);
+    grid.toggle_sort(0);
+    assert_eq!(grid.selected(), Some(0));
+    assert_eq!(grid.visible_selection(""), Some(0));
+    assert!(matches!(
+        grid.rows()[0].first(),
+        Some(CellValue::Integer(3))
+    ));
+    assert_eq!(*grid.visible_indices(""), vec![1, 2, 0]);
+}
+
+#[test]
+fn selection_is_hidden_when_its_row_is_filtered_out() {
     let rows = vec![
-        vec![CellValue::Integer(1), CellValue::Text("a".to_string())],
-        vec![CellValue::Integer(3), CellValue::Text("b".to_string())],
-        vec![CellValue::Integer(2), CellValue::Text("c".to_string())],
+        vec![CellValue::Text("alpha".to_string())],
+        vec![CellValue::Text("beta".to_string())],
     ];
-    let visible = visible_row_indices(&rows, "", sort_by(0, false));
-    let row = row_at_visible_position(&rows, &visible, 0).expect("first visible row");
-    assert!(matches!(row.first(), Some(CellValue::Integer(3))));
-    assert!(row_at_visible_position(&rows, &visible, 3).is_none());
+    let mut grid = DataGrid::new(vec![text_column("name")], rows);
+    grid.toggle_selection(1);
+    assert_eq!(grid.visible_selection("beta"), Some(1));
+    assert_eq!(grid.visible_selection("alpha"), None);
+    assert_eq!(grid.selected(), Some(1));
+}
+
+#[test]
+fn filter_change_invalidates_the_cached_visible_order() {
+    let rows = vec![
+        vec![CellValue::Text("alpha".to_string())],
+        vec![CellValue::Text("beta".to_string())],
+        vec![CellValue::Text("alphabet".to_string())],
+    ];
+    let mut grid = DataGrid::new(vec![text_column("name")], rows);
+    assert_eq!(*grid.refresh_visible_indices("alpha"), vec![0, 2]);
+    assert_eq!(*grid.refresh_visible_indices("beta"), vec![1]);
+    assert_eq!(*grid.visible_indices("alpha"), vec![0, 2]);
+}
+
+#[test]
+fn sort_change_invalidates_the_cached_visible_order() {
+    let mut grid = DataGrid::new(vec![integer_column("id")], integer_rows(&[3, 1, 2]));
+    assert_eq!(*grid.refresh_visible_indices(""), vec![0, 1, 2]);
+    grid.toggle_sort(0);
+    assert_eq!(*grid.refresh_visible_indices(""), vec![1, 2, 0]);
 }
 
 #[test]
@@ -121,6 +156,14 @@ fn integer_rows(values: &[i64]) -> Vec<Vec<CellValue>> {
         .iter()
         .map(|&value| vec![CellValue::Integer(value)])
         .collect()
+}
+
+fn text_column(name: &str) -> ColumnMeta {
+    ColumnMeta {
+        name: name.to_string(),
+        type_name: "text".to_string(),
+        nullable: false,
+    }
 }
 
 fn integer_column(name: &str) -> ColumnMeta {
