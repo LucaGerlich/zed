@@ -3169,15 +3169,35 @@ fn set_timeout_action(workspace: &mut Workspace, window: &mut Window, cx: &mut C
         execute_system_query(workspace, sql, window, cx);
         return;
     };
-    let timeout = selected.trim();
-
-    let sql = if timeout.parse::<u32>().is_ok() {
-        format!("SET statement_timeout = '{}s'", timeout)
-    } else {
-        format!("SET statement_timeout = '{}'", timeout)
+    let Some(timeout) = statement_timeout_value(selected.trim()) else {
+        show_result_message(
+            workspace,
+            "Select a timeout such as 500, 30s, 5min or 1h",
+            window,
+            cx,
+        );
+        return;
     };
 
+    let sql = format!("SET statement_timeout = '{timeout}'");
     execute_system_query(workspace, &sql, window, cx);
+}
+
+/// A plain number means seconds. Only digits and a PostgreSQL time unit are accepted, because
+/// the value is placed into a SET statement.
+fn statement_timeout_value(input: &str) -> Option<String> {
+    let unit_start = input
+        .find(|character: char| !character.is_ascii_digit())
+        .unwrap_or(input.len());
+    let (digits, unit) = input.split_at(unit_start);
+    if digits.is_empty() {
+        return None;
+    }
+    match unit {
+        "" => Some(format!("{digits}s")),
+        "ms" | "s" | "min" | "h" | "d" => Some(format!("{digits}{unit}")),
+        _ => None,
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -3391,6 +3411,8 @@ fn compare_explain_action(
         return;
     };
     let runtime = conn_panel.read(cx).runtime();
+    let environment = active_environment(&conn_panel, cx);
+    let from_non_sql_buffer = !is_sql_editor(editor.read(cx), cx);
 
     let explain1 = format!(
         "EXPLAIN (ANALYZE, COSTS, BUFFERS, FORMAT JSON) {}",
@@ -3405,83 +3427,80 @@ fn compare_explain_action(
     let Some(result_panel) = workspace.panel::<ResultPanel>(cx) else {
         return;
     };
+    // Both plans run on the user connection, so they wait for an idle result panel.
+    if result_panel.read(cx).is_busy_or_owns_cursor() {
+        show_result_message(workspace, COMPARE_BUSY_MESSAGE, window, cx);
+        return;
+    }
 
-    result_panel.update(cx, |panel, cx| {
-        // Show loading
-        panel.show_ddl("Comparing query plans...".to_string(), cx);
+    run_with_confirmation(
+        &[query1.clone(), query2.clone()],
+        environment,
+        from_non_sql_buffer,
+        window,
+        cx,
+        move |app| {
+            result_panel.update(app, |panel, cx| {
+                panel.show_ddl("Comparing query plans...".to_string(), cx);
 
-        let tab_idx = panel.tabs.len() - 1;
+                let tab_idx = panel.tabs.len() - 1;
+                let q1 = query1.clone();
+                let q2 = query2.clone();
 
-        let session1: Arc<dyn DatabaseSession> = session.clone();
-        let session2: Arc<dyn DatabaseSession> = session;
-        let runtime1: Arc<Runtime> = runtime.clone();
-        let runtime2: Arc<Runtime> = runtime;
-        let q1 = query1.clone();
-        let q2 = query2.clone();
+                cx.spawn(async move |this, cx| {
+                    let plan1 = explain_plan_text(session.clone(), runtime.clone(), explain1).await;
+                    let plan2 = explain_plan_text(session, runtime, explain2).await;
 
-        cx.spawn(async move |this, cx| {
-            let result1 = runtime1
-                .spawn({
-                    let session = session1;
-                    let sql = explain1;
-                    async move { session.execute(&sql).await }
-                })
-                .await;
+                    let formatted1 = result_panel::format_explain_plan(&plan1);
+                    let formatted2 = result_panel::format_explain_plan(&plan2);
 
-            let result2 = runtime2
-                .spawn({
-                    let session = session2;
-                    let sql = explain2;
-                    async move { session.execute(&sql).await }
-                })
-                .await;
-
-            let plan1 = match result1 {
-                Ok(Ok(rs)) => rs
-                    .rows
-                    .first()
-                    .and_then(|r| r.first())
-                    .map(|c| c.display())
-                    .unwrap_or_else(|| "Plan 1 failed".to_string()),
-                Ok(Err(e)) => format!("Plan 1 error: {e}"),
-                Err(e) => format!("Plan 1 execution failed: {e}"),
-            };
-
-            let plan2 = match result2 {
-                Ok(Ok(rs)) => rs
-                    .rows
-                    .first()
-                    .and_then(|r| r.first())
-                    .map(|c| c.display())
-                    .unwrap_or_else(|| "Plan 2 failed".to_string()),
-                Ok(Err(e)) => format!("Plan 2 error: {e}"),
-                Err(e) => format!("Plan 2 execution failed: {e}"),
-            };
-
-            let formatted1 = result_panel::format_explain_plan(&plan1);
-            let formatted2 = result_panel::format_explain_plan(&plan2);
-
-            let comparison = format!(
-                "=== Query Plan Comparison ===\n\n\
+                    let comparison = format!(
+                        "=== Query Plan Comparison ===\n\n\
                  --- Query 1 ---\n{}\n\n\
                  --- Plan 1 ---\n{}\n\n\
                  ===============\n\n\
                  --- Query 2 ---\n{}\n\n\
                  --- Plan 2 ---\n{}\n",
-                q1, formatted1, q2, formatted2
-            );
+                        q1, formatted1, q2, formatted2
+                    );
 
-            this.update(cx, |panel, cx| {
-                if let Some(tab) = panel.tabs.get_mut(tab_idx) {
-                    tab.state = result_panel::ResultState::Ddl(comparison);
-                    tab.label = "Plan Compare".to_string();
-                }
-                cx.notify();
-            })
-            .ok();
-        })
-        .detach();
-    });
+                    this.update(cx, |panel, cx| {
+                        if let Some(tab) = panel.tabs.get_mut(tab_idx) {
+                            tab.state = result_panel::ResultState::Ddl(comparison);
+                            tab.label = "Plan Compare".to_string();
+                        }
+                        cx.notify();
+                    })
+                    .ok();
+                })
+                .detach();
+            });
+        },
+    );
+}
+
+const COMPARE_BUSY_MESSAGE: &str = "Finish or close the current result before comparing plans";
+
+/// Runs one EXPLAIN ANALYZE on the user connection and returns the plan text. Errors are
+/// rendered into the text so a failed plan is shown next to the other one.
+async fn explain_plan_text(
+    session: Arc<dyn DatabaseSession>,
+    runtime: Arc<Runtime>,
+    sql: String,
+) -> String {
+    let outcome = runtime
+        .spawn(async move { session.execute_user(&sql, PERFORMANCE_PAGE_SIZE).await })
+        .await;
+    match outcome {
+        Ok(Ok(ExecutionOutcome::Rows { rows, .. })) => rows
+            .first()
+            .and_then(|row| row.first())
+            .map(|cell| cell.display())
+            .unwrap_or_else(|| "No plan returned".to_string()),
+        Ok(Ok(ExecutionOutcome::Command { .. })) => "No plan returned".to_string(),
+        Ok(Err(error)) => format!("Plan error: {error}"),
+        Err(error) => format!("Plan execution failed: {error}"),
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -3756,30 +3775,51 @@ fn analyze_query_performance_action(
         return;
     }
 
-    result_panel.update(cx, |panel, cx| {
-        panel.show_ddl(
-            format!("Running performance analysis ({PERFORMANCE_ITERATIONS} iterations)..."),
-            cx,
-        );
-        let tab_idx = panel.tabs.len().saturating_sub(1);
+    // The analysis runs the query several times, so it is confirmed like any other run.
+    let environment = active_environment(&conn_panel, cx);
+    let from_non_sql_buffer = !is_sql_editor(editor.read(cx), cx);
+    let confirmed_sql = sql.clone();
+    run_with_confirmation(
+        std::slice::from_ref(&sql),
+        environment,
+        from_non_sql_buffer,
+        window,
+        cx,
+        move |app| {
+            result_panel.update(app, |panel, cx| {
+                panel.show_ddl(
+                    format!(
+                        "Running performance analysis ({PERFORMANCE_ITERATIONS} iterations)..."
+                    ),
+                    cx,
+                );
+                let tab_idx = panel.tabs.len().saturating_sub(1);
 
-        cx.spawn(async move |this, cx| {
-            let report = match run_performance_samples(session, runtime, sql.clone()).await {
-                Ok(samples) => performance_report(&sql, &samples),
-                Err(message) => format!("Performance analysis failed: {message}"),
-            };
+                cx.spawn(async move |this, cx| {
+                    let report = match run_performance_samples(
+                        session,
+                        runtime,
+                        confirmed_sql.clone(),
+                    )
+                    .await
+                    {
+                        Ok(samples) => performance_report(&confirmed_sql, &samples),
+                        Err(message) => format!("Performance analysis failed: {message}"),
+                    };
 
-            this.update(cx, |panel, cx| {
-                if let Some(tab) = panel.tabs.get_mut(tab_idx) {
-                    tab.state = result_panel::ResultState::Ddl(report);
-                    tab.label = "Perf Analysis".to_string();
-                }
-                cx.notify();
-            })
-            .ok();
-        })
-        .detach();
-    });
+                    this.update(cx, |panel, cx| {
+                        if let Some(tab) = panel.tabs.get_mut(tab_idx) {
+                            tab.state = result_panel::ResultState::Ddl(report);
+                            tab.label = "Perf Analysis".to_string();
+                        }
+                        cx.notify();
+                    })
+                    .ok();
+                })
+                .detach();
+            });
+        },
+    );
 }
 
 async fn run_performance_samples(
@@ -4911,6 +4951,18 @@ mod tests {
         );
         assert_eq!(empty_run_message(false, true), "No SQL statement at cursor");
         assert_eq!(empty_run_message(true, false), "No SQL statement at cursor");
+    }
+
+    #[test]
+    fn statement_timeout_accepts_numbers_and_postgres_units_only() {
+        assert_eq!(statement_timeout_value("30").as_deref(), Some("30s"));
+        assert_eq!(statement_timeout_value("500ms").as_deref(), Some("500ms"));
+        assert_eq!(statement_timeout_value("5min").as_deref(), Some("5min"));
+        assert_eq!(statement_timeout_value("1h").as_deref(), Some("1h"));
+        assert_eq!(statement_timeout_value("'; DROP TABLE t; --"), None);
+        assert_eq!(statement_timeout_value("30s; SELECT 1"), None);
+        assert_eq!(statement_timeout_value("min"), None);
+        assert_eq!(statement_timeout_value(""), None);
     }
 
     #[test]
