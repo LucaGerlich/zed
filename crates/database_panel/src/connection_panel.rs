@@ -124,12 +124,12 @@ pub(crate) fn qualified_name_sql(input: &str) -> Option<String> {
     Some(join_quoted_parts(&parts))
 }
 
-/// Schema and table as SQL string literals for catalog filters. An unqualified name resolves in
-/// `current_schema()`, the schema PostgreSQL itself would pick for it.
-/// The CREATE statement for a table, view, or materialized view in `tree`.
-pub(crate) fn table_ddl(tree: &SchemaTree, schema: &str, table: &str) -> Option<String> {
-    let entry = tree
-        .schemas
+fn table_entry<'tree>(
+    tree: &'tree SchemaTree,
+    schema: &str,
+    table: &str,
+) -> Option<&'tree TableEntry> {
+    tree.schemas
         .iter()
         .find(|s| s.info.name == schema)
         .and_then(|s| {
@@ -138,10 +138,19 @@ pub(crate) fn table_ddl(tree: &SchemaTree, schema: &str, table: &str) -> Option<
                 .chain(s.views.iter())
                 .chain(s.materialized_views.iter())
                 .find(|t| t.info.name == table)
-        })?;
-    Some(ConnectionPanel::generate_ddl(entry))
+        })
 }
 
+pub(crate) fn table_ddl(tree: &SchemaTree, schema: &str, table: &str) -> Option<String> {
+    table_entry(tree, schema, table).map(ConnectionPanel::generate_ddl)
+}
+
+pub(crate) fn table_kind(tree: &SchemaTree, schema: &str, table: &str) -> Option<TableKind> {
+    table_entry(tree, schema, table).map(|entry| entry.info.kind)
+}
+
+/// Schema and table as SQL string literals for catalog filters. An unqualified name resolves in
+/// `current_schema()`, the schema PostgreSQL itself would pick for it.
 pub(crate) fn schema_and_table_literals(input: &str) -> Option<(String, String)> {
     let parts = qualified_name_parts(input)?;
     match parts.as_slice() {

@@ -1,7 +1,4 @@
-//! The sections of the table structure view, built from the rows of the structure queries.
-//! Nothing here touches the database or the UI, so the layout is tested from fixture rows.
-
-use pgblade_core::schema::ConstraintKind;
+use pgblade_core::schema::{ConstraintKind, TableKind};
 use pgblade_postgres::introspection::{
     ColumnRow, ConstraintRow, Identity, IndexRow, PartitionRole, PartitionRow, TableStructureRows,
     TriggerRow,
@@ -38,8 +35,12 @@ pub(crate) struct TableSection {
     pub(crate) empty_text: &'static str,
 }
 
-pub(crate) fn build_sections(structure: &TableStructureRows, ddl: Option<&str>) -> Vec<Section> {
-    vec![
+pub(crate) fn build_sections(
+    structure: &TableStructureRows,
+    ddl: Option<&str>,
+    kind: Option<TableKind>,
+) -> Vec<Section> {
+    let sections = vec![
         table_section(
             "Columns",
             COLUMN_HEADERS,
@@ -74,7 +75,23 @@ pub(crate) fn build_sections(structure: &TableStructureRows, ddl: Option<&str>) 
             title: "DDL",
             body: SectionBody::Text(ddl.unwrap_or(NOT_LOADED).to_string()),
         },
-    ]
+    ];
+    sections
+        .into_iter()
+        .filter(|section| section_applies(section.title, kind))
+        .collect()
+}
+
+fn section_applies(title: &str, kind: Option<TableKind>) -> bool {
+    let Some(kind) = kind else {
+        return true;
+    };
+    match title {
+        "Constraints" | "Partitions" => kind == TableKind::Table,
+        "Indexes" => matches!(kind, TableKind::Table | TableKind::MaterializedView),
+        "Triggers" => matches!(kind, TableKind::Table | TableKind::View),
+        _ => true,
+    }
 }
 
 fn table_section(
@@ -176,7 +193,6 @@ fn trigger_rows(triggers: &[TriggerRow]) -> Vec<Vec<String>> {
         .collect()
 }
 
-/// The parent row comes first, then the children by name.
 fn partition_rows(partitions: &[PartitionRow]) -> Vec<Vec<String>> {
     let mut ordered: Vec<&PartitionRow> = partitions.iter().collect();
     ordered.sort_by(|left, right| {
@@ -208,9 +224,8 @@ fn yes_no(flag: bool, when_true: &str, when_false: &str) -> String {
     (if flag { when_true } else { when_false }).to_string()
 }
 
-/// Sizes in the units PostgreSQL itself uses in `pg_size_pretty`, one decimal above bytes.
 pub(crate) fn format_size(bytes: i64) -> String {
-    const UNITS: [&str; 4] = ["kB", "MB", "GB", "TB"];
+    const UNITS: [&str; 5] = ["kB", "MB", "GB", "TB", "PB"];
     if bytes < 1024 {
         return format!("{bytes} bytes");
     }
@@ -261,7 +276,7 @@ mod tests {
 
     #[test]
     fn sections_keep_their_titles_in_order() {
-        let titles: Vec<&str> = build_sections(&empty_structure(), None)
+        let titles: Vec<&str> = build_sections(&empty_structure(), None, None)
             .iter()
             .map(|section| section.title)
             .collect();
@@ -294,7 +309,7 @@ mod tests {
             ..empty_structure()
         };
 
-        let sections = build_sections(&structure, None);
+        let sections = build_sections(&structure, None, None);
         let rows = &table_at(&sections, "Columns").rows;
 
         let names: Vec<&str> = rows.iter().map(|row| row[0].as_str()).collect();
@@ -320,7 +335,7 @@ mod tests {
             ..empty_structure()
         };
 
-        let sections = build_sections(&structure, None);
+        let sections = build_sections(&structure, None, None);
         let rows = &table_at(&sections, "Columns").rows;
 
         assert_eq!(rows[0][5], "identity, always");
@@ -353,7 +368,7 @@ mod tests {
             ..empty_structure()
         };
 
-        let sections = build_sections(&structure, None);
+        let sections = build_sections(&structure, None, None);
         let rows = &table_at(&sections, "Constraints").rows;
 
         assert_eq!(rows[0], ["PRIMARY KEY", "orders_pkey", "PRIMARY KEY (id)"]);
@@ -389,7 +404,7 @@ mod tests {
             ..empty_structure()
         };
 
-        let sections = build_sections(&structure, None);
+        let sections = build_sections(&structure, None, None);
         let rows = &table_at(&sections, "Indexes").rows;
 
         assert_eq!(rows[0][2], "yes");
@@ -428,7 +443,7 @@ mod tests {
             ..empty_structure()
         };
 
-        let sections = build_sections(&structure, None);
+        let sections = build_sections(&structure, None, None);
         let rows = &table_at(&sections, "Triggers").rows;
 
         assert_eq!(rows[0][2], "yes");
@@ -467,19 +482,46 @@ mod tests {
             ..empty_structure()
         };
 
-        let sections = build_sections(&structure, None);
+        let sections = build_sections(&structure, None, None);
         let rows = &table_at(&sections, "Partitions").rows;
 
         assert_eq!(rows[0][0], "partition of sales.events");
         assert!(rows[0][1].starts_with("FOR VALUES FROM"));
-        assert_eq!(rows[1], ["sales.events_2026_02", rows[1][1].as_str()]);
-        assert!(rows[1][1].starts_with("FOR VALUES FROM"));
+        assert_eq!(rows[1][0], "sales.events_2026_02");
+        assert_eq!(
+            rows[1][1],
+            "FOR VALUES FROM ('2026-02-01 00:00:00+00') TO ('2026-03-01 00:00:00+00')"
+        );
         assert_eq!(rows[2], ["sales.events_default", "DEFAULT"]);
     }
 
     #[test]
+    fn views_show_only_the_sections_they_can_have() {
+        let titles: Vec<&str> = build_sections(&empty_structure(), None, Some(TableKind::View))
+            .iter()
+            .map(|section| section.title)
+            .collect();
+        assert_eq!(titles, ["Columns", "Triggers", "DDL"]);
+    }
+
+    #[test]
+    fn materialized_views_have_indexes_but_no_triggers_or_partitions() {
+        let titles: Vec<&str> =
+            build_sections(&empty_structure(), None, Some(TableKind::MaterializedView))
+                .iter()
+                .map(|section| section.title)
+                .collect();
+        assert_eq!(titles, ["Columns", "Indexes", "DDL"]);
+    }
+
+    #[test]
+    fn size_reaches_petabytes() {
+        assert_eq!(format_size(1024_i64.pow(5)), "1.0 PB");
+    }
+
+    #[test]
     fn unpartitioned_table_has_no_partition_rows() {
-        let sections = build_sections(&empty_structure(), None);
+        let sections = build_sections(&empty_structure(), None, None);
         let partitions = table_at(&sections, "Partitions");
         assert!(partitions.rows.is_empty());
         assert_eq!(partitions.empty_text, "Not partitioned");
@@ -487,14 +529,14 @@ mod tests {
 
     #[test]
     fn ddl_section_shows_the_text_or_says_it_is_loading() {
-        let sections = build_sections(&empty_structure(), Some("CREATE TABLE orders ();"));
+        let sections = build_sections(&empty_structure(), Some("CREATE TABLE orders ();"), None);
         let ddl = sections
             .iter()
             .find(|section| section.title == "DDL")
             .expect("DDL section should exist");
         assert!(matches!(&ddl.body, SectionBody::Text(text) if text == "CREATE TABLE orders ();"));
 
-        let sections = build_sections(&empty_structure(), None);
+        let sections = build_sections(&empty_structure(), None, None);
         let ddl = sections
             .iter()
             .find(|section| section.title == "DDL")

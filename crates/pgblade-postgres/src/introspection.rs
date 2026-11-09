@@ -352,7 +352,6 @@ pub struct PartitionRow {
     pub bound: Option<String>,
 }
 
-/// Everything the table structure view shows for one table.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct TableStructureRows {
     pub columns: Vec<ColumnRow>,
@@ -362,7 +361,6 @@ pub struct TableStructureRows {
     pub partitions: Vec<PartitionRow>,
 }
 
-/// Runs the structure queries one after another on the session's metadata connection.
 pub async fn fetch_table_structure(
     session: &dyn DatabaseSession,
     schema: &str,

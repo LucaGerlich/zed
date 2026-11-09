@@ -1,13 +1,11 @@
-//! The table structure view: a center-pane tab that shows one table's columns, constraints,
-//! indexes, triggers, partitions and DDL. Each (connection, table) has at most one tab.
-
 mod sections;
 
 use std::sync::Arc;
 
 use editor::Editor;
-use gpui::{App, Context, Entity, EventEmitter, FocusHandle, Focusable, Render, Window, div};
+use gpui::{App, Context, Entity, EventEmitter, FocusHandle, Focusable, Render, Task, Window, div};
 use tokio::runtime::Runtime;
+use tokio::task::AbortHandle;
 use ui::prelude::*;
 use ui::{Button, ButtonStyle, Icon, IconName, Label, LabelSize};
 use workspace::notifications::NotificationId;
@@ -17,10 +15,11 @@ use pgblade_core::completion::{Resolution, resolve_object_at};
 use pgblade_core::connection::ConnectionId;
 use pgblade_core::driver::DatabaseSession;
 use pgblade_core::error::QueryError;
+use pgblade_core::schema::TableKind;
 use pgblade_postgres::introspection::{TableStructureRows, fetch_table_structure};
 
-use crate::connection_panel::{ConnectionPanel, table_ddl};
-use crate::result_panel::{format_query_error, run_on_runtime};
+use crate::connection_panel::{ConnectionPanel, table_ddl, table_kind};
+use crate::result_panel::format_query_error;
 use crate::table_data_editor::TableTarget;
 use crate::{TableStructure, focused_editor, resolve_editor_target, statement_source_from_editor};
 use sections::{Section, SectionBody, TableSection, build_sections};
@@ -35,6 +34,7 @@ pub(crate) struct StructureSource {
     pub(crate) session: Arc<dyn DatabaseSession>,
     pub(crate) runtime: Arc<Runtime>,
     pub(crate) ddl: Option<String>,
+    pub(crate) kind: Option<TableKind>,
 }
 
 pub struct StructureView {
@@ -45,9 +45,22 @@ pub struct StructureView {
     session: Arc<dyn DatabaseSession>,
     runtime: Arc<Runtime>,
     ddl: Option<String>,
+    kind: Option<TableKind>,
     sections: Vec<Section>,
     loading: bool,
     error: Option<String>,
+    /// Dropping the task abandons the pending load, so a closed tab never writes back.
+    load_task: Option<Task<()>>,
+    /// Aborts the query task on the runtime when the view drops, which stops the wait for it.
+    load_abort: Option<AbortHandle>,
+}
+
+impl Drop for StructureView {
+    fn drop(&mut self) {
+        if let Some(abort) = self.load_abort.take() {
+            abort.abort();
+        }
+    }
 }
 
 impl StructureView {
@@ -68,13 +81,15 @@ impl StructureView {
             session: source.session,
             runtime: source.runtime,
             ddl: source.ddl,
+            kind: source.kind,
             sections: Vec::new(),
             loading: false,
             error: None,
+            load_task: None,
+            load_abort: None,
         }
     }
 
-    /// Runs every structure query on a background task and shows the result when it lands.
     fn load(&mut self, cx: &mut Context<Self>) {
         if self.loading {
             return;
@@ -84,22 +99,26 @@ impl StructureView {
         cx.notify();
 
         let session = Arc::clone(&self.session);
-        let runtime = Arc::clone(&self.runtime);
         let schema = self.target.schema.clone();
         let table = self.target.table.clone();
-        cx.spawn(async move |this, cx| {
-            let outcome = run_on_runtime(&runtime, async move {
-                fetch_table_structure(session.as_ref(), &schema, &table).await
-            })
-            .await;
+        let query = self
+            .runtime
+            .spawn(async move { fetch_table_structure(session.as_ref(), &schema, &table).await });
+        self.load_abort = Some(query.abort_handle());
+        self.load_task = Some(cx.spawn(async move |this, cx| {
+            let outcome = match query.await {
+                Ok(outcome) => outcome,
+                Err(join_error) => Err(QueryError::Other {
+                    message: format!("runtime error: {join_error}"),
+                }),
+            };
             if this
                 .update(cx, |view, cx| view.finish_load(outcome, cx))
                 .is_err()
             {
                 tracing::debug!("structure view closed before its load finished");
             }
-        })
-        .detach();
+        }));
     }
 
     fn finish_load(
@@ -110,7 +129,7 @@ impl StructureView {
         self.loading = false;
         match outcome {
             Ok(structure) => {
-                self.sections = build_sections(&structure, self.ddl.as_deref());
+                self.sections = build_sections(&structure, self.ddl.as_deref(), self.kind);
                 self.error = None;
             }
             Err(error) => {
@@ -135,13 +154,15 @@ impl StructureView {
             let current = {
                 let panel = panel.read(cx);
                 panel.session(self.target.connection_id).map(|session| {
-                    let ddl = panel
-                        .schema_tree(self.target.connection_id)
+                    let tree = panel.schema_tree(self.target.connection_id);
+                    let ddl = tree
                         .and_then(|tree| table_ddl(tree, &self.target.schema, &self.target.table));
-                    (session, panel.runtime(), ddl)
+                    let kind = tree
+                        .and_then(|tree| table_kind(tree, &self.target.schema, &self.target.table));
+                    (session, panel.runtime(), ddl, kind)
                 })
             };
-            let Some((session, runtime, ddl)) = current else {
+            let Some((session, runtime, ddl, kind)) = current else {
                 self.sections.clear();
                 self.error = Some(DISCONNECTED.to_string());
                 cx.notify();
@@ -150,13 +171,13 @@ impl StructureView {
             self.session = session;
             self.runtime = runtime;
             self.ddl = ddl;
+            self.kind = kind;
         }
         self.load(cx);
     }
 }
 
 impl ConnectionPanel {
-    /// The inputs a structure view needs for a table, or None when the connection has no session.
     pub(crate) fn structure_source(
         &self,
         connection_id: pgblade_core::connection::ConnectionId,
@@ -176,11 +197,13 @@ impl ConnectionPanel {
             ddl: self
                 .schema_tree(connection_id)
                 .and_then(|tree| table_ddl(tree, schema, table)),
+            kind: self
+                .schema_tree(connection_id)
+                .and_then(|tree| table_kind(tree, schema, table)),
         })
     }
 }
 
-/// Opens the structure view of a table in `workspace`, or focuses the one already open.
 pub(crate) fn open_structure_view(
     workspace: &mut Workspace,
     source: StructureSource,
@@ -329,8 +352,6 @@ fn render_table(table: &TableSection) -> impl IntoElement {
         .children(rows)
 }
 
-/// Shows the structure of the table the focused SQL editor points at: the selection when there
-/// is one, otherwise the identifier under the cursor. The table resolves on the editor's connection.
 pub(crate) fn table_structure_action(
     workspace: &mut Workspace,
     window: &mut Window,
