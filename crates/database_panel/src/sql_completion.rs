@@ -64,6 +64,10 @@ impl SqlCompletionDelegate {
 impl PickerDelegate for SqlCompletionDelegate {
     type ListItem = ui::ListItem;
 
+    fn name() -> &'static str {
+        "SqlCompletion"
+    }
+
     fn match_count(&self) -> usize {
         self.filtered.len()
     }

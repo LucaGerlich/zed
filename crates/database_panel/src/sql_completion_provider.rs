@@ -108,6 +108,8 @@ impl CompletionProvider for SqlCompletionProvider {
                     snippet_deduplication_key: None,
                     insert_text_mode: None,
                     confirm: None,
+                    group: None,
+                    icon_color: None,
                 }
             })
             .collect();

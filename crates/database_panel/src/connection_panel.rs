@@ -1718,7 +1718,7 @@ impl ConnectionPanel {
             if self.is_expanded(&cols_id) {
                 for col in &table.columns {
                     let col_icon = if col.is_primary_key {
-                        Some(IconName::LockOutlined)
+                        Some(IconName::Lock)
                     } else {
                         Some(IconName::Dash)
                     };
@@ -1742,7 +1742,7 @@ impl ConnectionPanel {
                 &format!("Constraints ({})", table.constraints.len()),
                 depth + 1,
                 !table.constraints.is_empty(),
-                Some(IconName::LockOutlined),
+                Some(IconName::Lock),
                 cx,
             ));
             if self.is_expanded(&con_id) {
@@ -1752,7 +1752,7 @@ impl ConnectionPanel {
                         &format!("{} ({})", c.name, c.kind.label()),
                         depth + 2,
                         false,
-                        Some(IconName::LockOutlined),
+                        Some(IconName::Lock),
                         cx,
                     ));
                 }
@@ -1788,7 +1788,7 @@ impl ConnectionPanel {
                 &format!("Indexes ({})", table.indexes.len()),
                 depth + 1,
                 !table.indexes.is_empty(),
-                Some(IconName::ListFilter),
+                Some(IconName::Filter),
                 cx,
             ));
             if self.is_expanded(&idx_id) {
@@ -1799,7 +1799,7 @@ impl ConnectionPanel {
                         &format!("{} ({}{})", idx.name, idx.index_type, unique),
                         depth + 2,
                         false,
-                        Some(IconName::ListFilter),
+                        Some(IconName::Filter),
                         cx,
                     ));
                 }
@@ -2032,7 +2032,7 @@ impl ConnectionPanel {
                 (
                     "admin:settings",
                     "Server Settings",
-                    IconName::ListFilter,
+                    IconName::Filter,
                     "SELECT name, setting, unit, short_desc \
                      FROM pg_settings WHERE source != 'default' ORDER BY name",
                 ),
@@ -2058,7 +2058,7 @@ impl ConnectionPanel {
                 (
                     "admin:locks",
                     "Lock Monitor",
-                    IconName::LockOutlined,
+                    IconName::Lock,
                     "SELECT blocked_locks.pid AS blocked_pid, \
                      LEFT(blocked_activity.query, 100) AS blocked_query, \
                      blocking_locks.pid AS blocking_pid, \
@@ -2174,7 +2174,7 @@ impl ConnectionPanel {
                             })),
                     )
                     .child(
-                        IconButton::new("tb-locks", IconName::LockOutlined)
+                        IconButton::new("tb-locks", IconName::Lock)
                             .icon_size(IconSize::XSmall)
                             .style(ButtonStyle::Subtle)
                             .tooltip(Tooltip::text("View Locks"))
@@ -2304,7 +2304,7 @@ impl ConnectionPanel {
                             })),
                     )
                     .child(
-                        IconButton::new("tb-settings", IconName::ListFilter)
+                        IconButton::new("tb-settings", IconName::Filter)
                             .icon_size(IconSize::XSmall)
                             .style(ButtonStyle::Subtle)
                             .tooltip(Tooltip::text("Server Settings"))

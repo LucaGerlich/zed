@@ -1,6 +1,6 @@
-use gpui::{Context, Empty, IntoElement, ParentElement, Render, Subscription, WeakEntity, Window};
+use gpui::{App, Context, Empty, IntoElement, ParentElement, Render, Subscription, WeakEntity, Window};
 use ui::{ButtonLike, Color, Icon, IconName, IconSize, Label, LabelSize, Tooltip, prelude::*};
-use workspace::{StatusItemView, Workspace, item::ItemHandle};
+use workspace::{HideStatusItem, StatusItemView, Workspace, item::ItemHandle};
 
 use pgblade_core::connection::Environment;
 
@@ -90,6 +90,10 @@ impl Render for DatabaseStatusItem {
 }
 
 impl StatusItemView for DatabaseStatusItem {
+    fn hide_setting(&self, _: &App) -> Option<HideStatusItem> {
+        None
+    }
+
     fn set_active_pane_item(
         &mut self,
         _active_pane_item: Option<&dyn ItemHandle>,
