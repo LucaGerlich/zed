@@ -113,7 +113,7 @@ impl UserConnection {
         // the user's transaction would abort it.
         if split_statements(sql).len() > 1 {
             return Err(QueryError::Other {
-                message: "multiple statements in one execution are not supported".to_string(),
+                message: "Multiple statements in one execution are not supported — run them one at a time".to_string(),
             });
         }
 
