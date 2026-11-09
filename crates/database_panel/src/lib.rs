@@ -2623,7 +2623,10 @@ fn generate_alter_table_action(
         return;
     };
     let table_name = selected.trim();
-    let table_sql = connection_panel::quoted_identifier(table_name);
+    let Some(table_sql) = connection_panel::qualified_name_sql(table_name) else {
+        show_result_message(workspace, "Select a table name to generate SQL", window, cx);
+        return;
+    };
 
     let sql = format!(
         "-- Add column\n\
@@ -2652,12 +2655,11 @@ fn generate_alter_table_action(
 /// Reads the target table name from the editor selection.
 /// One INSERT per non-empty CSV data line, in order. Empty cells and NULL become NULL.
 fn csv_insert_statements(
-    table_name: &str,
+    table_sql: &str,
     headers: &[&str],
     data_lines: &[&str],
     delimiter: char,
 ) -> Vec<String> {
-    let table_sql = connection_panel::quoted_identifier(table_name);
     let col_list = headers
         .iter()
         .map(|header| connection_panel::quoted_identifier(header))
@@ -2709,6 +2711,10 @@ fn import_csv_execute_action(
         .and_then(|editor| get_sql_from_editor(&editor, cx))
         .unwrap_or_else(|| "your_table".to_string());
     let table_name = table_name.trim().to_string();
+    let Some(table_sql) = connection_panel::qualified_name_sql(&table_name) else {
+        show_result_message(workspace, "Select a table name to import into", window, cx);
+        return;
+    };
 
     let mut lines = text.lines();
     let Some(header_line) = lines.next() else {
@@ -2722,7 +2728,7 @@ fn import_csv_execute_action(
     };
     let headers: Vec<&str> = header_line.split(delimiter).map(|h| h.trim()).collect();
     let data_lines: Vec<&str> = lines.collect();
-    let statements = csv_insert_statements(&table_name, &headers, &data_lines, delimiter);
+    let statements = csv_insert_statements(&table_sql, &headers, &data_lines, delimiter);
     if statements.is_empty() {
         return;
     }
@@ -2829,7 +2835,10 @@ fn snippet_group_summary_action(
         return;
     };
     let table = table_name.trim();
-    let table_sql = connection_panel::quoted_identifier(table);
+    let Some(table_sql) = connection_panel::qualified_name_sql(table) else {
+        show_result_message(workspace, "Select a table name to generate SQL", window, cx);
+        return;
+    };
 
     let sql = format!(
         "-- Summary statistics for {table_sql}\nSELECT\n    \
@@ -2940,7 +2949,11 @@ fn generate_grant_action(
         return;
     };
     let table = selected.trim();
-    let sql = grant_template(&connection_panel::quoted_identifier(table));
+    let Some(table_sql) = connection_panel::qualified_name_sql(table) else {
+        show_result_message(workspace, "Select a table name to generate SQL", window, cx);
+        return;
+    };
+    let sql = grant_template(&table_sql);
     insert_into_editor(workspace, &sql, window, cx);
 }
 
@@ -3891,7 +3904,10 @@ fn generate_data_profile_action(
         return;
     };
     let table = selected.trim().to_string();
-    let table_sql = connection_panel::quoted_identifier(&table);
+    let Some(table_sql) = connection_panel::qualified_name_sql(&table) else {
+        show_result_message(workspace, "Select a table name to generate SQL", window, cx);
+        return;
+    };
 
     // Try to get columns from schema
     let columns = workspace.panel::<ConnectionPanel>(cx).and_then(|cp| {
@@ -4213,7 +4229,10 @@ fn rls_template_action(
         return;
     };
     let table = selected.trim();
-    let table_sql = connection_panel::quoted_identifier(table);
+    let Some(table_sql) = connection_panel::qualified_name_sql(table) else {
+        show_result_message(workspace, "Select a table name to generate SQL", window, cx);
+        return;
+    };
     let table_literal = connection_panel::sql_string_literal(table);
 
     let sql = format!(
@@ -4456,15 +4475,22 @@ fn generate_index_patterns_action(
         return;
     };
     let table = selected.trim();
-    let table_sql = connection_panel::quoted_identifier(table);
-    let table_short = table
-        .split('.')
-        .next_back()
-        .unwrap_or(table)
-        .trim_matches('"');
-    let table_short = connection_panel::sanitized_name_part(table_short);
+    let Some(table_sql) = connection_panel::qualified_name_sql(table) else {
+        show_result_message(workspace, "Select a table name to generate SQL", window, cx);
+        return;
+    };
+    let table_short = connection_panel::qualified_name_parts(table)
+        .and_then(|parts| parts.last().cloned())
+        .unwrap_or_default();
+    let table_short = connection_panel::sanitized_name_part(&table_short);
+    let sql = index_pattern_template(&table_sql, &table_short);
+    insert_into_editor(workspace, &sql, window, cx);
+}
 
-    let sql = format!(
+/// Index examples for an already quoted table reference. `table_short` is sanitized, so the
+/// index names built from it are plain identifiers.
+fn index_pattern_template(table_sql: &str, table_short: &str) -> String {
+    format!(
         "-- Index patterns for {table_sql}\n\n\
          -- B-tree index (default, good for equality and range queries)\n\
          CREATE INDEX idx_{table_short}_column ON {table_sql} (column_name);\n\n\
@@ -4486,8 +4512,7 @@ fn generate_index_patterns_action(
          CREATE INDEX idx_{table_short}_covering ON {table_sql} (id) INCLUDE (name, email);\n\n\
          -- Concurrent index creation (doesn't lock writes)\n\
          CREATE INDEX CONCURRENTLY idx_{table_short}_concurrent ON {table_sql} (column_name);"
-    );
-    insert_into_editor(workspace, &sql, window, cx);
+    )
 }
 
 /// Generate full CRUD operations for a table, using schema columns when available.
@@ -4524,7 +4549,13 @@ fn generate_crud_action(
 
     let sql = match matched {
         Some((table_sql, columns)) => crud_templates(&table, &table_sql, Some(columns.as_slice())),
-        None => crud_templates(&table, &connection_panel::quoted_identifier(&table), None),
+        None => {
+            let Some(fallback_sql) = connection_panel::qualified_name_sql(&table) else {
+                show_result_message(workspace, "Select a table name to generate SQL", window, cx);
+                return;
+            };
+            crud_templates(&table, &fallback_sql, None)
+        }
     };
     insert_into_editor(workspace, &sql, window, cx);
 }
@@ -4740,7 +4771,10 @@ fn partition_template_action(
         return;
     };
     let table = selected.trim();
-    let table_sql = connection_panel::quoted_identifier(table);
+    let Some(table_sql) = connection_panel::qualified_name_sql(table) else {
+        show_result_message(workspace, "Select a table name to generate SQL", window, cx);
+        return;
+    };
     let partitioned = connection_panel::quoted_identifier(&format!("{table}_partitioned"));
     let q1 = connection_panel::quoted_identifier(&format!("{table}_2026_q1"));
     let q2 = connection_panel::quoted_identifier(&format!("{table}_2026_q2"));
@@ -4923,6 +4957,19 @@ mod tests {
     }
 
     #[test]
+    fn index_patterns_use_quoted_names_and_a_sanitized_index_stem() {
+        let table_sql = connection_panel::qualified_table_name("pub\"lic", "we\"ird");
+        let sql = index_pattern_template(&table_sql, "we_ird");
+        assert!(
+            sql.contains(
+                "CREATE INDEX idx_we_ird_column ON \"pub\"\"lic\".\"we\"\"ird\" (column_name);"
+            ),
+            "sql was: {sql}"
+        );
+        assert!(!sql.contains("\"pub\"lic\""), "sql was: {sql}");
+    }
+
+    #[test]
     fn grant_template_uses_the_quoted_table_reference() {
         let table_sql = connection_panel::qualified_table_name("pub\"lic", "we\"ird");
         let sql = grant_template(&table_sql);
@@ -4953,8 +5000,12 @@ mod tests {
 
     #[test]
     fn csv_import_builds_one_statement_per_row() {
-        let statements =
-            csv_insert_statements("we\"ird", &["co\"l", "b"], &["1,x", "2,NULL", "3,z"], ',');
+        let statements = csv_insert_statements(
+            &connection_panel::quoted_identifier("we\"ird"),
+            &["co\"l", "b"],
+            &["1,x", "2,NULL", "3,z"],
+            ',',
+        );
         assert_eq!(statements.len(), 3);
         assert_eq!(
             statements[0],

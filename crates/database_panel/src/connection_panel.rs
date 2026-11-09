@@ -71,6 +71,92 @@ pub(crate) fn index_method_sql(method: &str) -> String {
     }
 }
 
+/// Splits a table or role name typed or selected by the user into its parts. Dots separate parts
+/// unless they sit inside double quotes, and `""` inside quotes is one literal quote. Unquoted
+/// parts fold to lowercase, as PostgreSQL does. Empty parts, unterminated quotes and text after
+/// a closing quote are refused.
+pub(crate) fn qualified_name_parts(input: &str) -> Option<Vec<String>> {
+    let trimmed = input.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let mut chars = trimmed.chars().peekable();
+    let mut parts = Vec::new();
+    loop {
+        parts.push(parse_name_part(&mut chars)?);
+        match chars.next() {
+            None => return Some(parts),
+            Some('.') => {}
+            Some(_) => return None,
+        }
+    }
+}
+
+/// The SQL for a user-supplied qualified name, each part quoted and joined with dots.
+pub(crate) fn qualified_name_sql(input: &str) -> Option<String> {
+    let parts = qualified_name_parts(input)?;
+    Some(
+        parts
+            .iter()
+            .map(|part| quoted_identifier(part))
+            .collect::<Vec<_>>()
+            .join("."),
+    )
+}
+
+fn parse_name_part(chars: &mut std::iter::Peekable<std::str::Chars<'_>>) -> Option<String> {
+    skip_whitespace(chars);
+    let part = if chars.peek() == Some(&'"') {
+        chars.next();
+        let mut content = String::new();
+        loop {
+            match chars.next()? {
+                '"' if chars.peek() == Some(&'"') => {
+                    chars.next();
+                    content.push('"');
+                }
+                '"' => break,
+                other => content.push(other),
+            }
+        }
+        if content.is_empty() {
+            return None;
+        }
+        content
+    } else {
+        let mut content = String::new();
+        while let Some(&next) = chars.peek() {
+            if next == '.' {
+                break;
+            }
+            if next == '"' {
+                return None;
+            }
+            content.push(next);
+            chars.next();
+        }
+        let folded = content.trim().to_ascii_lowercase();
+        if folded.is_empty() {
+            return None;
+        }
+        folded
+    };
+    skip_whitespace(chars);
+    match chars.peek() {
+        None | Some('.') => Some(part),
+        Some(_) => None,
+    }
+}
+
+fn skip_whitespace(chars: &mut std::iter::Peekable<std::str::Chars<'_>>) {
+    while chars
+        .peek()
+        .is_some_and(|character| character.is_whitespace())
+    {
+        chars.next();
+    }
+}
+
 /// Schema-qualified, quoted table name for generated SQL.
 pub(crate) fn qualified_table_name(schema: &str, table: &str) -> String {
     format!("{}.{}", quoted_identifier(schema), quoted_identifier(table))
@@ -3192,7 +3278,46 @@ impl Panel for ConnectionPanel {
 
 #[cfg(test)]
 mod tests {
-    use super::sql_string_literal;
+    use super::{qualified_name_sql, sql_string_literal};
+
+    #[test]
+    fn qualified_name_quotes_each_part_of_a_schema_table_pair() {
+        assert_eq!(
+            qualified_name_sql("public.users").as_deref(),
+            Some("\"public\".\"users\"")
+        );
+    }
+
+    #[test]
+    fn qualified_name_keeps_quoted_parts_that_contain_dots_and_spaces() {
+        assert_eq!(
+            qualified_name_sql("\"My Schema\".\"my.table\"").as_deref(),
+            Some("\"My Schema\".\"my.table\"")
+        );
+    }
+
+    #[test]
+    fn qualified_name_quotes_a_bare_name() {
+        assert_eq!(qualified_name_sql("users").as_deref(), Some("\"users\""));
+    }
+
+    #[test]
+    fn qualified_name_unescapes_doubled_quotes_before_quoting_again() {
+        assert_eq!(
+            qualified_name_sql("\"a\"\"b\".c").as_deref(),
+            Some("\"a\"\"b\".\"c\"")
+        );
+    }
+
+    #[test]
+    fn qualified_name_refuses_empty_and_malformed_input() {
+        for input in [
+            "", "   ", "a..b", "a.", ".a", "\"\"", "\"open", "a \"b\"", "a.\"b\"x",
+        ] {
+            assert_eq!(qualified_name_sql(input), None, "input was: {input:?}");
+        }
+    }
+
     #[test]
     fn sql_string_literal_quotes_plain_text() {
         assert_eq!(sql_string_literal("users"), "'users'");
