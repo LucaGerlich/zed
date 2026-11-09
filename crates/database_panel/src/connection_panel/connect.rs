@@ -14,12 +14,24 @@ use workspace::dock::PanelEvent;
 
 /// A password still held in the legacy SQLite column, with the profile data
 /// needed to write it into the credentials store.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub(super) struct LegacyPasswordMigration {
     pub(super) id: pgblade_core::connection::ConnectionId,
     pub(super) credentials_url: String,
     pub(super) username: String,
     pub(super) password: String,
+}
+
+impl std::fmt::Debug for LegacyPasswordMigration {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("LegacyPasswordMigration")
+            .field("id", &self.id)
+            .field("credentials_url", &self.credentials_url)
+            .field("username", &self.username)
+            .field("password", &"<redacted>")
+            .finish()
+    }
 }
 
 /// A connect is in flight from the moment its stored password is read until its connect task
@@ -549,5 +561,24 @@ impl ConnectionPanel {
                 tracing::error!("could not run the action after connecting: {error}");
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod legacy_migration_tests {
+    use super::LegacyPasswordMigration;
+    use pgblade_core::connection::ConnectionId;
+
+    #[test]
+    fn debug_output_never_contains_the_password() {
+        let migration = LegacyPasswordMigration {
+            id: ConnectionId::new(),
+            credentials_url: "postgres://db.example.com:5432/app".to_string(),
+            username: "app".to_string(),
+            password: "hunter2-secret".to_string(),
+        };
+        let rendered = format!("{migration:?}");
+        assert!(!rendered.contains("hunter2-secret"), "{rendered}");
+        assert!(rendered.contains("<redacted>"), "{rendered}");
     }
 }
