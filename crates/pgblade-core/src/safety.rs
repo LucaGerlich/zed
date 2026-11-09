@@ -392,4 +392,39 @@ mod tests {
             statements(&["INSERT INTO t VALUES (1)", "SELECT 1"])
         );
     }
+
+    #[test]
+    fn development_cte_delete_with_outer_where_needs_confirmation() {
+        assert!(
+            confirmation_needed(
+                &statements(&["WITH d AS (DELETE FROM t RETURNING *) SELECT * FROM d WHERE x = 1"]),
+                Environment::Development,
+            )
+            .is_some()
+        );
+    }
+
+    #[test]
+    fn development_unparseable_for_update_needs_no_confirmation() {
+        assert_eq!(
+            confirmation_needed(
+                &statements(&["SELECT * FROM t FOR UPDATE garbage("]),
+                Environment::Development
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn development_unparseable_on_delete_cascade_needs_no_confirmation() {
+        assert_eq!(
+            confirmation_needed(
+                &statements(&[
+                    "CREATE TABLE t (id int REFERENCES u(id) ON DELETE CASCADE garbage("
+                ]),
+                Environment::Development
+            ),
+            None
+        );
+    }
 }

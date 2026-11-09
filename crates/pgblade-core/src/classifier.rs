@@ -119,8 +119,8 @@ fn explain_executes_statement(analyze: bool, options: &Option<Vec<UtilityOption>
 ///
 /// sqlparser 0.55 cannot parse data-modifying CTEs such as `WITH d AS (DELETE ...)`.
 /// Text that does not parse falls back to keyword tokens and errs on the side of
-/// flagging: any text that mentions UPDATE or DELETE and never mentions WHERE counts
-/// as unbounded.
+/// flagging: any UPDATE or DELETE keyword counts as unbounded, except in `ON DELETE`,
+/// `ON UPDATE`, `FOR UPDATE` and `FOR NO KEY UPDATE`.
 pub fn is_unbounded_write(sql: &str) -> bool {
     let dialect = PostgreSqlDialect {};
     match Parser::parse_sql(&dialect, sql) {
@@ -166,12 +166,31 @@ fn set_expr_contains_unbounded_write(body: &SetExpr) -> bool {
     }
 }
 
+/// A WHERE clause cannot be trusted to bound text that does not parse, so any data-changing
+/// UPDATE or DELETE keyword counts, whatever else the text contains.
 fn unparseable_is_unbounded_write(sql: &str) -> bool {
     let Some(words) = uppercase_words(sql) else {
         return false;
     };
-    let mentions = |keyword: &str| words.iter().any(|word| word == keyword);
-    (mentions("UPDATE") || mentions("DELETE")) && !mentions("WHERE")
+    words.iter().enumerate().any(|(index, word)| {
+        (word == "UPDATE" || word == "DELETE") && !is_referential_or_locking_keyword(&words, index)
+    })
+}
+
+/// `ON DELETE`, `ON UPDATE`, `FOR UPDATE` and `FOR NO KEY UPDATE` name a referential action or
+/// a row lock, not a data change.
+fn is_referential_or_locking_keyword(words: &[String], index: usize) -> bool {
+    let preceding = |offset: usize| {
+        index
+            .checked_sub(offset)
+            .and_then(|position| words.get(position))
+            .map(String::as_str)
+    };
+    match preceding(1) {
+        Some("ON" | "FOR") => true,
+        Some("KEY") => preceding(2) == Some("NO") && preceding(3) == Some("FOR"),
+        _ => false,
+    }
 }
 
 /// Effect of a statement on the session's explicit transaction state.
@@ -471,7 +490,7 @@ mod tests {
         assert!(is_unbounded_write(
             "WITH d AS (DELETE FROM t RETURNING *) SELECT * FROM d"
         ));
-        assert!(!is_unbounded_write(
+        assert!(is_unbounded_write(
             "WITH d AS (DELETE FROM t WHERE id = 1 RETURNING *) SELECT * FROM d"
         ));
     }
@@ -541,6 +560,32 @@ mod tests {
     fn unparseable_delete_without_where_is_unbounded() {
         assert!(is_unbounded_write("DELETE FROM t garbage("));
         assert!(is_unbounded_write("UPDATE t SET a = 1 garbage("));
-        assert!(!is_unbounded_write("DELETE FROM t WHERE id = 1 garbage("));
+        assert!(is_unbounded_write(
+            "UPDATE t SET a = 1 WHERE id = 1 garbage("
+        ));
+        assert!(is_unbounded_write(
+            "DELETE FROM t garbage(; SELECT 1 WHERE 1=1"
+        ));
+    }
+
+    #[test]
+    fn unparseable_outer_where_does_not_bound_data_modifying_cte() {
+        assert!(is_unbounded_write(
+            "WITH d AS (DELETE FROM t RETURNING *) SELECT * FROM d WHERE x = 1"
+        ));
+    }
+
+    #[test]
+    fn unparseable_locking_and_referential_keywords_are_not_writes() {
+        assert!(!is_unbounded_write("SELECT * FROM t FOR UPDATE garbage("));
+        assert!(!is_unbounded_write(
+            "SELECT * FROM t FOR NO KEY UPDATE garbage("
+        ));
+        assert!(!is_unbounded_write(
+            "CREATE TABLE t (id int REFERENCES u(id) ON DELETE CASCADE garbage("
+        ));
+        assert!(!is_unbounded_write(
+            "CREATE TABLE t (id int REFERENCES u(id) ON UPDATE CASCADE garbage("
+        ));
     }
 }
