@@ -19,8 +19,8 @@ use tokio::runtime::Runtime;
 
 use super::{PAGE_SIZE, ResultPanel, ResultPanelEvent, ResultState};
 use super::{
-    SortSpec, cell_to_sql_literal, delete_row_sql, row_at_visible_position, row_predicate,
-    table_name_sql, update_row_sql, visible_row_indices,
+    SortSpec, apply_row_cap, cell_to_sql_literal, delete_row_sql, row_at_visible_position,
+    row_predicate, table_name_sql, update_row_sql, visible_row_indices,
 };
 
 const BIG_TABLE_ROWS: usize = 1_200;
@@ -466,6 +466,98 @@ async fn load_more_appends_next_page(cx: &mut TestAppContext) {
     });
     assert!(panel.read_with(cx, |panel, _| panel.cursor_owner.is_some()));
     assert_eq!(session.closes(), 0);
+}
+
+#[gpui::test]
+async fn load_more_stops_at_row_cap_and_closes_cursor(cx: &mut TestAppContext) {
+    let runtime = new_runtime();
+    let session = Arc::new(FakeSession::default());
+    let panel = cx.new(ResultPanel::new);
+    panel.update(cx, |panel, _| panel.grid_row_cap = 700);
+
+    panel.update(cx, |panel, cx| {
+        panel.run_statements(
+            vec!["SELECT * FROM big_table".to_string()],
+            session.clone(),
+            runtime.clone(),
+            None,
+            cx,
+        );
+    });
+    wait_until(cx, &panel, |panel| {
+        idle(panel) && panel.cursor_owner.is_some()
+    });
+
+    panel.update(cx, |panel, cx| panel.load_more(cx));
+    wait_until(cx, &panel, |panel| idle(panel) && session.closes() == 1);
+    cx.run_until_parked();
+    assert_eq!(session.closes(), 1);
+
+    panel.read_with(cx, |panel, _| {
+        let tab = &panel.tabs[0];
+        assert!(!tab.has_more);
+        assert!(tab.grid_truncated);
+        assert!(panel.cursor_owner.is_none());
+        match &tab.state {
+            ResultState::Success { rows, .. } => assert_eq!(rows.len(), 700),
+            _ => panic!("expected the truncated result grid"),
+        }
+    });
+}
+
+#[gpui::test]
+async fn load_all_stops_at_row_cap_and_closes_cursor(cx: &mut TestAppContext) {
+    let runtime = new_runtime();
+    let session = Arc::new(FakeSession::default());
+    let panel = cx.new(ResultPanel::new);
+    panel.update(cx, |panel, _| panel.grid_row_cap = 600);
+
+    panel.update(cx, |panel, cx| {
+        panel.run_statements(
+            vec!["SELECT * FROM big_table".to_string()],
+            session.clone(),
+            runtime.clone(),
+            None,
+            cx,
+        );
+    });
+    wait_until(cx, &panel, |panel| {
+        idle(panel) && panel.cursor_owner.is_some()
+    });
+
+    panel.update(cx, |panel, cx| panel.load_all(cx));
+    // The fake's last chunk exhausts the table, so there is no open cursor to close.
+    wait_until(cx, &panel, |panel| {
+        idle(panel) && panel.tabs[0].grid_truncated
+    });
+    cx.run_until_parked();
+    assert_eq!(session.closes(), 0);
+
+    panel.read_with(cx, |panel, _| {
+        let tab = &panel.tabs[0];
+        assert!(!tab.has_more);
+        match &tab.state {
+            ResultState::Success { rows, .. } => assert_eq!(rows.len(), 600),
+            _ => panic!("expected the truncated result grid"),
+        }
+    });
+}
+
+#[test]
+fn apply_row_cap_reports_only_dropped_or_remaining_rows() {
+    let mut rows = vec![row(1), row(2)];
+    assert!(!apply_row_cap(&mut rows, 3, false));
+    assert_eq!(rows.len(), 2);
+
+    let mut rows = vec![row(1), row(2)];
+    assert!(!apply_row_cap(&mut rows, 2, false));
+
+    let mut rows = vec![row(1), row(2)];
+    assert!(apply_row_cap(&mut rows, 2, true));
+
+    let mut rows = vec![row(1), row(2), row(3)];
+    assert!(apply_row_cap(&mut rows, 2, false));
+    assert_eq!(rows.len(), 2);
 }
 
 #[gpui::test]

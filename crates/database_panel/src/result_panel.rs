@@ -207,6 +207,8 @@ pub struct ResultPanel {
     active: bool,
     pub(crate) tabs: Vec<ResultTab>,
     active_tab: usize,
+    /// The most rows a tab may hold. Tests lower it to exercise truncation.
+    grid_row_cap: usize,
     /// Currently selected row index (for inline editing).
     selected_row: Option<usize>,
     /// Table interaction state for the ui::Table component.
@@ -252,6 +254,7 @@ impl ResultPanel {
             active: false,
             tabs: Vec::new(),
             active_tab: 0,
+            grid_row_cap: MAX_GRID_ROWS,
             selected_row: None,
             table_interaction,
             filter_text: String::new(),
@@ -881,7 +884,7 @@ impl ResultPanel {
             let outcome =
                 run_on_runtime(&runtime, async move { session.fetch_more(PAGE_SIZE).await }).await;
             this.update(cx, |panel, cx| {
-                panel.finish_load_more(tab_id, previous, outcome, cx);
+                panel.finish_load_more(tab_id, previous, outcome, context, cx);
             })
             .ok();
         })
@@ -893,6 +896,7 @@ impl ResultPanel {
         tab_id: u64,
         previous: ResultState,
         outcome: Result<ExecutionOutcome, QueryError>,
+        context: QueryContext,
         cx: &mut Context<Self>,
     ) {
         self.cursor_open = matches!(
@@ -901,12 +905,25 @@ impl ResultPanel {
         );
         match outcome {
             Ok(ExecutionOutcome::Rows { rows, has_more, .. }) => {
-                let state = append_to_grid(previous, rows);
+                let (state, cut_short) =
+                    append_to_grid(previous, rows, self.grid_row_cap, has_more);
                 self.set_tab_state(tab_id, state);
+                let server_has_more = has_more && !cut_short;
                 if let Some(tab) = self.tab_mut(tab_id) {
-                    tab.has_more = has_more;
+                    tab.has_more = server_has_more;
+                    tab.grid_truncated = cut_short;
                 }
-                self.cursor_owner = (has_more && self.tab_exists(tab_id)).then_some(tab_id);
+                self.cursor_open = server_has_more;
+                self.cursor_owner = (server_has_more && self.tab_exists(tab_id)).then_some(tab_id);
+                if cut_short && has_more {
+                    let QueryContext {
+                        session, runtime, ..
+                    } = context;
+                    cx.spawn(async move |_this, _cx| {
+                        close_cursor(session, &runtime).await;
+                    })
+                    .detach();
+                }
             }
             Err(QueryError::Cancelled) => {
                 // The cursor's position is unknown after a cancel, so the tab offers a re-run instead.
@@ -960,8 +977,9 @@ impl ResultPanel {
 
         let session = context.session.clone();
         let runtime = context.runtime.clone();
+        let row_cap = self.grid_row_cap;
         cx.spawn(async move |this, cx| {
-            let drained = drain_cursor(session, runtime, rows).await;
+            let drained = drain_cursor(session, runtime, rows, row_cap).await;
             this.update(cx, |panel, cx| {
                 panel.finish_load_all(tab_id, columns, duration_ms, drained, cx);
             })
@@ -2293,23 +2311,15 @@ async fn close_cursor(session: Arc<dyn DatabaseSession>, runtime: &Runtime) {
     }
 }
 
-/// Drain the open cursor, starting from the rows already in the grid.
+/// Drain the open cursor, starting from the rows already in the grid. Stops at `row_cap`
+/// rows, closing the cursor when the server still holds rows.
 async fn drain_cursor(
     session: Arc<dyn DatabaseSession>,
     runtime: Arc<Runtime>,
     mut rows: Vec<Vec<CellValue>>,
+    row_cap: usize,
 ) -> DrainedRows {
     loop {
-        if rows.len() >= MAX_GRID_ROWS {
-            rows.truncate(MAX_GRID_ROWS);
-            close_cursor(session, &runtime).await;
-            return DrainedRows {
-                rows,
-                has_more: true,
-                truncated: true,
-                error: None,
-            };
-        }
         let next_session = session.clone();
         let outcome = run_on_runtime(&runtime, async move {
             next_session.fetch_more(LOAD_ALL_CHUNK_SIZE).await
@@ -2322,6 +2332,17 @@ async fn drain_cursor(
                 ..
             }) => {
                 rows.extend(chunk);
+                if apply_row_cap(&mut rows, row_cap, has_more) {
+                    if has_more {
+                        close_cursor(session, &runtime).await;
+                    }
+                    return DrainedRows {
+                        rows,
+                        has_more: false,
+                        truncated: true,
+                        error: None,
+                    };
+                }
                 if !has_more {
                     return DrainedRows {
                         rows,
@@ -2363,22 +2384,40 @@ fn is_schema_changing(statement: &str) -> bool {
 }
 
 /// The grid state with `rows` appended. Any state other than a grid is returned unchanged.
-fn append_to_grid(previous: ResultState, rows: Vec<Vec<CellValue>>) -> ResultState {
+/// Cuts `rows` down to `row_cap`. Returns true when the grid is cut short: rows were dropped,
+/// or the server still holds rows that would not fit.
+fn apply_row_cap(rows: &mut Vec<Vec<CellValue>>, row_cap: usize, has_more: bool) -> bool {
+    let cut_short = rows.len() > row_cap || (has_more && rows.len() == row_cap);
+    rows.truncate(row_cap);
+    cut_short
+}
+
+/// Appends a fetched page to the grid without exceeding `row_cap`. Returns the new state and
+/// whether the grid was cut short.
+fn append_to_grid(
+    previous: ResultState,
+    mut rows: Vec<Vec<CellValue>>,
+    row_cap: usize,
+    has_more: bool,
+) -> (ResultState, bool) {
     match previous {
         ResultState::Success {
             columns,
             rows: mut grid_rows,
             duration_ms,
         } => {
+            let room = row_cap.saturating_sub(grid_rows.len());
+            let cut_short = apply_row_cap(&mut rows, room, has_more);
             // The caller cleared the tab's own handle, so make_mut appends in place.
             Arc::make_mut(&mut grid_rows).extend(rows);
-            ResultState::Success {
+            let state = ResultState::Success {
                 columns,
                 rows: grid_rows,
                 duration_ms,
-            }
+            };
+            (state, cut_short)
         }
-        other => other,
+        other => (other, false),
     }
 }
 
