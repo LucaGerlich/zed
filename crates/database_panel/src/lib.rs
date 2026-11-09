@@ -1493,9 +1493,9 @@ fn import_csv_action(workspace: &mut Workspace, window: &mut Window, cx: &mut Co
             return;
         }
     };
-    let Some(header) = records.first() else {
+    if records.is_empty() {
         return;
-    };
+    }
     let statement = match csv_insert_statement("your_table", &records) {
         Ok(statement) => statement,
         Err(error) => {
@@ -1505,12 +1505,8 @@ fn import_csv_action(workspace: &mut Workspace, window: &mut Window, cx: &mut Co
     };
     let row_count = records.len().saturating_sub(1);
 
-    let mut inserts = format!(
-        "-- Import {} columns: {}\n",
-        header.len(),
-        csv_column_list(header)
-    );
-    inserts.push_str("-- Replace 'your_table' with the target table name\n\n");
+    // Header text stays out of comments: a line break in a quoted header would end the comment.
+    let mut inserts = String::from("-- Replace 'your_table' with the target table name\n\n");
     if let Some(statement) = statement {
         inserts.push_str(&statement);
         inserts.push('\n');
@@ -5334,6 +5330,20 @@ mod tests {
             statement,
             "INSERT INTO \"pub\".\"we\"\"ird\" (\"id\", \"na me\") VALUES\n    \
              ('1', 'o''brien'),\n    ('2', NULL);"
+        );
+        let spans = pgblade_core::sql_split::split_statements(&statement);
+        assert_eq!(spans.len(), 1, "statement was: {statement}");
+    }
+
+    #[test]
+    fn csv_header_line_break_stays_inside_the_quoted_identifier() {
+        let records = parse_csv_records("\"a\nDROP TABLE x; --\",b\n1,2\n", ',').expect("parse");
+        let statement = csv_insert_statement("t", &records)
+            .expect("statement")
+            .expect("data rows");
+        assert_eq!(
+            statement,
+            "INSERT INTO t (\"a\nDROP TABLE x; --\", \"b\") VALUES\n    ('1', '2');"
         );
         let spans = pgblade_core::sql_split::split_statements(&statement);
         assert_eq!(spans.len(), 1, "statement was: {statement}");
