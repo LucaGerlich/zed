@@ -27,6 +27,7 @@ actions!(
     database_panel,
     [
         ExecuteQuery,
+        CancelQuery,
         ViewSessions,
         ExplainAnalyze,
         FormatSql,
@@ -158,6 +159,12 @@ pub fn init(cx: &mut App) {
             // Register the ExecuteQuery action on the workspace
             workspace.register_action(|workspace, _: &ExecuteQuery, window, cx| {
                 execute_query_action(workspace, window, cx);
+            });
+
+            workspace.register_action(|workspace, _: &CancelQuery, _window, cx| {
+                if let Some(result_panel) = workspace.panel::<ResultPanel>(cx) {
+                    result_panel.update(cx, |panel, cx| panel.cancel_active(cx));
+                }
             });
 
             // Register the ViewSessions action on the workspace
@@ -804,8 +811,16 @@ fn execute_query_action(
         return;
     };
 
+    let statements: Vec<String> = pgblade_core::sql_split::split_statements(&sql)
+        .iter()
+        .map(|span| span.text(&sql).to_string())
+        .collect();
+    if statements.is_empty() {
+        return;
+    }
+
     result_panel.update(cx, |panel, cx| {
-        panel.execute_query(sql, session, runtime, cx);
+        panel.run_statements(statements, session, runtime, None, cx);
     });
 }
 
@@ -991,7 +1006,7 @@ fn execute_system_query(
     };
 
     result_panel.update(cx, |panel, cx| {
-        panel.execute_query(sql.to_string(), session, runtime, cx);
+        panel.run_metadata_query(sql.to_string(), None, session, runtime, cx);
     });
 }
 

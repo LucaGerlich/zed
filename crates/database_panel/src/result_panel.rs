@@ -1,3 +1,4 @@
+use std::future::Future;
 use std::sync::Arc;
 
 use gpui::*;
@@ -11,7 +12,17 @@ use workspace::Workspace;
 use workspace::dock::{DockPosition, Panel, PanelEvent};
 
 use pgblade_core::driver::DatabaseSession;
-use pgblade_core::result::{CellValue, ColumnMeta};
+use pgblade_core::error::QueryError;
+use pgblade_core::result::{CellValue, ColumnMeta, ExecutionOutcome, ResultSet};
+use pgblade_core::sql_split::leading_keyword;
+
+/// Rows requested per round trip for the first page and each "Load more".
+const PAGE_SIZE: usize = 500;
+/// Rows requested per round trip while "Load all" drains the cursor.
+const LOAD_ALL_CHUNK_SIZE: usize = 5_000;
+/// The grid holds at most this many rows; "Load all" stops here.
+const MAX_GRID_ROWS: usize = 1_000_000;
+const STATEMENT_PREVIEW_CHARS: usize = 80;
 
 actions!(database_result_panel, [ToggleFocus, ToggleDataMasking]);
 
@@ -38,12 +49,32 @@ pub(crate) enum ResultState {
         duration_ms: u128,
     },
     Ddl(String),
+    Output(String),
     Explain(String),
     Error(String),
 }
 
+/// Which connection a tab's query ran on, so a refresh re-runs it the same way.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum QueryOrigin {
+    /// The user connection, paged through a server-side cursor.
+    User,
+    /// The metadata connection, capped at 5,000 rows and never paged.
+    Metadata,
+}
+
+/// The connection and table context shared by the statements of one run.
+#[derive(Clone)]
+struct QueryContext {
+    session: Arc<dyn DatabaseSession>,
+    runtime: Arc<Runtime>,
+    source_table: Option<(String, String)>,
+    origin: QueryOrigin,
+}
+
 #[derive(Clone)]
 pub(crate) struct ResultTab {
+    pub(crate) id: u64,
     pub(crate) label: String,
     pub(crate) state: ResultState,
     sort_column: Option<usize>,
@@ -56,12 +87,61 @@ pub(crate) struct ResultTab {
     session: Option<Arc<dyn DatabaseSession>>,
     /// The runtime used to execute the query (for refresh).
     runtime: Option<Arc<Runtime>>,
-    /// Current row limit for pagination (increases with "Load More").
-    row_limit: usize,
-    /// Whether the last query returned exactly the limit (more rows likely available).
+    origin: QueryOrigin,
+    /// The server holds rows beyond those in the grid.
     has_more: bool,
+    /// The grid stopped at MAX_GRID_ROWS, so later rows were dropped.
+    grid_truncated: bool,
     /// When true, this tab is pinned and won't be auto-closed or cleared.
     pinned: bool,
+}
+
+impl ResultTab {
+    fn new(id: u64, label: String, state: ResultState) -> Self {
+        Self {
+            id,
+            label,
+            state,
+            sort_column: None,
+            sort_ascending: true,
+            source_table: None,
+            sql: None,
+            session: None,
+            runtime: None,
+            origin: QueryOrigin::User,
+            has_more: false,
+            grid_truncated: false,
+            pinned: false,
+        }
+    }
+
+    fn with_query(mut self, sql: String, context: &QueryContext) -> Self {
+        self.sql = Some(sql);
+        self.session = Some(context.session.clone());
+        self.runtime = Some(context.runtime.clone());
+        self.source_table = context.source_table.clone();
+        self.origin = context.origin;
+        self
+    }
+
+    fn query_context(&self) -> Option<QueryContext> {
+        Some(QueryContext {
+            session: self.session.clone()?,
+            runtime: self.runtime.clone()?,
+            source_table: self.source_table.clone(),
+            origin: self.origin,
+        })
+    }
+}
+
+/// The query holding the result panel. Only one runs at a time, so the open
+/// cursor and the tab it feeds stay unambiguous.
+struct ActiveOperation {
+    session: Arc<dyn DatabaseSession>,
+    runtime: Arc<Runtime>,
+    /// Only user-connection work can be cancelled through `DatabaseSession::cancel`.
+    cancellable: bool,
+    status: String,
 }
 
 pub struct ResultPanel {
@@ -77,6 +157,31 @@ pub struct ResultPanel {
     filter_text: String,
     /// When true, sensitive-looking columns are masked in the display.
     data_masking_enabled: bool,
+    tab_id_counter: u64,
+    /// The tab whose rows the open user-connection cursor feeds.
+    cursor_owner: Option<u64>,
+    operation: Option<ActiveOperation>,
+}
+
+/// One statement of a script run, with the output log accumulated so far.
+#[derive(Default)]
+struct ScriptLog {
+    lines: Vec<String>,
+    ran_command: bool,
+    schema_changed: bool,
+}
+
+struct Script {
+    statements: Vec<String>,
+    context: QueryContext,
+}
+
+/// Rows pulled from the cursor by "Load All", plus how the pull ended.
+struct DrainedRows {
+    rows: Vec<Vec<CellValue>>,
+    has_more: bool,
+    truncated: bool,
+    error: Option<QueryError>,
 }
 
 impl ResultPanel {
@@ -91,6 +196,9 @@ impl ResultPanel {
             table_interaction,
             filter_text: String::new(),
             data_masking_enabled: false,
+            tab_id_counter: 0,
+            cursor_owner: None,
+            operation: None,
         }
     }
 
@@ -105,7 +213,7 @@ impl ResultPanel {
         self.execute_query_with_source(sql, session, runtime, None, cx);
     }
 
-    /// Execute a SQL query with an optional source table for inline editing support.
+    /// Execute one statement on the user connection with an optional source table for inline editing.
     pub fn execute_query_with_source(
         &mut self,
         sql: String,
@@ -114,86 +222,91 @@ impl ResultPanel {
         source_table: Option<(String, String)>,
         cx: &mut Context<Self>,
     ) {
-        let label = Self::smart_label(&sql);
-        self.selected_row = None;
-        self.filter_text.clear();
-        let row_limit = 500usize;
-        self.tabs.push(ResultTab {
-            label,
-            state: ResultState::Loading,
-            sort_column: None,
-            sort_ascending: true,
+        self.run_statements(vec![sql], session, runtime, source_table, cx);
+    }
+
+    /// Run statements one after another on the user connection, stopping at the first failure.
+    pub fn run_statements(
+        &mut self,
+        statements: Vec<String>,
+        session: Arc<dyn DatabaseSession>,
+        runtime: Arc<Runtime>,
+        source_table: Option<(String, String)>,
+        cx: &mut Context<Self>,
+    ) {
+        if statements.is_empty() {
+            return;
+        }
+        if self.operation.is_some() {
+            self.reject_busy(cx);
+            return;
+        }
+        let context = QueryContext {
+            session,
+            runtime,
             source_table,
-            sql: Some(sql.clone()),
-            session: Some(session.clone()),
-            runtime: Some(runtime.clone()),
-            row_limit,
-            has_more: false,
-            pinned: false,
-        });
-        self.active_tab = self.tabs.len() - 1;
+            origin: QueryOrigin::User,
+        };
+        let total = statements.len();
+        self.reset_view();
+        self.begin_operation(&context, true, format!("Running statement 1 of {total}"));
         cx.notify();
 
-        let tab_idx = self.active_tab;
-        let started = std::time::Instant::now();
-
-        // Add LIMIT to the query if not already present
-        let sql_with_limit = if sql.to_uppercase().contains(" LIMIT ") {
-            sql.clone()
-        } else {
-            format!(
-                "{} LIMIT {}",
-                sql.trim().trim_end_matches(';'),
-                row_limit + 1
-            )
+        let script = Script {
+            statements,
+            context,
         };
-
         cx.spawn(async move |this, cx| {
-            let result = runtime
-                .spawn(async move { session.execute(&sql_with_limit).await })
-                .await;
+            run_script(this, cx, script).await;
+        })
+        .detach();
+    }
 
-            let elapsed = started.elapsed().as_millis();
+    /// Run a catalog or admin query on the metadata connection and show it in a new tab.
+    pub fn run_metadata_query(
+        &mut self,
+        sql: String,
+        label: Option<String>,
+        session: Arc<dyn DatabaseSession>,
+        runtime: Arc<Runtime>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.operation.is_some() {
+            self.reject_busy(cx);
+            return;
+        }
+        let label = label.unwrap_or_else(|| Self::smart_label(&sql));
+        let context = QueryContext {
+            session,
+            runtime,
+            source_table: None,
+            origin: QueryOrigin::Metadata,
+        };
+        self.reset_view();
+        let tab_id = self.allocate_tab_id();
+        let tab =
+            ResultTab::new(tab_id, label, ResultState::Loading).with_query(sql.clone(), &context);
+        self.push_tab(tab);
+        cx.notify();
+        self.start_metadata_fetch(tab_id, sql, &context, cx);
+    }
 
-            this.update(cx, |panel, cx| {
-                if let Some(tab) = panel.tabs.get_mut(tab_idx) {
-                    match result {
-                        Ok(Ok(mut result_set)) => {
-                            let has_more = result_set.rows.len() > row_limit;
-                            if has_more {
-                                result_set.rows.truncate(row_limit);
-                            }
-                            tab.state = ResultState::Success {
-                                columns: result_set.columns,
-                                rows: result_set.rows,
-                                duration_ms: elapsed,
-                            };
-                            tab.has_more = has_more;
-                            tab.row_limit = row_limit;
-
-                            // Detect DDL queries and notify for schema refresh
-                            if let Some(sql) = &tab.sql {
-                                let upper = sql.trim().to_uppercase();
-                                if upper.starts_with("CREATE")
-                                    || upper.starts_with("ALTER")
-                                    || upper.starts_with("DROP")
-                                    || upper.starts_with("TRUNCATE")
-                                {
-                                    cx.emit(ResultPanelEvent::SchemaChanged);
-                                }
-                            }
-                        }
-                        Ok(Err(e)) => {
-                            tab.state = ResultState::Error(e.to_string());
-                        }
-                        Err(e) => {
-                            tab.state = ResultState::Error(format!("runtime error: {e}"));
-                        }
-                    }
-                }
-                cx.notify();
-            })
-            .ok();
+    /// Request cancellation of the running user-connection statement, if any.
+    pub fn cancel_active(&mut self, cx: &mut Context<Self>) {
+        let Some(operation) = self.operation.as_ref() else {
+            return;
+        };
+        if !operation.cancellable {
+            return;
+        }
+        let session = operation.session.clone();
+        let runtime = operation.runtime.clone();
+        cx.spawn(async move |_this, _cx| {
+            if let Err(error) =
+                run_on_runtime(&runtime, async move { session.cancel().await }).await
+            {
+                tracing::warn!(%error, "failed to cancel the running query");
+            }
         })
         .detach();
     }
@@ -205,47 +318,26 @@ impl ResultPanel {
         rows: Vec<Vec<CellValue>>,
         cx: &mut Context<Self>,
     ) {
-        self.selected_row = None;
-        self.filter_text.clear();
-        self.tabs.push(ResultTab {
-            label: "Results".to_string(),
-            state: ResultState::Success {
-                columns,
-                rows,
-                duration_ms: 0,
-            },
-            sort_column: None,
-            sort_ascending: true,
-            source_table: None,
-            sql: None,
-            session: None,
-            runtime: None,
-            row_limit: 500,
-            has_more: false,
-            pinned: false,
-        });
-        self.active_tab = self.tabs.len() - 1;
+        self.reset_view();
+        let tab_id = self.allocate_tab_id();
+        let state = ResultState::Success {
+            columns,
+            rows,
+            duration_ms: 0,
+        };
+        self.push_tab(ResultTab::new(tab_id, "Results".to_string(), state));
         cx.notify();
     }
 
     /// Display DDL text in the result panel.
     pub fn show_ddl(&mut self, ddl: String, cx: &mut Context<Self>) {
-        self.selected_row = None;
-        self.filter_text.clear();
-        self.tabs.push(ResultTab {
-            label: "DDL".to_string(),
-            state: ResultState::Ddl(ddl),
-            sort_column: None,
-            sort_ascending: true,
-            source_table: None,
-            sql: None,
-            session: None,
-            runtime: None,
-            row_limit: 500,
-            has_more: false,
-            pinned: false,
-        });
-        self.active_tab = self.tabs.len() - 1;
+        self.reset_view();
+        let tab_id = self.allocate_tab_id();
+        self.push_tab(ResultTab::new(
+            tab_id,
+            "DDL".to_string(),
+            ResultState::Ddl(ddl),
+        ));
         cx.notify();
     }
 
@@ -257,54 +349,33 @@ impl ResultPanel {
         runtime: Arc<Runtime>,
         cx: &mut Context<Self>,
     ) {
-        self.selected_row = None;
-        self.filter_text.clear();
-        self.tabs.push(ResultTab {
-            label: "Explain".to_string(),
-            state: ResultState::Loading,
-            sort_column: None,
-            sort_ascending: true,
-            source_table: None,
-            sql: None,
-            session: None,
-            runtime: None,
-            row_limit: 500,
-            has_more: false,
-            pinned: false,
-        });
-        self.active_tab = self.tabs.len() - 1;
+        self.reset_view();
+        let tab_id = self.allocate_tab_id();
+        self.push_tab(ResultTab::new(
+            tab_id,
+            "Explain".to_string(),
+            ResultState::Loading,
+        ));
         cx.notify();
 
-        let tab_idx = self.active_tab;
-
         cx.spawn(async move |this, cx| {
-            let result = runtime
-                .spawn(async move { session.execute(&sql).await })
-                .await;
+            let result = run_on_runtime(&runtime, async move { session.execute(&sql).await }).await;
 
             this.update(cx, |panel, cx| {
-                if let Some(tab) = panel.tabs.get_mut(tab_idx) {
-                    match result {
-                        Ok(Ok(result_set)) => {
-                            // The JSON plan is in the first column of the first row
-                            let plan_text = result_set
-                                .rows
-                                .first()
-                                .and_then(|row| row.first())
-                                .map(|cell| cell.display())
-                                .unwrap_or_else(|| "No plan available".to_string());
-
-                            let formatted = format_explain_plan(&plan_text);
-                            tab.state = ResultState::Explain(formatted);
-                        }
-                        Ok(Err(e)) => {
-                            tab.state = ResultState::Error(e.to_string());
-                        }
-                        Err(e) => {
-                            tab.state = ResultState::Error(format!("runtime error: {e}"));
-                        }
+                let state = match result {
+                    Ok(result_set) => {
+                        // The JSON plan is in the first column of the first row
+                        let plan_text = result_set
+                            .rows
+                            .first()
+                            .and_then(|row| row.first())
+                            .map(|cell| cell.display())
+                            .unwrap_or_else(|| "No plan available".to_string());
+                        ResultState::Explain(format_explain_plan(&plan_text))
                     }
-                }
+                    Err(error) => ResultState::Error(format_query_error(&error)),
+                };
+                panel.set_tab_state(tab_id, state);
                 cx.notify();
             })
             .ok();
@@ -355,13 +426,421 @@ impl ResultPanel {
         self.tabs.get(self.active_tab).map(|tab| &tab.state)
     }
 
-    /// Close a tab by index. Pinned tabs are skipped.
-    fn close_tab(&mut self, index: usize, cx: &mut Context<Self>) {
-        if let Some(tab) = self.tabs.get(index) {
-            if tab.pinned {
-                return;
+    fn allocate_tab_id(&mut self) -> u64 {
+        let tab_id = self.tab_id_counter;
+        self.tab_id_counter += 1;
+        tab_id
+    }
+
+    fn push_tab(&mut self, tab: ResultTab) {
+        self.tabs.push(tab);
+        self.active_tab = self.tabs.len() - 1;
+    }
+
+    fn reset_view(&mut self) {
+        self.selected_row = None;
+        self.filter_text.clear();
+    }
+
+    fn tab_mut(&mut self, tab_id: u64) -> Option<&mut ResultTab> {
+        self.tabs.iter_mut().find(|tab| tab.id == tab_id)
+    }
+
+    fn set_tab_state(&mut self, tab_id: u64, state: ResultState) {
+        if let Some(tab) = self.tab_mut(tab_id) {
+            tab.state = state;
+        }
+    }
+
+    fn cursor_tab(&self) -> Option<&ResultTab> {
+        let owner = self.cursor_owner?;
+        self.tabs.iter().find(|tab| tab.id == owner)
+    }
+
+    fn begin_operation(&mut self, context: &QueryContext, cancellable: bool, status: String) {
+        self.operation = Some(ActiveOperation {
+            session: context.session.clone(),
+            runtime: context.runtime.clone(),
+            cancellable,
+            status,
+        });
+    }
+
+    fn set_operation_status(&mut self, status: String) {
+        if let Some(operation) = self.operation.as_mut() {
+            operation.status = status;
+        }
+    }
+
+    /// Called before each script statement: the statement's execute closes any previous cursor.
+    fn begin_statement(&mut self, number: usize, total: usize, cx: &mut Context<Self>) {
+        self.cursor_owner = None;
+        self.set_operation_status(format!("Running statement {number} of {total}"));
+        cx.notify();
+    }
+
+    fn reject_busy(&mut self, cx: &mut Context<Self>) {
+        self.open_error_tab(
+            "Busy",
+            "Another query is still running. Cancel it before starting a new one.".to_string(),
+            None,
+            cx,
+        );
+    }
+
+    fn open_error_tab(
+        &mut self,
+        label: &str,
+        message: String,
+        sql: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        let tab_id = self.allocate_tab_id();
+        let mut tab = ResultTab::new(tab_id, label.to_string(), ResultState::Error(message));
+        tab.sql = sql;
+        self.push_tab(tab);
+        cx.notify();
+    }
+
+    fn open_rows_tab(&mut self, tab: ResultTab) {
+        if tab.has_more {
+            self.cursor_owner = Some(tab.id);
+        }
+        self.push_tab(tab);
+    }
+
+    fn finish_script(&mut self, log: ScriptLog, total: usize, cx: &mut Context<Self>) {
+        self.operation = None;
+        if log.ran_command || total > 1 {
+            let tab_id = self.allocate_tab_id();
+            let output = ResultTab::new(
+                tab_id,
+                "Output".to_string(),
+                ResultState::Output(log.lines.join("\n")),
+            );
+            self.tabs.push(output);
+        }
+        if log.schema_changed {
+            cx.emit(ResultPanelEvent::SchemaChanged);
+        }
+        cx.notify();
+    }
+
+    /// Close a tab's cursor on the user connection when that tab owns it.
+    fn release_cursor_of(&mut self, tab_id: u64, cx: &mut Context<Self>) {
+        if self.cursor_owner != Some(tab_id) {
+            return;
+        }
+        self.cursor_owner = None;
+        if self.operation.is_some() {
+            return;
+        }
+        let Some(context) = self
+            .tabs
+            .iter()
+            .find(|tab| tab.id == tab_id)
+            .and_then(ResultTab::query_context)
+        else {
+            return;
+        };
+        let QueryContext {
+            session, runtime, ..
+        } = context;
+        cx.spawn(async move |_this, _cx| {
+            close_cursor(session, &runtime).await;
+        })
+        .detach();
+    }
+
+    fn start_metadata_fetch(
+        &mut self,
+        tab_id: u64,
+        sql: String,
+        context: &QueryContext,
+        cx: &mut Context<Self>,
+    ) {
+        self.set_tab_state(tab_id, ResultState::Loading);
+        self.begin_operation(context, false, "Running query...".to_string());
+        cx.notify();
+
+        let session = context.session.clone();
+        let runtime = context.runtime.clone();
+        cx.spawn(async move |this, cx| {
+            let started = std::time::Instant::now();
+            let result = run_on_runtime(&runtime, async move { session.execute(&sql).await }).await;
+            let elapsed = started.elapsed().as_millis();
+            this.update(cx, |panel, cx| {
+                panel.finish_metadata_fetch(tab_id, result, elapsed, cx);
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn finish_metadata_fetch(
+        &mut self,
+        tab_id: u64,
+        result: Result<ResultSet, QueryError>,
+        elapsed_ms: u128,
+        cx: &mut Context<Self>,
+    ) {
+        self.operation = None;
+        let state = match result {
+            Ok(result_set) => ResultState::Success {
+                columns: result_set.columns,
+                rows: result_set.rows,
+                duration_ms: elapsed_ms,
+            },
+            Err(error) => ResultState::Error(format_query_error(&error)),
+        };
+        self.set_tab_state(tab_id, state);
+        cx.notify();
+    }
+
+    /// Re-execute the query that produced the current tab's results.
+    fn refresh_current_tab(&mut self, cx: &mut Context<Self>) {
+        if self.operation.is_some() {
+            self.reject_busy(cx);
+            return;
+        }
+        let Some(tab) = self.tabs.get(self.active_tab) else {
+            return;
+        };
+        let Some(sql) = tab.sql.clone() else {
+            return;
+        };
+        let Some(context) = tab.query_context() else {
+            return;
+        };
+        let tab_id = tab.id;
+        self.filter_text.clear();
+        match context.origin {
+            QueryOrigin::Metadata => self.start_metadata_fetch(tab_id, sql, &context, cx),
+            QueryOrigin::User => self.start_user_refresh(tab_id, sql, &context, cx),
+        }
+    }
+
+    fn start_user_refresh(
+        &mut self,
+        tab_id: u64,
+        sql: String,
+        context: &QueryContext,
+        cx: &mut Context<Self>,
+    ) {
+        self.set_tab_state(tab_id, ResultState::Loading);
+        self.begin_operation(context, true, "Refreshing...".to_string());
+        cx.notify();
+
+        let session = context.session.clone();
+        let runtime = context.runtime.clone();
+        cx.spawn(async move |this, cx| {
+            let started = std::time::Instant::now();
+            let outcome = run_on_runtime(&runtime, async move {
+                session.execute_user(&sql, PAGE_SIZE).await
+            })
+            .await;
+            let elapsed = started.elapsed().as_millis();
+            this.update(cx, |panel, cx| {
+                panel.finish_refresh(tab_id, outcome, elapsed, cx);
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn finish_refresh(
+        &mut self,
+        tab_id: u64,
+        outcome: Result<ExecutionOutcome, QueryError>,
+        elapsed_ms: u128,
+        cx: &mut Context<Self>,
+    ) {
+        self.operation = None;
+        self.cursor_owner = None;
+        let state = match outcome {
+            Ok(ExecutionOutcome::Rows {
+                columns,
+                rows,
+                has_more,
+                truncated,
+            }) => {
+                if has_more {
+                    self.cursor_owner = Some(tab_id);
+                }
+                if let Some(tab) = self.tab_mut(tab_id) {
+                    tab.has_more = has_more;
+                    tab.grid_truncated = truncated;
+                    tab.sort_column = None;
+                    tab.sort_ascending = true;
+                }
+                ResultState::Success {
+                    columns,
+                    rows,
+                    duration_ms: elapsed_ms,
+                }
+            }
+            Ok(ExecutionOutcome::Command { rows_affected }) => {
+                ResultState::Output(command_summary(rows_affected))
+            }
+            Err(error) => ResultState::Error(format_query_error(&error)),
+        };
+        self.set_tab_state(tab_id, state);
+        cx.notify();
+    }
+
+    /// Fetch the next page into the tab that owns the open cursor.
+    fn load_more(&mut self, cx: &mut Context<Self>) {
+        if self.operation.is_some() {
+            self.reject_busy(cx);
+            return;
+        }
+        let Some(tab) = self.cursor_tab() else {
+            return;
+        };
+        let Some(context) = tab.query_context() else {
+            return;
+        };
+        let tab_id = tab.id;
+        let previous = tab.state.clone();
+        if !matches!(previous, ResultState::Success { .. }) {
+            return;
+        }
+        self.set_tab_state(tab_id, ResultState::Loading);
+        self.begin_operation(&context, true, "Loading more rows...".to_string());
+        cx.notify();
+
+        let session = context.session.clone();
+        let runtime = context.runtime.clone();
+        cx.spawn(async move |this, cx| {
+            let outcome =
+                run_on_runtime(&runtime, async move { session.fetch_more(PAGE_SIZE).await }).await;
+            this.update(cx, |panel, cx| {
+                panel.finish_load_more(tab_id, previous, outcome, cx);
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn finish_load_more(
+        &mut self,
+        tab_id: u64,
+        previous: ResultState,
+        outcome: Result<ExecutionOutcome, QueryError>,
+        cx: &mut Context<Self>,
+    ) {
+        self.operation = None;
+        match outcome {
+            Ok(ExecutionOutcome::Rows { rows, has_more, .. }) => {
+                let state = append_to_grid(previous, rows);
+                self.set_tab_state(tab_id, state);
+                if let Some(tab) = self.tab_mut(tab_id) {
+                    tab.has_more = has_more;
+                }
+                self.cursor_owner = has_more.then_some(tab_id);
+            }
+            Err(QueryError::Cancelled) => {
+                // The cursor's position is unknown after a cancel, so the tab offers a re-run instead.
+                self.set_tab_state(tab_id, previous);
+                self.cursor_owner = None;
+            }
+            Ok(ExecutionOutcome::Command { .. }) => {
+                self.cursor_owner = None;
+                self.set_tab_state(
+                    tab_id,
+                    ResultState::Error(
+                        "Unexpected command result while fetching rows.".to_string(),
+                    ),
+                );
+            }
+            Err(error) => {
+                self.cursor_owner = None;
+                self.set_tab_state(tab_id, ResultState::Error(format_query_error(&error)));
             }
         }
+        cx.notify();
+    }
+
+    /// Drain the open cursor into the tab that owns it, up to MAX_GRID_ROWS.
+    fn load_all(&mut self, cx: &mut Context<Self>) {
+        if self.operation.is_some() {
+            self.reject_busy(cx);
+            return;
+        }
+        let Some(tab) = self.cursor_tab() else {
+            return;
+        };
+        let Some(context) = tab.query_context() else {
+            return;
+        };
+        let tab_id = tab.id;
+        let ResultState::Success {
+            columns,
+            rows,
+            duration_ms,
+        } = tab.state.clone()
+        else {
+            return;
+        };
+        self.set_tab_state(tab_id, ResultState::Loading);
+        self.begin_operation(&context, true, "Loading all rows...".to_string());
+        cx.notify();
+
+        let session = context.session.clone();
+        let runtime = context.runtime.clone();
+        cx.spawn(async move |this, cx| {
+            let drained = drain_cursor(session, runtime, rows).await;
+            this.update(cx, |panel, cx| {
+                panel.finish_load_all(tab_id, columns, duration_ms, drained, cx);
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn finish_load_all(
+        &mut self,
+        tab_id: u64,
+        columns: Vec<ColumnMeta>,
+        duration_ms: u128,
+        drained: DrainedRows,
+        cx: &mut Context<Self>,
+    ) {
+        self.operation = None;
+        // Draining always ends with the cursor closed or aborted.
+        self.cursor_owner = None;
+        let DrainedRows {
+            rows,
+            has_more,
+            truncated,
+            error,
+        } = drained;
+        let state = match error {
+            Some(QueryError::Cancelled) | None => ResultState::Success {
+                columns,
+                rows,
+                duration_ms,
+            },
+            Some(error) => ResultState::Error(format_query_error(&error)),
+        };
+        self.set_tab_state(tab_id, state);
+        if let Some(tab) = self.tab_mut(tab_id) {
+            tab.has_more = has_more;
+            tab.grid_truncated = truncated;
+        }
+        cx.notify();
+    }
+
+    /// Close a tab by index. Pinned tabs are skipped.
+    fn close_tab(&mut self, index: usize, cx: &mut Context<Self>) {
+        let Some(tab) = self.tabs.get(index) else {
+            return;
+        };
+        if tab.pinned {
+            return;
+        }
+        let tab_id = tab.id;
+        self.release_cursor_of(tab_id, cx);
         self.tabs.remove(index);
         self.selected_row = None;
         self.filter_text.clear();
@@ -371,222 +850,17 @@ impl ResultPanel {
         cx.notify();
     }
 
-    /// Re-execute the query that produced the current tab's results.
-    fn refresh_current_tab(&mut self, cx: &mut Context<Self>) {
-        let Some(tab) = self.tabs.get(self.active_tab) else {
-            return;
-        };
-        let Some(sql) = tab.sql.clone() else {
-            return;
-        };
-        let Some(session) = tab.session.clone() else {
-            return;
-        };
-        let Some(runtime) = tab.runtime.clone() else {
-            return;
-        };
-        let row_limit = tab.row_limit;
-
-        if let Some(tab) = self.tabs.get_mut(self.active_tab) {
-            tab.state = ResultState::Loading;
-            tab.has_more = false;
-        }
-        self.filter_text.clear();
-        cx.notify();
-
-        let tab_idx = self.active_tab;
-        let started = std::time::Instant::now();
-
-        // Add LIMIT to the query if not already present
-        let sql_with_limit = if sql.to_uppercase().contains(" LIMIT ") {
-            sql.clone()
-        } else {
-            format!(
-                "{} LIMIT {}",
-                sql.trim().trim_end_matches(';'),
-                row_limit + 1
-            )
-        };
-
-        cx.spawn(async move |this, cx| {
-            let result = runtime
-                .spawn(async move { session.execute(&sql_with_limit).await })
-                .await;
-
-            let elapsed = started.elapsed().as_millis();
-
-            this.update(cx, |panel, cx| {
-                if let Some(tab) = panel.tabs.get_mut(tab_idx) {
-                    match result {
-                        Ok(Ok(mut result_set)) => {
-                            let has_more = result_set.rows.len() > row_limit;
-                            if has_more {
-                                result_set.rows.truncate(row_limit);
-                            }
-                            tab.state = ResultState::Success {
-                                columns: result_set.columns,
-                                rows: result_set.rows,
-                                duration_ms: elapsed,
-                            };
-                            tab.has_more = has_more;
-                            tab.sort_column = None;
-                            tab.sort_ascending = true;
-                        }
-                        Ok(Err(e)) => {
-                            tab.state = ResultState::Error(e.to_string());
-                        }
-                        Err(e) => {
-                            tab.state = ResultState::Error(format!("runtime error: {e}"));
-                        }
-                    }
-                    cx.notify();
-                }
-            })
-            .ok();
-        })
-        .detach();
-    }
-
-    /// Load more rows by re-executing with a higher limit.
-    fn load_more(&mut self, cx: &mut Context<Self>) {
-        let Some(tab) = self.tabs.get(self.active_tab) else {
-            return;
-        };
-        let Some(sql) = tab.sql.clone() else {
-            return;
-        };
-        let Some(session) = tab.session.clone() else {
-            return;
-        };
-        let Some(runtime) = tab.runtime.clone() else {
-            return;
-        };
-
-        // Increase the limit
-        let new_limit = tab.row_limit + 500;
-        if let Some(tab) = self.tabs.get_mut(self.active_tab) {
-            tab.row_limit = new_limit;
-            tab.state = ResultState::Loading;
-            tab.has_more = false;
-        }
-        cx.notify();
-
-        let tab_idx = self.active_tab;
-        let started = std::time::Instant::now();
-
-        // Re-execute with higher limit
-        let sql_with_limit = if sql.to_uppercase().contains(" LIMIT ") {
-            sql.clone()
-        } else {
-            format!(
-                "{} LIMIT {}",
-                sql.trim().trim_end_matches(';'),
-                new_limit + 1
-            )
-        };
-
-        cx.spawn(async move |this, cx| {
-            let result = runtime
-                .spawn(async move { session.execute(&sql_with_limit).await })
-                .await;
-            let elapsed = started.elapsed().as_millis();
-
-            this.update(cx, |panel, cx| {
-                if let Some(tab) = panel.tabs.get_mut(tab_idx) {
-                    match result {
-                        Ok(Ok(mut result_set)) => {
-                            let has_more = result_set.rows.len() > new_limit;
-                            if has_more {
-                                result_set.rows.truncate(new_limit);
-                            }
-                            tab.state = ResultState::Success {
-                                columns: result_set.columns,
-                                rows: result_set.rows,
-                                duration_ms: elapsed,
-                            };
-                            tab.has_more = has_more;
-                            tab.sort_column = None;
-                            tab.sort_ascending = true;
-                        }
-                        Ok(Err(e)) => {
-                            tab.state = ResultState::Error(e.to_string());
-                        }
-                        Err(e) => {
-                            tab.state = ResultState::Error(format!("runtime error: {e}"));
-                        }
-                    }
-                    cx.notify();
-                }
-            })
-            .ok();
-        })
-        .detach();
-    }
-
-    /// Load all rows by re-executing the query without any automatic LIMIT.
-    fn load_all(&mut self, cx: &mut Context<Self>) {
-        let Some(tab) = self.tabs.get(self.active_tab) else {
-            return;
-        };
-        let Some(sql) = tab.sql.clone() else {
-            return;
-        };
-        let Some(session) = tab.session.clone() else {
-            return;
-        };
-        let Some(runtime) = tab.runtime.clone() else {
-            return;
-        };
-
-        if let Some(tab) = self.tabs.get_mut(self.active_tab) {
-            tab.state = ResultState::Loading;
-            tab.has_more = false;
-        }
-        cx.notify();
-
-        let tab_idx = self.active_tab;
-        let started = std::time::Instant::now();
-
-        // Execute original SQL without adding LIMIT
-        let sql_no_limit = sql.clone();
-
-        cx.spawn(async move |this, cx| {
-            let result = runtime
-                .spawn(async move { session.execute(&sql_no_limit).await })
-                .await;
-            let elapsed = started.elapsed().as_millis();
-
-            this.update(cx, |panel, cx| {
-                if let Some(tab) = panel.tabs.get_mut(tab_idx) {
-                    match result {
-                        Ok(Ok(result_set)) => {
-                            tab.state = ResultState::Success {
-                                columns: result_set.columns,
-                                rows: result_set.rows,
-                                duration_ms: elapsed,
-                            };
-                            tab.has_more = false;
-                            tab.row_limit = usize::MAX;
-                            tab.sort_column = None;
-                            tab.sort_ascending = true;
-                        }
-                        Ok(Err(e)) => {
-                            tab.state = ResultState::Error(e.to_string());
-                        }
-                        Err(e) => {
-                            tab.state = ResultState::Error(format!("runtime error: {e}"));
-                        }
-                    }
-                    cx.notify();
-                }
-            })
-            .ok();
-        })
-        .detach();
-    }
-
     /// Clear all unpinned result tabs. Pinned tabs are retained.
     fn clear_all(&mut self, cx: &mut Context<Self>) {
+        let closing: Vec<u64> = self
+            .tabs
+            .iter()
+            .filter(|tab| !tab.pinned)
+            .map(|tab| tab.id)
+            .collect();
+        for tab_id in closing {
+            self.release_cursor_of(tab_id, cx);
+        }
         self.tabs.retain(|tab| tab.pinned);
         self.selected_row = None;
         self.filter_text.clear();
@@ -664,7 +938,9 @@ impl ResultPanel {
         let source_table = tab.source_table.clone();
         let session = tab.session.clone();
         let runtime = tab.runtime.clone();
+        let tab_id = self.allocate_tab_id();
         self.tabs.push(ResultTab {
+            id: tab_id,
             label: format!("Edit Row {}", row_idx + 1),
             state: ResultState::Ddl(format!(
                 "-- Edit the values below and execute with Cmd+Enter\n\
@@ -679,8 +955,9 @@ impl ResultPanel {
             sql: None,
             session,
             runtime,
-            row_limit: 500,
+            origin: QueryOrigin::User,
             has_more: false,
+            grid_truncated: false,
             pinned: false,
         });
         self.active_tab = self.tabs.len() - 1;
@@ -729,7 +1006,9 @@ impl ResultPanel {
         let source_table = tab.source_table.clone();
         let session = tab.session.clone();
         let runtime = tab.runtime.clone();
+        let tab_id = self.allocate_tab_id();
         self.tabs.push(ResultTab {
+            id: tab_id,
             label: format!("Delete Row {}", row_idx + 1),
             state: ResultState::Ddl(format!(
                 "-- Review the DELETE below and execute with Cmd+Enter\n\
@@ -744,8 +1023,9 @@ impl ResultPanel {
             sql: None,
             session,
             runtime,
-            row_limit: 500,
+            origin: QueryOrigin::User,
             has_more: false,
+            grid_truncated: false,
             pinned: false,
         });
         self.active_tab = self.tabs.len() - 1;
@@ -1173,6 +1453,40 @@ impl ResultPanel {
                             .color(Color::Disabled),
                     ),
             )
+    }
+
+    /// Status line shown while a query runs, with Cancel for user-connection work.
+    fn render_operation_bar(
+        &self,
+        operation: &ActiveOperation,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        h_flex()
+            .h(px(30.))
+            .px_2()
+            .gap_2()
+            .items_center()
+            .border_b_1()
+            .border_color(cx.theme().colors().border)
+            .bg(cx.theme().colors().tab_bar_background)
+            .child(
+                Icon::new(IconName::LoadCircle)
+                    .size(IconSize::XSmall)
+                    .color(Color::Muted),
+            )
+            .child(
+                Label::new(operation.status.clone())
+                    .size(LabelSize::XSmall)
+                    .color(Color::Muted),
+            )
+            .when(operation.cancellable, |bar| {
+                bar.child(
+                    Button::new("cancel-query", "Cancel")
+                        .style(ButtonStyle::Subtle)
+                        .label_size(LabelSize::XSmall)
+                        .on_click(cx.listener(|this, _, _window, cx| this.cancel_active(cx))),
+                )
+            })
     }
 
     fn render_loading(&self, _cx: &Context<Self>) -> impl IntoElement {
@@ -1626,15 +1940,16 @@ impl ResultPanel {
     ) -> impl IntoElement {
         let row_word = if total_row_count == 1 { "row" } else { "rows" };
         let has_selected = self.selected_row.is_some();
-        let has_more = self
-            .tabs
-            .get(self.active_tab)
-            .map(|t| t.has_more)
-            .unwrap_or(false);
+        let active = self.tabs.get(self.active_tab);
+        let has_more = active.is_some_and(|t| t.has_more);
+        let grid_truncated = active.is_some_and(|t| t.grid_truncated);
+        let owns_cursor = active.is_some_and(|t| Some(t.id) == self.cursor_owner);
         let is_filtered = !self.filter_text.is_empty();
 
         // Left: row count + timing (indicate truncation when has_more)
-        let left_info = if has_more && is_filtered {
+        let left_info = if grid_truncated {
+            format!("{total_row_count}+ rows (truncated at {MAX_GRID_ROWS}) in {duration_ms}ms")
+        } else if has_more && is_filtered {
             format!(
                 "{visible_row_count}/{total_row_count}+ rows (filtered, limited) in {duration_ms}ms"
             )
@@ -1689,13 +2004,13 @@ impl ResultPanel {
                 .color(Color::Disabled),
         );
 
-        // Load More / Load All buttons when results are truncated
-        if has_more {
+        // Only the tab that owns the open cursor can fetch more; other tabs need a re-run
+        if has_more && owns_cursor {
             footer = footer.child(
                 h_flex()
                     .gap_1()
                     .child(
-                        Button::new("load-more", "Load 500 more")
+                        Button::new("load-more", format!("Load {PAGE_SIZE} more"))
                             .style(ButtonStyle::Subtle)
                             .label_size(LabelSize::XSmall)
                             .on_click(cx.listener(|this, _, _window, cx| this.load_more(cx))),
@@ -1706,6 +2021,12 @@ impl ResultPanel {
                             .label_size(LabelSize::XSmall)
                             .on_click(cx.listener(|this, _, _window, cx| this.load_all(cx))),
                     ),
+            );
+        } else if has_more {
+            footer = footer.child(
+                Label::new("Re-run to load more")
+                    .size(LabelSize::XSmall)
+                    .color(Color::Muted),
             );
         }
 
@@ -1822,6 +2143,259 @@ impl ResultPanel {
     }
 }
 
+impl ScriptLog {
+    fn record_success(&mut self, statement: &str) {
+        if is_schema_changing(statement) {
+            self.schema_changed = true;
+        }
+    }
+}
+
+async fn run_script(this: WeakEntity<ResultPanel>, cx: &mut AsyncApp, script: Script) {
+    let total = script.statements.len();
+    let mut log = ScriptLog::default();
+    for (index, statement) in script.statements.iter().enumerate() {
+        let number = index + 1;
+        this.update(cx, |panel, cx| panel.begin_statement(number, total, cx))
+            .ok();
+
+        let started = std::time::Instant::now();
+        let session = script.context.session.clone();
+        let sql = statement.clone();
+        let outcome = run_on_runtime(&script.context.runtime, async move {
+            session.execute_user(&sql, PAGE_SIZE).await
+        })
+        .await;
+        let elapsed = started.elapsed().as_millis();
+
+        match outcome {
+            Ok(ExecutionOutcome::Rows {
+                columns,
+                rows,
+                has_more,
+                truncated,
+            }) => {
+                log.lines.push(output_line(
+                    number,
+                    statement,
+                    &format!("{} rows", rows.len()),
+                    elapsed,
+                ));
+                log.record_success(statement);
+                let label = ResultPanel::smart_label(statement);
+                let state = ResultState::Success {
+                    columns,
+                    rows,
+                    duration_ms: elapsed,
+                };
+                let context = script.context.clone();
+                let sql = statement.clone();
+                this.update(cx, move |panel, _cx| {
+                    let tab_id = panel.allocate_tab_id();
+                    let mut tab = ResultTab::new(tab_id, label, state).with_query(sql, &context);
+                    tab.has_more = has_more;
+                    tab.grid_truncated = truncated;
+                    panel.open_rows_tab(tab);
+                })
+                .ok();
+            }
+            Ok(ExecutionOutcome::Command { rows_affected }) => {
+                log.ran_command = true;
+                log.record_success(statement);
+                log.lines.push(output_line(
+                    number,
+                    statement,
+                    &command_summary(rows_affected),
+                    elapsed,
+                ));
+            }
+            Err(error) => {
+                log.lines
+                    .push(output_line(number, statement, "ERROR", elapsed));
+                let message = format!(
+                    "Statement {number} of {total} failed\n\n{}",
+                    format_query_error(&error)
+                );
+                let sql = statement.clone();
+                this.update(cx, move |panel, cx| {
+                    panel.open_error_tab("Error", message, Some(sql), cx);
+                })
+                .ok();
+                break;
+            }
+        }
+    }
+    this.update(cx, |panel, cx| panel.finish_script(log, total, cx))
+        .ok();
+}
+
+/// Await a session future on the tokio runtime, turning a join failure into a query error.
+#[cfg(not(test))]
+async fn run_on_runtime<T, Fut>(runtime: &Runtime, future: Fut) -> Result<T, QueryError>
+where
+    T: Send + 'static,
+    Fut: Future<Output = Result<T, QueryError>> + Send + 'static,
+{
+    match runtime.spawn(future).await {
+        Ok(result) => result,
+        Err(join_error) => Err(QueryError::Other {
+            message: format!("runtime error: {join_error}"),
+        }),
+    }
+}
+
+/// The gpui test scheduler rejects activity on tokio worker threads, so tests await the
+/// session future inline. The fake sessions in the tests never block.
+#[cfg(test)]
+async fn run_on_runtime<T, Fut>(runtime: &Runtime, future: Fut) -> Result<T, QueryError>
+where
+    T: Send + 'static,
+    Fut: Future<Output = Result<T, QueryError>> + Send + 'static,
+{
+    let _ = runtime;
+    future.await
+}
+
+async fn close_cursor(session: Arc<dyn DatabaseSession>, runtime: &Runtime) {
+    if let Err(error) = run_on_runtime(runtime, async move { session.close_cursor().await }).await {
+        tracing::warn!(%error, "failed to close result cursor");
+    }
+}
+
+/// Drain the open cursor, starting from the rows already in the grid.
+async fn drain_cursor(
+    session: Arc<dyn DatabaseSession>,
+    runtime: Arc<Runtime>,
+    mut rows: Vec<Vec<CellValue>>,
+) -> DrainedRows {
+    loop {
+        if rows.len() >= MAX_GRID_ROWS {
+            rows.truncate(MAX_GRID_ROWS);
+            close_cursor(session, &runtime).await;
+            return DrainedRows {
+                rows,
+                has_more: true,
+                truncated: true,
+                error: None,
+            };
+        }
+        let next_session = session.clone();
+        let outcome = run_on_runtime(&runtime, async move {
+            next_session.fetch_more(LOAD_ALL_CHUNK_SIZE).await
+        })
+        .await;
+        match outcome {
+            Ok(ExecutionOutcome::Rows {
+                rows: chunk,
+                has_more,
+                ..
+            }) => {
+                rows.extend(chunk);
+                if !has_more {
+                    return DrainedRows {
+                        rows,
+                        has_more: false,
+                        truncated: false,
+                        error: None,
+                    };
+                }
+            }
+            Ok(ExecutionOutcome::Command { .. }) => {
+                return DrainedRows {
+                    rows,
+                    has_more: false,
+                    truncated: false,
+                    error: Some(QueryError::Other {
+                        message: "Unexpected command result while fetching rows.".to_string(),
+                    }),
+                };
+            }
+            Err(error) => {
+                return DrainedRows {
+                    rows,
+                    has_more: true,
+                    truncated: false,
+                    error: Some(error),
+                };
+            }
+        }
+    }
+}
+
+const SCHEMA_CHANGING_KEYWORDS: [&str; 7] = [
+    "CREATE", "ALTER", "DROP", "TRUNCATE", "COMMENT", "GRANT", "REVOKE",
+];
+
+fn is_schema_changing(statement: &str) -> bool {
+    leading_keyword(statement)
+        .is_some_and(|keyword| SCHEMA_CHANGING_KEYWORDS.contains(&keyword.as_str()))
+}
+
+/// The grid state with `rows` appended. Any state other than a grid is returned unchanged.
+fn append_to_grid(previous: ResultState, rows: Vec<Vec<CellValue>>) -> ResultState {
+    match previous {
+        ResultState::Success {
+            columns,
+            rows: mut grid_rows,
+            duration_ms,
+        } => {
+            grid_rows.extend(rows);
+            ResultState::Success {
+                columns,
+                rows: grid_rows,
+                duration_ms,
+            }
+        }
+        other => other,
+    }
+}
+
+fn command_summary(rows_affected: Option<u64>) -> String {
+    match rows_affected {
+        Some(count) => format!("{count} rows affected"),
+        None => "OK".to_string(),
+    }
+}
+
+fn output_line(number: usize, statement: &str, outcome: &str, elapsed_ms: u128) -> String {
+    format!(
+        "{number:>3}  {}  {outcome}  {elapsed_ms} ms",
+        statement_preview(statement)
+    )
+}
+
+/// The statement collapsed onto one line and cut to STATEMENT_PREVIEW_CHARS.
+fn statement_preview(statement: &str) -> String {
+    let collapsed = statement.split_whitespace().collect::<Vec<_>>().join(" ");
+    if collapsed.chars().count() <= STATEMENT_PREVIEW_CHARS {
+        return collapsed;
+    }
+    let preview: String = collapsed.chars().take(STATEMENT_PREVIEW_CHARS).collect();
+    format!("{preview}...")
+}
+
+/// The driver error text followed by the PostgreSQL detail, hint and position when present.
+fn format_query_error(error: &QueryError) -> String {
+    let QueryError::Postgres {
+        detail,
+        hint,
+        position,
+        ..
+    } = error
+    else {
+        return error.to_string();
+    };
+    let mut lines = vec![error.to_string()];
+    lines.extend(detail.iter().map(|detail| format!("Detail: {detail}")));
+    lines.extend(hint.iter().map(|hint| format!("Hint: {hint}")));
+    lines.extend(
+        position
+            .iter()
+            .map(|position| format!("Position: {position}")),
+    );
+    lines.join("\n")
+}
+
 /// Mask a cell's display value when data masking is enabled.
 /// Fully masks sensitive columns (passwords, tokens, etc.) and partially masks PII columns.
 fn mask_cell_display(value: &str, column_name: &str, masking_enabled: bool) -> String {
@@ -1916,6 +2490,10 @@ impl Render for ResultPanel {
                 }
             }));
 
+        if let Some(operation) = &self.operation {
+            panel = panel.child(self.render_operation_bar(operation, cx));
+        }
+
         // Handle empty state (no tabs)
         if self.tabs.is_empty() {
             return panel.child(self.render_empty(cx));
@@ -1933,6 +2511,7 @@ impl Render for ResultPanel {
             ResultState::Loading => self.render_loading(cx).into_any_element(),
             ResultState::Error(msg) => self.render_error(&msg, cx).into_any_element(),
             ResultState::Ddl(ddl) => self.render_ddl(&ddl, cx).into_any_element(),
+            ResultState::Output(output) => self.render_ddl(&output, cx).into_any_element(),
             ResultState::Explain(plan) => self.render_explain(&plan, cx).into_any_element(),
             ResultState::Success {
                 columns,
@@ -2207,3 +2786,6 @@ pub fn format_plan_node(node: &serde_json::Value, depth: usize, output: &mut Str
         }
     }
 }
+
+#[cfg(test)]
+mod tests;

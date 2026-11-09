@@ -948,6 +948,30 @@ impl ConnectionPanel {
         }
     }
 
+    /// Run a catalog or admin query on the metadata connection and show it in the result panel.
+    fn execute_metadata_in_result_panel(
+        &self,
+        sql: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(session) = self.session.clone() else {
+            return;
+        };
+        let runtime = self.runtime.clone();
+        let sql = sql.to_string();
+        if let Some(workspace) = self.workspace.upgrade() {
+            workspace.update(cx, |workspace, cx| {
+                workspace.open_panel::<ResultPanel>(window, cx);
+                if let Some(result_panel) = workspace.panel::<ResultPanel>(cx) {
+                    result_panel.update(cx, |panel, cx| {
+                        panel.run_metadata_query(sql, None, session, runtime, cx);
+                    });
+                }
+            });
+        }
+    }
+
     /// Execute a SQL statement in the result panel (shared helper for table actions).
     fn execute_in_result_panel(&self, sql: &str, window: &mut Window, cx: &mut Context<Self>) {
         let Some(session) = self.session.clone() else {
@@ -2139,7 +2163,7 @@ impl ConnectionPanel {
                             .style(ButtonStyle::Subtle)
                             .tooltip(Tooltip::text("Active Sessions"))
                             .on_click(cx.listener(|this, _, window, cx| {
-                                this.execute_in_result_panel(
+                                this.execute_metadata_in_result_panel(
                                     "SELECT pid, usename AS user_name, datname AS database, state, \
                                      CASE WHEN state = 'active' THEN (now() - query_start)::text ELSE '' END AS duration, \
                                      LEFT(query, 200) AS query \

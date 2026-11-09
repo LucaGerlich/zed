@@ -25,3 +25,7 @@ ui.workspace = true
 sqlformat.workspace = true
 chrono.workspace = true
 workspace.workspace = true
+
+[dev-dependencies]
+async-trait.workspace = true
+gpui = { workspace = true, features = ["test-support"] }
