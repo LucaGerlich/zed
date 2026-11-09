@@ -1021,6 +1021,7 @@ struct EditorTarget {
     session: Arc<dyn DatabaseSession>,
     runtime: Arc<Runtime>,
     environment: Environment,
+    connection_name: String,
 }
 
 /// Resolves the connection an editor-originated action runs on: the editor's binding, or the
@@ -1050,6 +1051,7 @@ fn resolve_editor_target(
         environment: panel
             .environment(connection_id)
             .unwrap_or(Environment::Production),
+        connection_name: panel.connection_name(connection_id),
     })
 }
 
@@ -1076,16 +1078,26 @@ fn run_metadata_for_editor(
     cx: &mut Context<Workspace>,
 ) {
     match resolve_editor_target(workspace, Some(editor), rerun, window, cx) {
-        Ok(target) => run_metadata_on(workspace, target.session, target.runtime, sql, window, cx),
+        Ok(target) => run_metadata_on(
+            workspace,
+            target.session,
+            target.runtime,
+            None,
+            sql,
+            window,
+            cx,
+        ),
         Err(message) => show_result_message(workspace, &message, window, cx),
     }
 }
 
-/// Opens the result panel and runs a metadata query on the given session.
+/// Opens the result panel and runs a metadata query on the given session. `label` names the
+/// result tab; `None` keeps the label derived from the SQL.
 fn run_metadata_on(
     workspace: &mut Workspace,
     session: Arc<dyn DatabaseSession>,
     runtime: Arc<Runtime>,
+    label: Option<String>,
     sql: &str,
     window: &mut Window,
     cx: &mut Context<Workspace>,
@@ -1095,8 +1107,13 @@ fn run_metadata_on(
         return;
     };
     result_panel.update(cx, |panel, cx| {
-        panel.run_metadata_query(sql.to_string(), None, session, runtime, cx);
+        panel.run_metadata_query(sql.to_string(), label, session, runtime, cx);
     });
+}
+
+/// The result tab label of an admin or DBA action, naming the connection it ran on.
+fn metadata_result_label(title: &str, connection_name: &str) -> String {
+    format!("{title} — {connection_name}")
 }
 
 /// Runs `on_confirmed` right away when the statements need no confirmation. Otherwise
@@ -1180,7 +1197,7 @@ fn view_sessions_action(
                COALESCE(wait_event_type || ': ' || wait_event, '') AS wait_event \
                FROM pg_stat_activity WHERE datname IS NOT NULL ORDER BY state DESC, query_start";
 
-    execute_system_query(workspace, sql, window, cx);
+    execute_system_query(workspace, "Active sessions", sql, window, cx);
 }
 
 fn explain_analyze_action(
@@ -1342,8 +1359,10 @@ fn view_history_action(
 }
 
 /// Execute a system query (not from user editor) and display results in the ResultPanel.
+/// `title` names the action in the result tab label.
 fn execute_system_query(
     workspace: &mut Workspace,
+    title: &str,
     sql: &str,
     window: &mut Window,
     cx: &mut Context<Workspace>,
@@ -1351,12 +1370,16 @@ fn execute_system_query(
     let Some(conn_panel) = workspace.panel::<ConnectionPanel>(cx) else {
         return;
     };
-    let Some(session) = conn_panel.read(cx).active_session() else {
+    let panel = conn_panel.read(cx);
+    let Some(session) = panel.active_session() else {
         tracing::warn!("system query: no active database connection");
         return;
     };
-    let runtime = conn_panel.read(cx).runtime();
-    run_metadata_on(workspace, session, runtime, sql, window, cx);
+    let runtime = panel.runtime();
+    let label = panel
+        .active_connection_id()
+        .map(|id| metadata_result_label(title, &panel.connection_name(id)));
+    run_metadata_on(workspace, session, runtime, label, sql, window, cx);
 }
 
 /// Search database objects (tables, columns, functions) matching the selected text.
@@ -1450,9 +1473,10 @@ fn kill_backend_action(
     };
     let session = target.session;
     let runtime = target.runtime;
+    let label = metadata_result_label("Terminate backend", &target.connection_name);
     confirm_request(Some(request), window, cx, move |app| {
         result_panel.update(app, |panel, cx| {
-            panel.run_metadata_query(sql, None, session, runtime, cx);
+            panel.run_metadata_query(sql, Some(label), session, runtime, cx);
         });
     });
 }
@@ -1473,7 +1497,7 @@ fn database_info_action(
     WHERE datistemplate = false \
     ORDER BY pg_database_size(pg_database.datname) DESC";
 
-    execute_system_query(workspace, sql, window, cx);
+    execute_system_query(workspace, "Database info", sql, window, cx);
 }
 
 /// Show table sizes ordered by total size descending.
@@ -1489,7 +1513,7 @@ fn table_sizes_action(workspace: &mut Workspace, window: &mut Window, cx: &mut C
     ORDER BY pg_total_relation_size(schemaname || '.' || tablename) DESC \
     LIMIT 50";
 
-    execute_system_query(workspace, sql, window, cx);
+    execute_system_query(workspace, "Table sizes", sql, window, cx);
 }
 
 /// Show currently running (non-idle) queries ordered by duration.
@@ -1511,7 +1535,7 @@ fn slow_queries_action(
     ORDER BY duration DESC \
     LIMIT 20";
 
-    execute_system_query(workspace, sql, window, cx);
+    execute_system_query(workspace, "Slow queries", sql, window, cx);
 }
 
 /// Show blocked and blocking queries (lock contention).
@@ -1540,7 +1564,7 @@ fn view_locks_action(workspace: &mut Workspace, window: &mut Window, cx: &mut Co
     WHERE NOT blocked_locks.granted \
     ORDER BY blocked_activity.query_start";
 
-    execute_system_query(workspace, sql, window, cx);
+    execute_system_query(workspace, "Locks", sql, window, cx);
 }
 
 /// Show index usage statistics sorted by least-used indexes.
@@ -1556,7 +1580,7 @@ fn index_usage_action(workspace: &mut Workspace, window: &mut Window, cx: &mut C
     ORDER BY idx_scan ASC, pg_relation_size(indexrelid) DESC \
     LIMIT 30";
 
-    execute_system_query(workspace, sql, window, cx);
+    execute_system_query(workspace, "Index usage", sql, window, cx);
 }
 
 /// Generate a Mermaid ER diagram from the introspected schema tree.
@@ -1688,7 +1712,7 @@ fn compare_schemas_action(
     AND t.table_type = 'BASE TABLE' \
     ORDER BY t.table_schema, t.table_name";
 
-    execute_system_query(workspace, sql, window, cx);
+    execute_system_query(workspace, "Compare schemas", sql, window, cx);
 }
 
 /// Show installed PostgreSQL extensions with their versions.
@@ -1707,7 +1731,7 @@ fn view_extensions_action(
     LEFT JOIN pg_description c ON c.objoid = e.oid \
     ORDER BY e.extname";
 
-    execute_system_query(workspace, sql, window, cx);
+    execute_system_query(workspace, "Extensions", sql, window, cx);
 }
 
 /// Open the SQL completion picker populated with schema objects and SQL keywords.
@@ -1775,7 +1799,7 @@ fn view_comments_action(
         AND col_description(c.oid, a.attnum) IS NOT NULL \
     ORDER BY object_type, object_name";
 
-    execute_system_query(workspace, sql, window, cx);
+    execute_system_query(workspace, "Comments", sql, window, cx);
 }
 
 /// Show table privileges for non-system schemas.
@@ -1794,7 +1818,7 @@ fn view_privileges_action(
     WHERE table_schema NOT IN ('pg_catalog', 'information_schema') \
     ORDER BY table_schema, table_name, grantee, privilege_type";
 
-    execute_system_query(workspace, sql, window, cx);
+    execute_system_query(workspace, "Privileges", sql, window, cx);
 }
 
 /// Show database roles and their attributes.
@@ -1811,7 +1835,7 @@ fn view_roles_action(workspace: &mut Workspace, window: &mut Window, cx: &mut Co
     WHERE rolname NOT LIKE 'pg_%' \
     ORDER BY rolname";
 
-    execute_system_query(workspace, sql, window, cx);
+    execute_system_query(workspace, "Roles", sql, window, cx);
 }
 
 /// Show tablespace information including size and location.
@@ -1828,7 +1852,7 @@ fn view_tablespaces_action(
     FROM pg_tablespace \
     ORDER BY spcname";
 
-    execute_system_query(workspace, sql, window, cx);
+    execute_system_query(workspace, "Tablespaces", sql, window, cx);
 }
 
 /// Show replication status for connected replicas.
@@ -1851,7 +1875,7 @@ fn view_replication_action(
     FROM pg_stat_replication \
     ORDER BY application_name";
 
-    execute_system_query(workspace, sql, window, cx);
+    execute_system_query(workspace, "Replication", sql, window, cx);
 }
 
 /// Generate a full DDL dump for all schemas in the schema tree.
@@ -2023,7 +2047,7 @@ fn vacuum_progress_action(
     JOIN pg_class t ON t.oid = p.relid \
     ORDER BY p.pid";
 
-    execute_system_query(workspace, sql, window, cx);
+    execute_system_query(workspace, "Vacuum progress", sql, window, cx);
 }
 
 /// Show cache hit ratios for indexes, tables, and the overall database.
@@ -2054,7 +2078,7 @@ fn cache_hit_ratio_action(
     FROM pg_stat_database \
     WHERE datname = current_database()";
 
-    execute_system_query(workspace, sql, window, cx);
+    execute_system_query(workspace, "Cache hit ratio", sql, window, cx);
 }
 
 /// Show non-default and important PostgreSQL settings.
@@ -2071,7 +2095,7 @@ fn view_settings_action(
         'autovacuum', 'timezone') \
     ORDER BY name";
 
-    execute_system_query(workspace, sql, window, cx);
+    execute_system_query(workspace, "Settings", sql, window, cx);
 }
 
 /// Show sequence values for user schemas.
@@ -2087,7 +2111,7 @@ fn sequence_values_action(
     WHERE schemaname NOT IN ('pg_catalog', 'information_schema') \
     ORDER BY schemaname, sequencename";
 
-    execute_system_query(workspace, sql, window, cx);
+    execute_system_query(workspace, "Sequence values", sql, window, cx);
 }
 
 /// Show table dependencies (what depends on the selected table).
@@ -2169,7 +2193,7 @@ fn connection_stats_action(
     GROUP BY datname \
     ORDER BY total DESC";
 
-    execute_system_query(workspace, sql, window, cx);
+    execute_system_query(workspace, "Connection stats", sql, window, cx);
 }
 
 /// Show WAL (Write-Ahead Log) status and configuration.
@@ -2183,7 +2207,7 @@ fn wal_status_action(workspace: &mut Workspace, window: &mut Window, cx: &mut Co
         (SELECT setting FROM pg_settings WHERE name = 'wal_level') AS wal_level, \
         (SELECT setting FROM pg_settings WHERE name = 'max_wal_size') AS max_wal_size";
 
-    execute_system_query(workspace, sql, window, cx);
+    execute_system_query(workspace, "WAL status", sql, window, cx);
 }
 
 /// Show tables with the most dead tuples (bloat candidates).
@@ -2204,7 +2228,7 @@ fn table_bloat_action(workspace: &mut Workspace, window: &mut Window, cx: &mut C
     ORDER BY n_dead_tup DESC \
     LIMIT 30";
 
-    execute_system_query(workspace, sql, window, cx);
+    execute_system_query(workspace, "Table bloat", sql, window, cx);
 }
 
 /// Show indexes that have never been used (candidates for removal).
@@ -2225,7 +2249,7 @@ fn unused_indexes_action(
     ORDER BY pg_relation_size(indexrelid) DESC \
     LIMIT 30";
 
-    execute_system_query(workspace, sql, window, cx);
+    execute_system_query(workspace, "Unused indexes", sql, window, cx);
 }
 
 /// Show tables with high sequential scan ratios (missing index candidates).
@@ -2249,7 +2273,7 @@ fn missing_indexes_action(
     ORDER BY seq_scan DESC \
     LIMIT 20";
 
-    execute_system_query(workspace, sql, window, cx);
+    execute_system_query(workspace, "Missing indexes", sql, window, cx);
 }
 
 /// Show table partitions with their bounds, sizes, and estimated rows.
@@ -2271,7 +2295,7 @@ fn view_partitions_action(
     WHERE n.nspname NOT IN ('pg_catalog', 'information_schema') \
     ORDER BY parent.relname, child.relname";
 
-    execute_system_query(workspace, sql, window, cx);
+    execute_system_query(workspace, "Partitions", sql, window, cx);
 }
 
 /// Show active autovacuum workers and their progress.
@@ -2295,7 +2319,7 @@ fn autovacuum_status_action(
     JOIN pg_stat_activity USING (pid) \
     ORDER BY query_start";
 
-    execute_system_query(workspace, sql, window, cx);
+    execute_system_query(workspace, "Autovacuum status", sql, window, cx);
 }
 
 /// Show foreign tables and their associated foreign servers.
@@ -2311,7 +2335,7 @@ fn view_foreign_tables_action(
     FROM information_schema.foreign_tables \
     ORDER BY foreign_table_schema, foreign_table_name";
 
-    execute_system_query(workspace, sql, window, cx);
+    execute_system_query(workspace, "Foreign tables", sql, window, cx);
 }
 
 /// Insert a CREATE FUNCTION template into the active editor.
@@ -2415,7 +2439,7 @@ fn stat_statements_action(
     ORDER BY total_exec_time DESC \
     LIMIT 25";
 
-    execute_system_query(workspace, sql, window, cx);
+    execute_system_query(workspace, "Statement stats", sql, window, cx);
 }
 
 /// Show table access statistics ordered by total scans.
@@ -2440,7 +2464,7 @@ fn table_access_stats_action(
     ORDER BY seq_scan + COALESCE(idx_scan, 0) DESC \
     LIMIT 30";
 
-    execute_system_query(workspace, sql, window, cx);
+    execute_system_query(workspace, "Table access stats", sql, window, cx);
 }
 
 /// Show currently active queries (excluding this session).
@@ -2464,7 +2488,7 @@ fn active_queries_action(
     ORDER BY query_start \
     LIMIT 50";
 
-    execute_system_query(workspace, sql, window, cx);
+    execute_system_query(workspace, "Active queries", sql, window, cx);
 }
 
 /// Show database connection limits per role with current usage.
@@ -2484,7 +2508,7 @@ fn connection_limits_action(
     WHERE rolcanlogin = true \
     ORDER BY current_connections DESC";
 
-    execute_system_query(workspace, sql, window, cx);
+    execute_system_query(workspace, "Connection limits", sql, window, cx);
 }
 
 /// Show tables that need maintenance (vacuum, analyze, reindex).
@@ -2513,7 +2537,7 @@ fn maintenance_recommendations_action(
     ORDER BY n_dead_tup DESC \
     LIMIT 30";
 
-    execute_system_query(workspace, sql, window, cx);
+    execute_system_query(workspace, "Maintenance recommendations", sql, window, cx);
 }
 
 /// Find duplicate indexes that waste disk space.
@@ -2538,7 +2562,7 @@ fn duplicate_indexes_action(
     HAVING count(*) > 1 \
     ORDER BY sum(pg_relation_size(idx)) DESC";
 
-    execute_system_query(workspace, sql, window, cx);
+    execute_system_query(workspace, "Duplicate indexes", sql, window, cx);
 }
 
 /// Insert a CREATE TRIGGER template into the active editor.
@@ -3276,7 +3300,7 @@ fn health_check_action(
     UNION ALL SELECT 'Total Indexes', indexes.total_indexes::text FROM indexes \
     UNION ALL SELECT 'Unused Indexes', indexes.unused_indexes::text FROM indexes";
 
-    execute_system_query(workspace, sql, window, cx);
+    execute_system_query(workspace, "Health check", sql, window, cx);
 }
 
 /// Copy the selected text as a properly quoted SQL identifier to the clipboard.
@@ -4384,7 +4408,7 @@ fn role_memberships_action(
     LEFT JOIN pg_roles g ON g.oid = am.grantor \
     WHERE r.rolname NOT LIKE 'pg_%' \
     ORDER BY r.rolname, m.rolname";
-    execute_system_query(workspace, sql, window, cx);
+    execute_system_query(workspace, "Role memberships", sql, window, cx);
 }
 
 /// Show permissions for the selected role on all objects.
@@ -4473,7 +4497,7 @@ fn database_activity_action(
     FROM pg_stat_database \
     WHERE datname NOT LIKE 'template%' \
     ORDER BY numbackends DESC";
-    execute_system_query(workspace, sql, window, cx);
+    execute_system_query(workspace, "Database activity", sql, window, cx);
 }
 
 /// Insert a CREATE SCHEMA template into the active editor.
@@ -4520,7 +4544,7 @@ fn object_ownership_action(
     WHERE n.nspname NOT IN ('pg_catalog', 'information_schema', 'pg_toast') \
         AND c.relkind IN ('r', 'v', 'm', 'S') \
     ORDER BY n.nspname, c.relkind, c.relname";
-    execute_system_query(workspace, sql, window, cx);
+    execute_system_query(workspace, "Object ownership", sql, window, cx);
 }
 
 /// Insert a REASSIGN OWNED / transfer ownership template for the selected role.
@@ -4632,7 +4656,7 @@ fn view_policies_action(
         LEFT(with_check::text, 100) AS check_expr \
     FROM pg_policies \
     ORDER BY schemaname, tablename, policyname";
-    execute_system_query(workspace, sql, window, cx);
+    execute_system_query(workspace, "Policies", sql, window, cx);
 }
 
 /// Show security-related PostgreSQL settings.
@@ -4652,7 +4676,7 @@ fn security_audit_action(
         'authentication_timeout', 'idle_in_transaction_session_timeout', \
         'statement_timeout', 'lock_timeout' \
     ) ORDER BY name";
-    execute_system_query(workspace, sql, window, cx);
+    execute_system_query(workspace, "Security audit", sql, window, cx);
 }
 
 /// Generate pg_dump / pg_restore commands using the current connection profile.
@@ -4713,7 +4737,7 @@ fn table_maintenance_action(
     FROM pg_stat_user_tables \
     ORDER BY n_dead_tup DESC \
     LIMIT 30";
-    execute_system_query(workspace, sql, window, cx);
+    execute_system_query(workspace, "Table maintenance", sql, window, cx);
 }
 
 /// Show connection age and long-lived connections.
@@ -4735,7 +4759,7 @@ fn connection_age_action(
     WHERE datname IS NOT NULL \
     ORDER BY backend_start \
     LIMIT 30";
-    execute_system_query(workspace, sql, window, cx);
+    execute_system_query(workspace, "Connection age", sql, window, cx);
 }
 
 /// Show checkpoint and background writer statistics.
@@ -4756,7 +4780,7 @@ fn checkpoint_stats_action(
         buffers_alloc, \
         stats_reset \
     FROM pg_stat_bgwriter";
-    execute_system_query(workspace, sql, window, cx);
+    execute_system_query(workspace, "Checkpoint stats", sql, window, cx);
 }
 
 /// Show per-table I/O statistics (heap and index cache hit ratios).
@@ -4779,7 +4803,7 @@ fn io_stats_action(workspace: &mut Workspace, window: &mut Window, cx: &mut Cont
     WHERE heap_blks_read + heap_blks_hit > 0 \
     ORDER BY heap_blks_read DESC \
     LIMIT 20";
-    execute_system_query(workspace, sql, window, cx);
+    execute_system_query(workspace, "I/O stats", sql, window, cx);
 }
 
 /// Show pg_hba.conf authentication rules.
@@ -4800,7 +4824,7 @@ fn view_hba_rules_action(
         error \
     FROM pg_hba_file_rules \
     ORDER BY line_number";
-    execute_system_query(workspace, sql, window, cx);
+    execute_system_query(workspace, "HBA rules", sql, window, cx);
 }
 
 /// Show configuration file locations.
@@ -4814,7 +4838,7 @@ fn config_files_action(
     WHERE name IN ('config_file', 'hba_file', 'ident_file', 'data_directory', \
         'log_directory', 'archive_command', 'ssl_cert_file', 'ssl_key_file') \
     ORDER BY name";
-    execute_system_query(workspace, sql, window, cx);
+    execute_system_query(workspace, "Config files", sql, window, cx);
 }
 
 /// Generate common index patterns for a table name selected in the editor.
@@ -5043,7 +5067,7 @@ fn view_event_triggers_action(
         evttags AS tags \
     FROM pg_event_trigger \
     ORDER BY evtname";
-    execute_system_query(workspace, sql, window, cx);
+    execute_system_query(workspace, "Event triggers", sql, window, cx);
 }
 
 /// Show logical replication publications.
@@ -5062,7 +5086,7 @@ fn view_publications_action(
         pubtruncate AS truncates \
     FROM pg_publication \
     ORDER BY pubname";
-    execute_system_query(workspace, sql, window, cx);
+    execute_system_query(workspace, "Publications", sql, window, cx);
 }
 
 /// Show logical replication subscriptions.
@@ -5079,7 +5103,7 @@ fn view_subscriptions_action(
         subpublications AS publications \
     FROM pg_subscription \
     ORDER BY subname";
-    execute_system_query(workspace, sql, window, cx);
+    execute_system_query(workspace, "Subscriptions", sql, window, cx);
 }
 
 /// Generate connection strings in various formats for the current connection.
@@ -5196,6 +5220,14 @@ fn partition_template_action(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn metadata_result_label_names_the_action_and_connection() {
+        assert_eq!(
+            metadata_result_label("Active sessions", "prod"),
+            "Active sessions — prod"
+        );
+    }
 
     const THREE_STATEMENTS: &str = "SELECT 1;\nSELECT 2;\nSELECT 3;";
 

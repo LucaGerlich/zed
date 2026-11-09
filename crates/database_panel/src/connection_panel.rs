@@ -1978,7 +1978,7 @@ impl ConnectionPanel {
     }
 
     /// The display name of a saved, derived or unreadable connection row.
-    fn connection_name(&self, connection_id: ConnectionId) -> String {
+    pub(crate) fn connection_name(&self, connection_id: ConnectionId) -> String {
         self.saved_connections
             .iter()
             .find(|profile| profile.id == connection_id)
