@@ -4,8 +4,8 @@ use tokio_postgres::{Client, Row};
 
 use pgblade_core::error::QueryError;
 use pgblade_core::schema::{
-    ColumnInfo, ConstraintInfo, ConstraintKind, ForeignKeyInfo, FunctionInfo, IndexInfo,
-    SchemaEntry, SchemaInfo, SchemaTree, SequenceInfo, TableEntry, TableInfo, TableKind,
+    ColumnInfo, ConstraintInfo, ConstraintKind, DatabaseInfo, ForeignKeyInfo, FunctionInfo,
+    IndexInfo, SchemaEntry, SchemaInfo, SchemaTree, SequenceInfo, TableEntry, TableInfo, TableKind,
     TriggerInfo,
 };
 
@@ -38,6 +38,29 @@ const SCHEMAS_SQL: &str = concat!(
     user_schema_filter!("schema_name::text"),
     " ORDER BY schema_name"
 );
+
+const DATABASES_SQL: &str = "SELECT datname::text AS name, \
+            datname = current_database() AS is_current, \
+            has_database_privilege(datname, 'CONNECT') AS can_connect \
+     FROM pg_database \
+     WHERE NOT datistemplate AND datallowconn \
+     ORDER BY datname";
+
+pub async fn fetch_databases(client: &Client) -> Result<Vec<DatabaseInfo>, QueryError> {
+    let rows = client
+        .query(DATABASES_SQL, &[])
+        .await
+        .map_err(map_query_error)?;
+
+    Ok(rows
+        .iter()
+        .map(|row| DatabaseInfo {
+            name: row.get(0),
+            is_current: row.get(1),
+            can_connect: row.get(2),
+        })
+        .collect())
+}
 
 pub async fn fetch_schemas(client: &Client) -> Result<Vec<SchemaInfo>, QueryError> {
     let rows = client

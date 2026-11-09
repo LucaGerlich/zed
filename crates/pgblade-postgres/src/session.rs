@@ -606,6 +606,10 @@ impl DatabaseSession for PostgresSession {
         &self.server_version
     }
 
+    async fn list_databases(&self) -> Result<Vec<pgblade_core::schema::DatabaseInfo>, QueryError> {
+        crate::introspection::fetch_databases(&self.metadata).await
+    }
+
     async fn list_schemas(&self) -> Result<Vec<pgblade_core::schema::SchemaInfo>, QueryError> {
         crate::introspection::fetch_schemas(&self.metadata).await
     }

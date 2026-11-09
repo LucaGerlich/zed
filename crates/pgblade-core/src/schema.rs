@@ -7,6 +7,16 @@ pub struct SchemaInfo {
     pub is_default: bool,
 }
 
+/// A database on the same server as the connection, from `pg_database`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DatabaseInfo {
+    pub name: String,
+    /// The database this session is connected to.
+    pub is_current: bool,
+    /// Whether the current role holds CONNECT on it.
+    pub can_connect: bool,
+}
+
 /// The kind of relation in a schema.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum TableKind {

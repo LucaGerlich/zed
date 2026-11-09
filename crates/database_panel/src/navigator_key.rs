@@ -9,6 +9,8 @@ use pgblade_core::connection::ConnectionId;
 pub enum NodeKey {
     Connection(ConnectionId),
     Database(ConnectionId),
+    /// The "Databases" group listing the other databases on the server.
+    Databases(ConnectionId),
     Schema {
         connection: ConnectionId,
         schema: String,
@@ -59,6 +61,7 @@ impl NodeKey {
         match self {
             Self::Connection(connection)
             | Self::Database(connection)
+            | Self::Databases(connection)
             | Self::Schema { connection, .. }
             | Self::Category { connection, .. }
             | Self::Relation { connection, .. }
@@ -137,6 +140,7 @@ mod tests {
         let keys = [
             NodeKey::Connection(connection),
             NodeKey::Database(connection),
+            NodeKey::Databases(connection),
             NodeKey::Category {
                 connection,
                 schema: "public".to_string(),

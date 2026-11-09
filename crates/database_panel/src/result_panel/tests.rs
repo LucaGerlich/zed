@@ -9,8 +9,8 @@ use pgblade_core::driver::{ApplyError, ApplyErrorKind, DatabaseSession};
 use pgblade_core::error::{PostgresErrorDetails, QueryError};
 use pgblade_core::result::{CellValue, ColumnMeta, ExecutionOutcome, ResultSet};
 use pgblade_core::schema::{
-    ColumnInfo, ConstraintInfo, ForeignKeyInfo, FunctionInfo, IndexInfo, SchemaInfo, SequenceInfo,
-    TableInfo, TriggerInfo,
+    ColumnInfo, ConstraintInfo, DatabaseInfo, ForeignKeyInfo, FunctionInfo, IndexInfo, SchemaInfo,
+    SequenceInfo, TableInfo, TriggerInfo,
 };
 
 use std::sync::Arc;
@@ -226,6 +226,10 @@ impl DatabaseSession for FakeSession {
 
     fn server_version(&self) -> &str {
         "PostgreSQL test"
+    }
+
+    async fn list_databases(&self) -> Result<Vec<DatabaseInfo>, QueryError> {
+        unsupported()
     }
 
     async fn list_schemas(&self) -> Result<Vec<SchemaInfo>, QueryError> {

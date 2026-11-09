@@ -5,8 +5,8 @@ use crate::data_edit::PlannedStatement;
 use crate::error::{ConnectionError, QueryError};
 use crate::result::{ExecutionOutcome, ResultSet};
 use crate::schema::{
-    ColumnInfo, ConstraintInfo, ForeignKeyInfo, FunctionInfo, IndexInfo, SchemaInfo, SchemaTree,
-    SequenceInfo, TableInfo, TriggerInfo,
+    ColumnInfo, ConstraintInfo, DatabaseInfo, ForeignKeyInfo, FunctionInfo, IndexInfo, SchemaInfo,
+    SchemaTree, SequenceInfo, TableInfo, TriggerInfo,
 };
 
 /// Trait boundary for database drivers.
@@ -136,6 +136,9 @@ pub trait DatabaseSession: Send + Sync {
 
     /// The server version string (e.g., "PostgreSQL 16.2").
     fn server_version(&self) -> &str;
+
+    /// List the databases on this server that accept connections, ordered by name.
+    async fn list_databases(&self) -> Result<Vec<DatabaseInfo>, QueryError>;
 
     /// List all user-visible schemas.
     async fn list_schemas(&self) -> Result<Vec<SchemaInfo>, QueryError>;

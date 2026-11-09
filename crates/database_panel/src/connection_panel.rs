@@ -20,7 +20,7 @@ use pgblade_core::connection::{
 };
 use pgblade_core::driver::{DatabaseDriver, DatabaseSession};
 use pgblade_core::error::QueryError;
-use pgblade_core::schema::{SchemaTree, TableEntry, TableKind};
+use pgblade_core::schema::{DatabaseInfo, SchemaTree, TableEntry, TableKind};
 use pgblade_core::ssh::SshTunnel;
 use pgblade_core::storage::connections::UnreadableConnection;
 use pgblade_core::storage::{LegacyPassword, StorageManager};
@@ -34,6 +34,9 @@ use crate::connection_form::{
 };
 use crate::connection_picker::ConnectionChoice;
 use crate::connection_registry::ConnectionRegistry;
+use crate::derived_connection::{
+    OpenConnection, connections_to_close, derive_profile, existing_derived,
+};
 use crate::editor_binding::{
     ActionConnection, ActionTarget, EditorKey, action_target, completion_target,
     resolve_editor_connection,
@@ -385,10 +388,16 @@ struct ActiveConnection {
     schema_tree: Option<SchemaTree>,
     // Why the last schema load failed; shown under the connection node
     schema_error: Option<String>,
+    // The databases on the server, listed under the "Databases" group
+    databases: Option<Vec<DatabaseInfo>>,
+    database_error: Option<String>,
+    // The saved connection this one was derived from, for a database opened from the navigator
+    parent: Option<ConnectionId>,
     connected_at: std::time::Instant,
     // Background loops; dropping a task cancels its loop
     health_check_task: Option<Task<()>>,
     schema_task: Option<Task<()>>,
+    databases_task: Option<Task<()>>,
 }
 
 pub struct ConnectionPanel {
@@ -821,7 +830,7 @@ impl ConnectionPanel {
             // A copy with no password writes no keychain entry; the empty value is connected as is
             (SaveIdentity::Duplicate, true) => {
                 self.show_form = false;
-                self.connect(profile, String::new(), cx);
+                self.connect(profile, String::new(), None, cx);
             }
             _ => self.store_password_and_connect(profile, password, cx),
         }
@@ -873,7 +882,7 @@ impl ConnectionPanel {
                     // The keychain now holds the authoritative password; drop the stale legacy copy.
                     let legacy_cleared = panel.storage.clear_legacy_password(&profile.id);
                     panel.show_form = false;
-                    panel.connect(profile, password, cx);
+                    panel.connect(profile, password, None, cx);
                     if let Err(error) = legacy_cleared {
                         panel.report_error(
                             format!(
@@ -1084,7 +1093,7 @@ impl ConnectionPanel {
     ) {
         match stored {
             Ok(Some((_, password_bytes))) => match String::from_utf8(password_bytes) {
-                Ok(password) if !password.is_empty() => self.connect(profile, password, cx),
+                Ok(password) if !password.is_empty() => self.connect(profile, password, None, cx),
                 _ => {
                     self.pending_actions.remove(&profile.id);
                     self.prompt_for_password(&profile, window, cx);
@@ -1215,10 +1224,13 @@ impl ConnectionPanel {
         cx.notify();
     }
 
+    /// Opens a connection. `parent` is set for a database opened from the navigator; such a
+    /// connection is never saved.
     pub fn connect(
         &mut self,
         profile: ConnectionProfile,
         password: String,
+        parent: Option<ConnectionId>,
         cx: &mut Context<Self>,
     ) {
         self.error_message = None;
@@ -1274,6 +1286,20 @@ impl ConnectionPanel {
                     let session: Arc<dyn DatabaseSession> = Arc::from(session);
                     let pending = this
                         .update(cx, |panel, cx| {
+                            // A second open of the same derived database can finish while the
+                            // first is in flight; keep the existing node and drop this session.
+                            if let Some(parent_id) = parent {
+                                let open = panel.open_connections();
+                                let database = connect_profile.database.clone();
+                                if let Some(existing) =
+                                    existing_derived(&open, parent_id, &database)
+                                {
+                                    panel.connections.select(existing);
+                                    panel.sync_completion_items();
+                                    cx.notify();
+                                    return None;
+                                }
+                            }
                             // Replacing an entry drops its old session, tunnel and tasks.
                             panel.connections.insert(
                                 connection_id,
@@ -1285,7 +1311,11 @@ impl ConnectionPanel {
                                     connected_at: std::time::Instant::now(),
                                     health_check_task: None,
                                     schema_task: None,
+                                    databases_task: None,
                                     schema_error: None,
+                                    databases: None,
+                                    database_error: None,
+                                    parent,
                                 },
                             );
                             tracing::info!("database connection established");
@@ -1293,6 +1323,9 @@ impl ConnectionPanel {
                             panel
                                 .expanded_nodes
                                 .insert(NodeKey::Connection(connection_id));
+                            panel
+                                .expanded_nodes
+                                .insert(NodeKey::Databases(connection_id));
                             cx.emit(PanelEvent::Activate);
                             cx.notify();
                             panel.fetch_schema(connection_id, cx);
@@ -1328,9 +1361,183 @@ impl ConnectionPanel {
         .detach();
     }
 
+    /// Snapshot of the open connections for the derived-connection rules.
+    fn open_connections(&self) -> Vec<OpenConnection> {
+        self.connections
+            .connected_ids()
+            .into_iter()
+            .filter_map(|id| {
+                self.connections.get(id).map(|entry| OpenConnection {
+                    id,
+                    parent: entry.parent,
+                    database: entry.profile.database.clone(),
+                })
+            })
+            .collect()
+    }
+
+    /// Open connections derived from the saved connection `parent`, sorted by name.
+    fn derived_profiles_of(&self, parent: ConnectionId) -> Vec<ConnectionProfile> {
+        let mut profiles: Vec<ConnectionProfile> = self
+            .connections
+            .connected_ids()
+            .into_iter()
+            .filter_map(|id| self.connections.get(id))
+            .filter(|entry| entry.parent == Some(parent))
+            .map(|entry| entry.profile.clone())
+            .collect();
+        profiles.sort_by(|left, right| left.name.cmp(&right.name));
+        profiles
+    }
+
+    fn is_derived(&self, connection_id: ConnectionId) -> bool {
+        self.connections
+            .get(connection_id)
+            .is_some_and(|entry| entry.parent.is_some())
+    }
+
+    /// The saved connection itself, or the connection a derived one was opened from.
+    fn root_connection_id(&self, connection_id: ConnectionId) -> ConnectionId {
+        self.connections
+            .get(connection_id)
+            .and_then(|entry| entry.parent)
+            .unwrap_or(connection_id)
+    }
+
+    /// Lists the databases on the server of one open connection. A result arriving after
+    /// that connection was closed or replaced is dropped.
+    pub fn fetch_databases(&mut self, connection_id: ConnectionId, cx: &mut Context<Self>) {
+        let Some(entry) = self.connections.get(connection_id) else {
+            return;
+        };
+        let session = entry.session.clone();
+        let expected_session = session.clone();
+        let runtime = self.runtime.clone();
+
+        let task = cx.spawn(async move |this, cx| {
+            let result = runtime
+                .spawn(async move { session.list_databases().await })
+                .await;
+            let outcome = match result {
+                Ok(Ok(databases)) => Ok(databases),
+                Ok(Err(e)) => Err(format!("Could not list databases: {e}")),
+                Err(e) => Err(format!("Could not list databases: runtime error: {e}")),
+            };
+            this.update(cx, |panel, cx| {
+                panel.apply_databases(connection_id, &expected_session, outcome, cx);
+            })
+            .ok();
+        });
+
+        if let Some(entry) = self.connections.get_mut(connection_id) {
+            entry.databases_task = Some(task);
+        }
+    }
+
+    fn apply_databases(
+        &mut self,
+        connection_id: ConnectionId,
+        expected_session: &Arc<dyn DatabaseSession>,
+        outcome: Result<Vec<DatabaseInfo>, String>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(entry) = self.connections.get_mut(connection_id) else {
+            return;
+        };
+        if !Arc::ptr_eq(&entry.session, expected_session) {
+            return;
+        }
+        match outcome {
+            Ok(databases) => {
+                entry.databases = Some(databases);
+                entry.database_error = None;
+            }
+            Err(message) => {
+                entry.databases = None;
+                entry.database_error = Some(message);
+            }
+        }
+        cx.notify();
+    }
+
+    /// Opens another database on the server of `connection_id` as a derived connection,
+    /// or focuses the one already open. The password is the saved parent's.
+    pub fn open_database(
+        &mut self,
+        connection_id: ConnectionId,
+        database: &str,
+        cx: &mut Context<Self>,
+    ) {
+        let root_id = self.root_connection_id(connection_id);
+        let Some(root_profile) = self
+            .saved_connections
+            .iter()
+            .find(|profile| profile.id == root_id)
+            .cloned()
+        else {
+            self.report_error("This connection is no longer saved.".to_string(), cx);
+            return;
+        };
+
+        if root_profile.database == database {
+            self.select_connection(root_id, cx);
+            return;
+        }
+        if let Some(existing) = existing_derived(&self.open_connections(), root_id, database) {
+            self.select_connection(existing, cx);
+            return;
+        }
+
+        let derived = derive_profile(&root_profile, database);
+        let provider = zed_credentials_provider::global(cx);
+        let credentials_url = root_profile.credentials_url();
+        cx.spawn(async move |this, cx| {
+            let stored = provider.read_credentials(&credentials_url, cx).await;
+            this.update(cx, |panel, cx| {
+                panel.finish_open_database(root_id, derived, stored, cx);
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn finish_open_database(
+        &mut self,
+        root_id: ConnectionId,
+        derived: ConnectionProfile,
+        stored: anyhow::Result<Option<(String, Vec<u8>)>>,
+        cx: &mut Context<Self>,
+    ) {
+        match stored {
+            Ok(Some((_, password_bytes))) => match String::from_utf8(password_bytes) {
+                Ok(password) if !password.is_empty() => {
+                    self.connect(derived, password, Some(root_id), cx);
+                }
+                _ => self.report_missing_password_for_database(cx),
+            },
+            Ok(None) => self.report_missing_password_for_database(cx),
+            Err(error) => {
+                tracing::error!("failed to read connection password: {error}");
+                self.error_message = Some(format!(
+                    "Could not read the password from the keychain: {error}"
+                ));
+                cx.notify();
+            }
+        }
+    }
+
+    fn report_missing_password_for_database(&mut self, cx: &mut Context<Self>) {
+        self.error_message = Some(
+            "No saved password for this server. Save it in Edit Connection to open other databases."
+                .to_string(),
+        );
+        cx.notify();
+    }
+
     /// Introspects the schema of one open connection. A result arriving after
     /// that connection was closed or replaced is dropped.
     pub fn fetch_schema(&mut self, connection_id: ConnectionId, cx: &mut Context<Self>) {
+        self.fetch_databases(connection_id, cx);
         let Some(entry) = self.connections.get(connection_id) else {
             return;
         };
@@ -1504,9 +1711,13 @@ impl ConnectionPanel {
         if let EditorKey::File(path) = &key {
             match path.to_str() {
                 Some(path_text) => {
+                    // A derived connection is session-only. A stored binding is removed rather
+                    // than left pointing at a connection the file was not bound to.
                     let stored = match connection_id {
-                        Some(id) => self.storage.save_editor_binding(path_text, &id),
-                        None => self.storage.delete_editor_binding(path_text),
+                        Some(id) if !self.is_derived(id) => {
+                            self.storage.save_editor_binding(path_text, &id)
+                        }
+                        Some(_) | None => self.storage.delete_editor_binding(path_text),
                     };
                     if let Err(error) = stored {
                         self.report_error(
@@ -1564,17 +1775,32 @@ impl ConnectionPanel {
 
     /// Every saved connection, for the connection picker.
     pub fn connection_choices(&self) -> Vec<ConnectionChoice> {
+        let open_derived = self
+            .connections
+            .connected_ids()
+            .into_iter()
+            .filter(|id| self.is_derived(*id))
+            .filter_map(|id| self.profile(id).cloned())
+            .collect::<Vec<_>>();
         self.saved_connections
             .iter()
+            .chain(open_derived.iter())
             .map(|profile| self.choice(profile))
             .collect()
     }
 
     fn choice_for(&self, connection_id: ConnectionId) -> Option<ConnectionChoice> {
-        self.saved_connections
+        let profile = self
+            .saved_connections
             .iter()
             .find(|profile| profile.id == connection_id)
-            .map(|profile| self.choice(profile))
+            .or_else(|| {
+                self.connections
+                    .get(connection_id)
+                    .filter(|entry| entry.parent.is_some())
+                    .map(|entry| &entry.profile)
+            })?;
+        Some(self.choice(profile))
     }
 
     fn choice(&self, profile: &ConnectionProfile) -> ConnectionChoice {
@@ -1646,12 +1872,16 @@ impl ConnectionPanel {
         }
     }
 
-    /// The display name of a saved or unreadable connection row.
+    /// The display name of a saved, derived or unreadable connection row.
     fn connection_name(&self, connection_id: ConnectionId) -> String {
         self.saved_connections
             .iter()
             .find(|profile| profile.id == connection_id)
             .map(|profile| profile.name.clone())
+            .or_else(|| {
+                self.profile(connection_id)
+                    .map(|profile| profile.name.clone())
+            })
             .or_else(|| {
                 self.unreadable_connections
                     .iter()
@@ -1945,9 +2175,7 @@ impl ConnectionPanel {
 
     /// Closes one connection. Its session, SSH tunnel and background tasks are dropped.
     pub fn disconnect(&mut self, connection_id: ConnectionId, cx: &mut Context<Self>) {
-        self.connections.remove(connection_id);
-        self.expanded_nodes
-            .retain(|key| key.connection() != connection_id);
+        self.close_connections(connection_id);
         self.show_form = false;
         self.ssh_enabled = false;
         self.sync_completion_items();
@@ -1958,6 +2186,18 @@ impl ConnectionPanel {
             self.connections.connected_ids().len()
         );
         cx.notify();
+    }
+
+    /// Drops a connection and every connection derived from it. Derived connections are
+    /// session-only, so their editor bindings are forgotten with them.
+    fn close_connections(&mut self, connection_id: ConnectionId) {
+        for id in connections_to_close(connection_id, &self.open_connections()) {
+            if self.is_derived(id) {
+                self.editor_bindings.retain(|_, bound| *bound != id);
+            }
+            self.connections.remove(id);
+            self.expanded_nodes.retain(|key| key.connection() != id);
+        }
     }
 
     /// Returns a formatted status bar string for the active connection, showing its uptime.
@@ -2010,6 +2250,7 @@ impl ConnectionPanel {
             tracing::error!("could not remove editor bindings of a deleted connection: {error}");
         }
         self.editor_bindings.retain(|_, bound| *bound != id);
+        self.close_connections(id);
         self.sync_completion_items();
         Self::delete_stored_password(id.credentials_url(), cx);
         cx.notify();
@@ -3345,6 +3586,18 @@ impl ConnectionPanel {
         if !self.is_expanded(&NodeKey::Connection(connection_id)) {
             return rows;
         }
+        let databases_key = NodeKey::Databases(connection_id);
+        rows.push(self.render_tree_row(
+            &databases_key,
+            "Databases",
+            1,
+            true,
+            Some(IconName::DatabaseZap),
+            cx,
+        ));
+        if self.is_expanded(&databases_key) {
+            rows.extend(self.render_database_rows(connection_id, cx));
+        }
         let Some(tree) = self.schema_tree(connection_id) else {
             let status = match self.schema_error(connection_id) {
                 Some(message) => div()
@@ -3542,6 +3795,92 @@ impl ConnectionPanel {
     /// Render a compact toolbar with quick action icon buttons for common database tasks.
     /// Shown when connected, between the connection info bar and the schema tree.
     /// Row 1: Query/performance tools. Row 2: Server admin tools.
+    /// The rows of the "Databases" group. The current database and databases the role
+    /// cannot connect to are shown without an open action.
+    fn render_database_rows(
+        &self,
+        connection_id: ConnectionId,
+        cx: &mut Context<Self>,
+    ) -> Vec<AnyElement> {
+        let Some(entry) = self.connections.get(connection_id) else {
+            return Vec::new();
+        };
+        if let Some(message) = &entry.database_error {
+            return vec![
+                div()
+                    .px_2()
+                    .py_1()
+                    .text_xs()
+                    .text_color(cx.theme().status().error)
+                    .child(message.clone())
+                    .into_any_element(),
+            ];
+        }
+        let Some(databases) = &entry.databases else {
+            return vec![
+                div()
+                    .px_2()
+                    .py_1()
+                    .text_xs()
+                    .text_color(cx.theme().colors().text_disabled)
+                    .child("Loading databases...")
+                    .into_any_element(),
+            ];
+        };
+        databases
+            .iter()
+            .map(|database| {
+                let name = database.name.clone();
+                let label_color = if database.can_connect {
+                    Color::Default
+                } else {
+                    Color::Disabled
+                };
+                let mut row = ListItem::new(SharedString::from(format!(
+                    "db-{}-{}",
+                    connection_id.0, database.name
+                )))
+                .indent_level(2)
+                .indent_step_size(px(12.))
+                .spacing(ListItemSpacing::ExtraDense)
+                .child(
+                    h_flex()
+                        .gap_1()
+                        .child(
+                            Icon::new(IconName::Server)
+                                .size(IconSize::XSmall)
+                                .color(Color::Muted),
+                        )
+                        .child(
+                            Label::new(database.name.clone())
+                                .size(LabelSize::Small)
+                                .color(label_color),
+                        )
+                        .when(database.is_current, |this| {
+                            this.child(
+                                Label::new("current")
+                                    .size(LabelSize::XSmall)
+                                    .color(Color::Muted),
+                            )
+                        })
+                        .when(!database.can_connect, |this| {
+                            this.child(
+                                Label::new("no access")
+                                    .size(LabelSize::XSmall)
+                                    .color(Color::Disabled),
+                            )
+                        }),
+                );
+                if database.can_connect && !database.is_current {
+                    row = row.on_click(cx.listener(move |this, _, _window, cx| {
+                        this.open_database(connection_id, &name, cx);
+                    }));
+                }
+                row.into_any_element()
+            })
+            .collect()
+    }
+
     fn render_toolbar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         v_flex()
             .border_b_1()
@@ -3861,7 +4200,10 @@ impl ConnectionPanel {
             );
         }
         for (index, profile) in self.saved_connections.iter().enumerate() {
-            list = list.child(self.render_connection_node(index, profile, cx));
+            list = list.child(self.render_connection_node(Some(index), profile, cx));
+            for derived in self.derived_profiles_of(profile.id) {
+                list = list.child(self.render_connection_node(None, &derived, cx));
+            }
         }
         for (index, row) in self.unreadable_connections.iter().enumerate() {
             list = list.child(self.render_unreadable_node(index, row, cx));
@@ -3886,13 +4228,19 @@ impl ConnectionPanel {
         }
     }
 
+    /// One connection row. `index` is the saved row; `None` marks a derived connection,
+    /// which is never saved, so its row only disconnects instead of editing or deleting.
     fn render_connection_node(
         &self,
-        index: usize,
+        index: Option<usize>,
         profile: &ConnectionProfile,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let connection_id = profile.id;
+        let row_id = match index {
+            Some(index) => format!("conn-{index}"),
+            None => format!("derived-conn-{}", connection_id.0),
+        };
         let connected = self.connections.get(connection_id).is_some();
         let expanded = self.is_expanded(&NodeKey::Connection(connection_id));
         let env_color = Self::environment_color(profile.environment);
@@ -3902,7 +4250,30 @@ impl ConnectionPanel {
             a: 0.15,
             ..badge_bg
         };
-        let connection_row = ListItem::new(SharedString::from(format!("conn-{index}")))
+        let end_button = match index {
+            Some(index) => {
+                IconButton::new(SharedString::from(format!("del-{row_id}")), IconName::Trash)
+                    .icon_size(IconSize::XSmall)
+                    .icon_color(Color::Error)
+                    .style(ButtonStyle::Subtle)
+                    .tooltip(Tooltip::text("Delete Connection"))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.delete_connection(index, window, cx);
+                    }))
+            }
+            None => IconButton::new(
+                SharedString::from(format!("disconnect-{row_id}")),
+                IconName::XCircle,
+            )
+            .icon_size(IconSize::XSmall)
+            .icon_color(Color::Muted)
+            .style(ButtonStyle::Subtle)
+            .tooltip(Tooltip::text("Disconnect"))
+            .on_click(cx.listener(move |this, _, _window, cx| {
+                this.disconnect(connection_id, cx);
+            })),
+        };
+        let connection_row = ListItem::new(SharedString::from(row_id.clone()))
             .spacing(ListItemSpacing::Dense)
             .inset(true)
             .toggle(connected.then_some(expanded))
@@ -3912,7 +4283,7 @@ impl ConnectionPanel {
             .on_click(cx.listener(move |this, _, window, cx| {
                 if connected {
                     this.toggle_node(&NodeKey::Connection(connection_id), cx);
-                } else {
+                } else if let Some(index) = index {
                     this.connect_saved(index, window, cx);
                 }
             }))
@@ -3924,19 +4295,7 @@ impl ConnectionPanel {
                     .bg(env_color)
                     .flex_shrink_0(),
             )
-            .end_slot_on_hover(
-                IconButton::new(
-                    SharedString::from(format!("del-conn-{index}")),
-                    IconName::Trash,
-                )
-                .icon_size(IconSize::XSmall)
-                .icon_color(Color::Error)
-                .style(ButtonStyle::Subtle)
-                .tooltip(Tooltip::text("Delete Connection"))
-                .on_click(cx.listener(move |this, _, window, cx| {
-                    this.delete_connection(index, window, cx);
-                })),
-            )
+            .end_slot_on_hover(end_button)
             .child(
                 v_flex()
                     .child(
@@ -3971,15 +4330,13 @@ impl ConnectionPanel {
             );
 
         let panel_handle = cx.entity().downgrade();
-        let menu_row = right_click_menu(SharedString::from(format!("conn-ctx-{index}")))
+        let menu_row = right_click_menu(SharedString::from(format!("ctx-{row_id}")))
             .trigger(move |_, _, _| connection_row)
             .menu(move |window, cx| {
                 let connect_handle = panel_handle.clone();
-                let edit_handle = panel_handle.clone();
-                let duplicate_handle = panel_handle.clone();
                 let disconnect_handle = panel_handle.clone();
                 let refresh_handle = panel_handle.clone();
-                let delete_handle = panel_handle.clone();
+                let menu_panel_handle = panel_handle.clone();
                 ContextMenu::build(window, cx, move |menu, _window, _cx| {
                     let menu = if connected {
                         menu.entry("Disconnect", None, move |window, cx| {
@@ -4006,29 +4363,58 @@ impl ConnectionPanel {
                                 );
                             },
                         )
-                    } else {
+                    } else if let Some(index) = index {
                         menu.entry("Connect", None, move |window, cx| {
                             Self::run_on_panel(&connect_handle, window, cx, |panel, window, cx| {
                                 panel.connect_saved(index, window, cx);
                             });
                         })
+                    } else {
+                        menu
                     };
-                    menu.entry("Edit Connection", None, move |window, cx| {
-                        Self::run_on_panel(&edit_handle, window, cx, |panel, window, cx| {
-                            panel.edit_connection(index, window, cx);
-                        });
-                    })
-                    .entry("Duplicate Connection", None, move |window, cx| {
-                        Self::run_on_panel(&duplicate_handle, window, cx, |panel, window, cx| {
-                            panel.duplicate_connection(index, window, cx);
-                        });
-                    })
-                    .separator()
-                    .entry("Delete Connection", None, move |window, cx| {
-                        Self::run_on_panel(&delete_handle, window, cx, |panel, window, cx| {
-                            panel.delete_connection(index, window, cx);
-                        });
-                    })
+                    match index {
+                        Some(index) => {
+                            let edit_handle = menu_panel_handle.clone();
+                            let duplicate_handle = menu_panel_handle.clone();
+                            let delete_handle = menu_panel_handle.clone();
+                            menu.entry("Edit Connection", None, move |window, cx| {
+                                Self::run_on_panel(
+                                    &edit_handle,
+                                    window,
+                                    cx,
+                                    |panel, window, cx| {
+                                        panel.edit_connection(index, window, cx);
+                                    },
+                                );
+                            })
+                            .entry("Duplicate Connection", None, move |window, cx| {
+                                Self::run_on_panel(
+                                    &duplicate_handle,
+                                    window,
+                                    cx,
+                                    |panel, window, cx| {
+                                        panel.duplicate_connection(index, window, cx);
+                                    },
+                                );
+                            })
+                            .separator()
+                            .entry(
+                                "Delete Connection",
+                                None,
+                                move |window, cx| {
+                                    Self::run_on_panel(
+                                        &delete_handle,
+                                        window,
+                                        cx,
+                                        |panel, window, cx| {
+                                            panel.delete_connection(index, window, cx);
+                                        },
+                                    );
+                                },
+                            )
+                        }
+                        None => menu,
+                    }
                 })
             });
 

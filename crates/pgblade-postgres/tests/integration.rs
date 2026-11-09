@@ -1988,3 +1988,68 @@ fn apply_changes_reports_failed_rollback_inside_user_transaction() {
         );
     });
 }
+
+// --- Other databases on the same server ---
+
+#[test]
+fn list_databases_contains_the_seeded_database_and_marks_the_current_one() {
+    let runtime = test_runtime();
+    if !require_test_db(&runtime) {
+        return;
+    }
+
+    let session = connect_with(&runtime, &test_profile());
+    let databases = runtime
+        .block_on(async { session.list_databases().await })
+        .expect("listing databases should succeed");
+
+    let names: Vec<&str> = databases
+        .iter()
+        .map(|database| database.name.as_str())
+        .collect();
+    assert!(names.contains(&"pgblade_test_2"), "got: {names:?}");
+    assert!(
+        !names.iter().any(|name| name.starts_with("template")),
+        "templates must be excluded, got: {names:?}"
+    );
+
+    let current: Vec<&str> = databases
+        .iter()
+        .filter(|database| database.is_current)
+        .map(|database| database.name.as_str())
+        .collect();
+    assert_eq!(current, vec!["pgblade_test"]);
+    assert!(
+        databases
+            .iter()
+            .filter(|database| database.name == "pgblade_test")
+            .all(|database| database.can_connect),
+        "the role connects to its own database"
+    );
+}
+
+#[test]
+fn derived_profile_connects_to_another_database_on_the_same_server() {
+    let runtime = test_runtime();
+    if !require_test_db(&runtime) {
+        return;
+    }
+
+    let mut profile = test_profile();
+    profile.id = ConnectionId::new();
+    profile.database = "pgblade_test_2".to_string();
+
+    let session = connect_with(&runtime, &profile);
+    let outcome = runtime
+        .block_on(async {
+            session
+                .execute("SELECT current_database()::text AS db")
+                .await
+        })
+        .expect("query should succeed");
+    assert_eq!(outcome.rows.len(), 1);
+    assert_eq!(
+        outcome.rows[0][0],
+        CellValue::Text("pgblade_test_2".to_string())
+    );
+}

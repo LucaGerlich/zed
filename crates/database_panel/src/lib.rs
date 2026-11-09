@@ -3,6 +3,7 @@ mod connection_panel;
 mod connection_picker;
 mod connection_registry;
 mod database_status;
+mod derived_connection;
 mod editor_binding;
 mod navigator_key;
 mod result_panel;
