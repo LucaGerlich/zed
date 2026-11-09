@@ -206,7 +206,10 @@ async fn a_save_that_started_while_the_prompt_was_open_is_refused_when_confirmed
 
     assert!(session.applied().is_empty(), "a busy editor must not apply");
     editor.read_with(cx, |editor, _| {
-        assert!(editor.save_error.is_some(), "the refusal is shown");
+        assert_eq!(
+            editor.save_error.as_deref(),
+            Some(crate::table_data_editor::save::BUSY_SAVE)
+        );
     });
 }
 
