@@ -28,6 +28,7 @@ use pgblade_postgres::PostgresDriver;
 use crate::ResultPanel;
 use crate::SqlCompletionProvider;
 use crate::connection_registry::ConnectionRegistry;
+use crate::navigator_key::{Category, NodeKey, Section};
 
 /// A complete string literal for `value`, valid under either setting of
 /// standard_conforming_strings. Plain text is single-quoted. Text with a backslash becomes an
@@ -405,7 +406,7 @@ pub struct ConnectionPanel {
     runtime: Arc<Runtime>,
     driver: PostgresDriver,
     connections: ConnectionRegistry<ActiveConnection>,
-    expanded_nodes: HashSet<String>,
+    expanded_nodes: HashSet<NodeKey>,
     // Workspace reference for cross-panel communication
     workspace: WeakEntity<Workspace>,
     // Error message to display in the panel
@@ -1029,6 +1030,9 @@ impl ConnectionPanel {
                         );
                         tracing::info!("database connection established");
                         panel.sync_completion_items();
+                        panel
+                            .expanded_nodes
+                            .insert(NodeKey::Connection(connection_id));
                         cx.emit(PanelEvent::Activate);
                         cx.notify();
                         panel.fetch_schema(connection_id, cx);
@@ -1163,17 +1167,20 @@ impl ConnectionPanel {
         if !Arc::ptr_eq(&entry.session, expected_session) {
             return;
         }
-        // Auto-expand default nodes
         self.expanded_nodes
-            .insert(format!("conn:{}", entry.profile.name));
-        self.expanded_nodes
-            .insert(format!("db:{}", entry.profile.database));
+            .insert(NodeKey::Connection(connection_id));
+        self.expanded_nodes.insert(NodeKey::Database(connection_id));
         for schema in &tree.schemas {
             if schema.info.is_default {
-                self.expanded_nodes
-                    .insert(format!("schema:{}", schema.info.name));
-                self.expanded_nodes
-                    .insert(format!("tables:{}", schema.info.name));
+                self.expanded_nodes.insert(NodeKey::Schema {
+                    connection: connection_id,
+                    schema: schema.info.name.clone(),
+                });
+                self.expanded_nodes.insert(NodeKey::Category {
+                    connection: connection_id,
+                    schema: schema.info.name.clone(),
+                    category: Category::Tables,
+                });
             }
         }
         entry.schema_tree = Some(tree);
@@ -1424,9 +1431,8 @@ impl ConnectionPanel {
     /// Closes one connection. Its session, SSH tunnel and background tasks are dropped.
     pub fn disconnect(&mut self, connection_id: ConnectionId, cx: &mut Context<Self>) {
         self.connections.remove(connection_id);
-        if self.connections.connected_ids().is_empty() {
-            self.expanded_nodes.clear();
-        }
+        self.expanded_nodes
+            .retain(|key| key.connection() != connection_id);
         self.show_form = false;
         self.ssh_enabled = false;
         self.sync_completion_items();
@@ -1505,8 +1511,93 @@ impl ConnectionPanel {
         .detach();
     }
 
-    fn is_expanded(&self, node_id: &str) -> bool {
-        self.expanded_nodes.contains(node_id)
+    fn toggle_node(&mut self, key: &NodeKey, cx: &mut Context<Self>) {
+        if !self.expanded_nodes.remove(key) {
+            self.expanded_nodes.insert(key.clone());
+        }
+        cx.notify();
+    }
+
+    /// Selects an open connection and points completions at its schema.
+    pub fn select_connection(&mut self, connection_id: ConnectionId, cx: &mut Context<Self>) {
+        if !self.connections.select(connection_id) {
+            return;
+        }
+        self.sync_completion_items();
+        cx.notify();
+    }
+
+    /// The connection a workspace action acts on: the selected one, or the only
+    /// open one. With several open and none selected, the user is asked to select.
+    fn target_connection(&mut self, cx: &mut Context<Self>) -> Option<ConnectionId> {
+        if let Some(connection_id) = self.connections.active_id() {
+            return Some(connection_id);
+        }
+        if self.connections.connected_ids().len() > 1 {
+            self.report_error(
+                "Select a connection in the navigator first.".to_string(),
+                cx,
+            );
+        }
+        None
+    }
+
+    pub fn disconnect_selected(&mut self, cx: &mut Context<Self>) {
+        if let Some(connection_id) = self.target_connection(cx) {
+            self.disconnect(connection_id, cx);
+        }
+    }
+
+    pub fn refresh_selected(&mut self, cx: &mut Context<Self>) {
+        if let Some(connection_id) = self.target_connection(cx) {
+            self.fetch_schema(connection_id, cx);
+        }
+    }
+
+    /// The open connection that owns `session`, if any.
+    pub fn connection_for_session(
+        &self,
+        session: &Arc<dyn DatabaseSession>,
+    ) -> Option<ConnectionId> {
+        self.connections
+            .connected_ids()
+            .into_iter()
+            .find(|connection_id| {
+                self.session(*connection_id)
+                    .is_some_and(|open| Arc::ptr_eq(&open, session))
+            })
+    }
+
+    fn edit_connection(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(profile) = self.saved_connections.get(index).cloned() else {
+            return;
+        };
+        self.prefill_form_from_profile(&profile, window, cx);
+        self.show_form = true;
+        self.error_message = None;
+        cx.notify();
+    }
+
+    /// Opens the form with a copy of a saved connection under a new id. The
+    /// keychain password is not copied, so it has to be entered again.
+    fn duplicate_connection(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(profile) = self.saved_connections.get(index).cloned() else {
+            return;
+        };
+        let copy = ConnectionProfile {
+            id: ConnectionId::new(),
+            name: format!("{} (copy)", profile.name),
+            ..profile
+        };
+        self.prefill_form_from_profile(&copy, window, cx);
+        self.editing_connection_id = None;
+        self.show_form = true;
+        self.error_message = None;
+        cx.notify();
+    }
+
+    fn is_expanded(&self, key: &NodeKey) -> bool {
+        self.expanded_nodes.contains(key)
     }
 
     /// Preview table data by executing SELECT * FROM ... (result panel handles LIMIT).
@@ -1919,7 +2010,7 @@ impl ConnectionPanel {
     #[allow(clippy::too_many_arguments)]
     fn render_trigger_row(
         &self,
-        node_id: &str,
+        key: &NodeKey,
         label: &str,
         trigger_name: &str,
         table_name: &str,
@@ -1927,6 +2018,7 @@ impl ConnectionPanel {
         depth: usize,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        let node_id = key.element_id();
         let id = SharedString::from(format!("tree-{node_id}"));
         let trigger_for_src = trigger_name.to_string();
         let table_for_src = table_name.to_string();
@@ -2072,16 +2164,17 @@ impl ConnectionPanel {
 
     fn render_tree_row(
         &self,
-        node_id: &str,
+        key: &NodeKey,
         label: &str,
         depth: usize,
         has_children: bool,
         icon: Option<IconName>,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let is_expanded = self.expanded_nodes.contains(node_id);
+        let node_id = key.element_id();
+        let is_expanded = self.expanded_nodes.contains(key);
         let id = SharedString::from(format!("tree-{node_id}"));
-        let node_id_owned = node_id.to_string();
+        let key_owned = key.clone();
 
         ListItem::new(id)
             .indent_level(depth)
@@ -2089,24 +2182,14 @@ impl ConnectionPanel {
             .spacing(ListItemSpacing::ExtraDense)
             .toggle(has_children.then_some(is_expanded))
             .on_toggle(cx.listener({
-                let node_id = node_id_owned.clone();
+                let node_id = key_owned.clone();
                 move |this, _, _window, cx| {
-                    if this.expanded_nodes.contains(&node_id) {
-                        this.expanded_nodes.remove(&node_id);
-                    } else {
-                        this.expanded_nodes.insert(node_id.clone());
-                    }
-                    cx.notify();
+                    this.toggle_node(&node_id, cx);
                 }
             }))
             .on_click(cx.listener(move |this, _, _window, cx| {
                 if has_children {
-                    if this.expanded_nodes.contains(&node_id_owned) {
-                        this.expanded_nodes.remove(&node_id_owned);
-                    } else {
-                        this.expanded_nodes.insert(node_id_owned.clone());
-                    }
-                    cx.notify();
+                    this.toggle_node(&key_owned, cx);
                 }
             }))
             .child(
@@ -2121,13 +2204,14 @@ impl ConnectionPanel {
     /// Render a function row with a SRC button that fetches the function source code.
     fn render_function_row(
         &self,
-        node_id: &str,
+        key: &NodeKey,
         label: &str,
         func_name: &str,
         schema_name: &str,
         depth: usize,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        let node_id = key.element_id();
         let id = SharedString::from(format!("tree-{node_id}"));
         let func_for_src = func_name.to_string();
         let schema_for_src = schema_name.to_string();
@@ -2176,7 +2260,8 @@ impl ConnectionPanel {
     #[allow(clippy::too_many_arguments)]
     fn render_table_row(
         &self,
-        node_id: &str,
+        key: &NodeKey,
+        label: &str,
         table_name: &str,
         schema_name: &str,
         columns: &[String],
@@ -2184,16 +2269,12 @@ impl ConnectionPanel {
         depth: usize,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let is_expanded = self.expanded_nodes.contains(node_id);
+        let node_id = key.element_id();
+        let is_expanded = self.expanded_nodes.contains(key);
         let id = SharedString::from(format!("tree-{node_id}"));
-        let node_id_owned = node_id.to_string();
+        let key_owned = key.clone();
         let schema_owned = schema_name.to_string();
-        // Extract the raw table name (strip row estimate suffix like " (~1.2K)")
-        let table_owned = table_name
-            .find(" (~")
-            .map(|i| &table_name[..i])
-            .unwrap_or(table_name)
-            .to_string();
+        let table_owned = table_name.to_string();
 
         // Build hover action buttons
         let schema_for_sql = schema_name.to_string();
@@ -2343,14 +2424,9 @@ impl ConnectionPanel {
             .spacing(ListItemSpacing::ExtraDense)
             .toggle(Some(is_expanded))
             .on_toggle(cx.listener({
-                let node_id = node_id_owned.clone();
+                let node_id = key_owned.clone();
                 move |this, _, _window, cx| {
-                    if this.expanded_nodes.contains(&node_id) {
-                        this.expanded_nodes.remove(&node_id);
-                    } else {
-                        this.expanded_nodes.insert(node_id.clone());
-                    }
-                    cx.notify();
+                    this.toggle_node(&node_id, cx);
                 }
             }))
             .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
@@ -2359,12 +2435,7 @@ impl ConnectionPanel {
                     this.preview_table(&schema_owned, &table_owned, window, cx);
                 } else {
                     // Single-click: expand/collapse
-                    if this.expanded_nodes.contains(&node_id_owned) {
-                        this.expanded_nodes.remove(&node_id_owned);
-                    } else {
-                        this.expanded_nodes.insert(node_id_owned.clone());
-                    }
-                    cx.notify();
+                    this.toggle_node(&key_owned, cx);
                 }
             }))
             .end_slot_on_hover(hover_actions)
@@ -2372,21 +2443,177 @@ impl ConnectionPanel {
                 h_flex()
                     .gap_1()
                     .child(Icon::new(icon).size(IconSize::XSmall).color(Color::Muted))
-                    .child(Label::new(table_name.to_string()).size(LabelSize::Small)),
+                    .child(Label::new(label.to_string()).size(LabelSize::Small)),
             )
             .into_any_element()
     }
 
+    fn category_label(category: Category) -> (&'static str, IconName) {
+        match category {
+            Category::Tables => ("Tables", IconName::ListTree),
+            Category::Views => ("Views", IconName::Eye),
+            Category::MaterializedViews => ("Materialized Views", IconName::Eye),
+            Category::Functions => ("Functions", IconName::Code),
+            Category::Sequences => ("Sequences", IconName::Hash),
+        }
+    }
+
+    fn render_schema_rows(
+        &self,
+        connection_id: ConnectionId,
+        schema: &pgblade_core::schema::SchemaEntry,
+        rows: &mut Vec<AnyElement>,
+        cx: &mut Context<Self>,
+    ) {
+        let schema_name = schema.info.name.as_str();
+        let schema_key = NodeKey::Schema {
+            connection: connection_id,
+            schema: schema_name.to_string(),
+        };
+        rows.push(self.render_tree_row(
+            &schema_key,
+            schema_name,
+            2,
+            true,
+            Some(IconName::Folder),
+            cx,
+        ));
+        if !self.is_expanded(&schema_key) {
+            return;
+        }
+        for (category, tables) in [
+            (Category::Tables, &schema.tables),
+            (Category::Views, &schema.views),
+            (Category::MaterializedViews, &schema.materialized_views),
+        ] {
+            self.render_table_category(connection_id, schema_name, category, tables, rows, cx);
+        }
+        self.render_function_category(connection_id, schema_name, &schema.functions, rows, cx);
+        self.render_sequence_category(connection_id, schema_name, &schema.sequences, rows, cx);
+    }
+
+    fn render_table_category(
+        &self,
+        connection_id: ConnectionId,
+        schema_name: &str,
+        category: Category,
+        tables: &[TableEntry],
+        rows: &mut Vec<AnyElement>,
+        cx: &mut Context<Self>,
+    ) {
+        let key = NodeKey::Category {
+            connection: connection_id,
+            schema: schema_name.to_string(),
+            category,
+        };
+        let (label, icon) = Self::category_label(category);
+        rows.push(self.render_tree_row(
+            &key,
+            &format!("{label} ({})", tables.len()),
+            3,
+            !tables.is_empty(),
+            Some(icon),
+            cx,
+        ));
+        if self.is_expanded(&key) {
+            for table in tables {
+                self.render_table_entry(connection_id, table, schema_name, 4, rows, cx);
+            }
+        }
+    }
+
+    fn render_function_category(
+        &self,
+        connection_id: ConnectionId,
+        schema_name: &str,
+        functions: &[pgblade_core::schema::FunctionInfo],
+        rows: &mut Vec<AnyElement>,
+        cx: &mut Context<Self>,
+    ) {
+        let key = NodeKey::Category {
+            connection: connection_id,
+            schema: schema_name.to_string(),
+            category: Category::Functions,
+        };
+        let (label, icon) = Self::category_label(Category::Functions);
+        rows.push(self.render_tree_row(
+            &key,
+            &format!("{label} ({})", functions.len()),
+            3,
+            !functions.is_empty(),
+            Some(icon),
+            cx,
+        ));
+        if !self.is_expanded(&key) {
+            return;
+        }
+        for func in functions {
+            let label = format!("{}({}) -> {}", func.name, func.arguments, func.return_type);
+            let func_key = NodeKey::Object {
+                connection: connection_id,
+                path: vec![
+                    "function".to_string(),
+                    schema_name.to_string(),
+                    func.name.clone(),
+                    func.arguments.clone(),
+                ],
+            };
+            rows.push(self.render_function_row(&func_key, &label, &func.name, schema_name, 4, cx));
+        }
+    }
+
+    fn render_sequence_category(
+        &self,
+        connection_id: ConnectionId,
+        schema_name: &str,
+        sequences: &[pgblade_core::schema::SequenceInfo],
+        rows: &mut Vec<AnyElement>,
+        cx: &mut Context<Self>,
+    ) {
+        let key = NodeKey::Category {
+            connection: connection_id,
+            schema: schema_name.to_string(),
+            category: Category::Sequences,
+        };
+        let (label, icon) = Self::category_label(Category::Sequences);
+        rows.push(self.render_tree_row(
+            &key,
+            &format!("{label} ({})", sequences.len()),
+            3,
+            !sequences.is_empty(),
+            Some(icon),
+            cx,
+        ));
+        if !self.is_expanded(&key) {
+            return;
+        }
+        for seq in sequences {
+            let seq_key = NodeKey::Object {
+                connection: connection_id,
+                path: vec![
+                    "sequence".to_string(),
+                    schema_name.to_string(),
+                    seq.name.clone(),
+                ],
+            };
+            rows.push(self.render_tree_row(&seq_key, &seq.name, 4, false, Some(icon), cx));
+        }
+    }
+
     fn render_table_entry(
         &self,
+        connection_id: ConnectionId,
         table: &TableEntry,
         schema_name: &str,
         depth: usize,
         rows: &mut Vec<AnyElement>,
         cx: &mut Context<Self>,
     ) {
-        let qualified = format!("{}.{}", schema_name, table.info.name);
-        let table_id = format!("table:{qualified}");
+        let relation_key = NodeKey::Relation {
+            connection: connection_id,
+            schema: schema_name.to_string(),
+            name: table.info.name.clone(),
+        };
         let col_names: Vec<String> = table.columns.iter().map(|c| c.name.clone()).collect();
         let row_estimate = table
             .info
@@ -2395,371 +2622,280 @@ impl ConnectionPanel {
             .unwrap_or_default();
         let label = format!("{}{}", table.info.name, row_estimate);
         rows.push(self.render_table_row(
-            &table_id,
+            &relation_key,
             &label,
+            &table.info.name,
             schema_name,
             &col_names,
             table.info.kind,
             depth,
             cx,
         ));
+        if self.is_expanded(&relation_key) {
+            self.render_table_sections(connection_id, table, schema_name, depth, rows, cx);
+        }
+    }
 
-        if self.is_expanded(&table_id) {
-            // Columns
-            let cols_id = format!("cols:{qualified}");
-            rows.push(self.render_tree_row(
-                &cols_id,
-                &format!("Columns ({})", table.columns.len()),
-                depth + 1,
-                !table.columns.is_empty(),
-                Some(IconName::ListTree),
-                cx,
-            ));
-            if self.is_expanded(&cols_id) {
-                for col in &table.columns {
-                    let col_icon = if col.is_primary_key {
-                        Some(IconName::Lock)
-                    } else {
-                        Some(IconName::Dash)
-                    };
-                    let null = if col.nullable { "?" } else { "" };
-                    let label = format!("{} ({}){null}", col.name, col.data_type);
-                    rows.push(self.render_tree_row(
-                        &format!("col:{qualified}.{}", col.name),
-                        &label,
-                        depth + 2,
-                        false,
-                        col_icon,
-                        cx,
-                    ));
-                }
+    fn render_table_sections(
+        &self,
+        connection_id: ConnectionId,
+        table: &TableEntry,
+        schema_name: &str,
+        depth: usize,
+        rows: &mut Vec<AnyElement>,
+        cx: &mut Context<Self>,
+    ) {
+        let table_name = table.info.name.as_str();
+        let section_key = |section: Section| NodeKey::Section {
+            connection: connection_id,
+            schema: schema_name.to_string(),
+            relation: table_name.to_string(),
+            section,
+        };
+        let object_key = |path: &[&str]| NodeKey::Object {
+            connection: connection_id,
+            path: path.iter().map(|part| part.to_string()).collect(),
+        };
+
+        let columns_key = section_key(Section::Columns);
+        rows.push(self.render_tree_row(
+            &columns_key,
+            &format!("Columns ({})", table.columns.len()),
+            depth + 1,
+            !table.columns.is_empty(),
+            Some(IconName::ListTree),
+            cx,
+        ));
+        if self.is_expanded(&columns_key) {
+            for col in &table.columns {
+                let col_icon = if col.is_primary_key {
+                    IconName::Lock
+                } else {
+                    IconName::Dash
+                };
+                let null = if col.nullable { "?" } else { "" };
+                rows.push(self.render_tree_row(
+                    &object_key(&["column", schema_name, table_name, col.name.as_str()]),
+                    &format!("{} ({}){null}", col.name, col.data_type),
+                    depth + 2,
+                    false,
+                    Some(col_icon),
+                    cx,
+                ));
             }
+        }
 
-            // Constraints
-            let con_id = format!("constraints:{qualified}");
-            rows.push(self.render_tree_row(
-                &con_id,
-                &format!("Constraints ({})", table.constraints.len()),
-                depth + 1,
-                !table.constraints.is_empty(),
-                Some(IconName::Lock),
-                cx,
-            ));
-            if self.is_expanded(&con_id) {
-                for c in &table.constraints {
-                    rows.push(self.render_tree_row(
-                        &format!("con:{qualified}.{}", c.name),
-                        &format!("{} ({})", c.name, c.kind.label()),
-                        depth + 2,
-                        false,
-                        Some(IconName::Lock),
-                        cx,
-                    ));
-                }
-            }
-
-            // Foreign Keys
-            let fk_id = format!("fks:{qualified}");
-            rows.push(self.render_tree_row(
-                &fk_id,
-                &format!("Foreign Keys ({})", table.foreign_keys.len()),
-                depth + 1,
-                !table.foreign_keys.is_empty(),
-                Some(IconName::Link),
-                cx,
-            ));
-            if self.is_expanded(&fk_id) {
-                for fk in &table.foreign_keys {
-                    rows.push(self.render_tree_row(
-                        &format!("fk:{qualified}.{}", fk.name),
-                        &format!("{} -> {}", fk.name, fk.referenced_table),
-                        depth + 2,
-                        false,
-                        Some(IconName::Link),
-                        cx,
-                    ));
-                }
-            }
-
-            // Indexes
-            let idx_id = format!("indexes:{qualified}");
-            rows.push(self.render_tree_row(
-                &idx_id,
-                &format!("Indexes ({})", table.indexes.len()),
-                depth + 1,
-                !table.indexes.is_empty(),
-                Some(IconName::Filter),
-                cx,
-            ));
-            if self.is_expanded(&idx_id) {
-                for idx in &table.indexes {
-                    let unique = if idx.is_unique { ", unique" } else { "" };
-                    rows.push(self.render_tree_row(
-                        &format!("idx:{qualified}.{}", idx.name),
-                        &format!("{} ({}{})", idx.name, idx.index_type, unique),
-                        depth + 2,
-                        false,
-                        Some(IconName::Filter),
-                        cx,
-                    ));
-                }
-            }
-
-            // Triggers
-            let trig_id = format!("triggers:{qualified}");
-            rows.push(self.render_tree_row(
-                &trig_id,
-                &format!("Triggers ({})", table.triggers.len()),
-                depth + 1,
-                !table.triggers.is_empty(),
-                Some(IconName::DatabaseZap),
-                cx,
-            ));
-            if self.is_expanded(&trig_id) {
-                for t in &table.triggers {
-                    rows.push(self.render_trigger_row(
-                        &format!("trig:{qualified}.{}", t.name),
-                        &format!("{} ({} {})", t.name, t.timing, t.event),
-                        &t.name,
-                        &table.info.name,
+        let constraints_key = section_key(Section::Constraints);
+        rows.push(self.render_tree_row(
+            &constraints_key,
+            &format!("Constraints ({})", table.constraints.len()),
+            depth + 1,
+            !table.constraints.is_empty(),
+            Some(IconName::Lock),
+            cx,
+        ));
+        if self.is_expanded(&constraints_key) {
+            for constraint in &table.constraints {
+                rows.push(self.render_tree_row(
+                    &object_key(&[
+                        "constraint",
                         schema_name,
-                        depth + 2,
-                        cx,
-                    ));
-                }
+                        table_name,
+                        constraint.name.as_str(),
+                    ]),
+                    &format!("{} ({})", constraint.name, constraint.kind.label()),
+                    depth + 2,
+                    false,
+                    Some(IconName::Lock),
+                    cx,
+                ));
+            }
+        }
+
+        let fk_key = section_key(Section::ForeignKeys);
+        rows.push(self.render_tree_row(
+            &fk_key,
+            &format!("Foreign Keys ({})", table.foreign_keys.len()),
+            depth + 1,
+            !table.foreign_keys.is_empty(),
+            Some(IconName::Link),
+            cx,
+        ));
+        if self.is_expanded(&fk_key) {
+            for fk in &table.foreign_keys {
+                rows.push(self.render_tree_row(
+                    &object_key(&["foreign_key", schema_name, table_name, fk.name.as_str()]),
+                    &format!("{} -> {}", fk.name, fk.referenced_table),
+                    depth + 2,
+                    false,
+                    Some(IconName::Link),
+                    cx,
+                ));
+            }
+        }
+
+        let index_key = section_key(Section::Indexes);
+        rows.push(self.render_tree_row(
+            &index_key,
+            &format!("Indexes ({})", table.indexes.len()),
+            depth + 1,
+            !table.indexes.is_empty(),
+            Some(IconName::Filter),
+            cx,
+        ));
+        if self.is_expanded(&index_key) {
+            for idx in &table.indexes {
+                let unique = if idx.is_unique { ", unique" } else { "" };
+                rows.push(self.render_tree_row(
+                    &object_key(&["index", schema_name, table_name, idx.name.as_str()]),
+                    &format!("{} ({}{})", idx.name, idx.index_type, unique),
+                    depth + 2,
+                    false,
+                    Some(IconName::Filter),
+                    cx,
+                ));
+            }
+        }
+
+        let trigger_key = section_key(Section::Triggers);
+        rows.push(self.render_tree_row(
+            &trigger_key,
+            &format!("Triggers ({})", table.triggers.len()),
+            depth + 1,
+            !table.triggers.is_empty(),
+            Some(IconName::DatabaseZap),
+            cx,
+        ));
+        if self.is_expanded(&trigger_key) {
+            for trigger in &table.triggers {
+                rows.push(self.render_trigger_row(
+                    &object_key(&["trigger", schema_name, table_name, trigger.name.as_str()]),
+                    &format!("{} ({} {})", trigger.name, trigger.timing, trigger.event),
+                    &trigger.name,
+                    table_name,
+                    schema_name,
+                    depth + 2,
+                    cx,
+                ));
             }
         }
     }
 
-    fn render_schema_tree(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let Some(tree) = self.active_schema_tree() else {
-            return div().child(
+    /// The schema tree of one open connection, shown below its navigator row.
+    fn render_connection_subtree(
+        &self,
+        connection_id: ConnectionId,
+        cx: &mut Context<Self>,
+    ) -> Vec<AnyElement> {
+        let mut rows: Vec<AnyElement> = Vec::new();
+        if !self.is_expanded(&NodeKey::Connection(connection_id)) {
+            return rows;
+        }
+        let Some(tree) = self.schema_tree(connection_id) else {
+            rows.push(
                 div()
                     .px_2()
                     .py_1()
                     .text_xs()
                     .text_color(cx.theme().colors().text_disabled)
-                    .child("Loading schema..."),
+                    .child("Loading schema...")
+                    .into_any_element(),
             );
+            return rows;
         };
-        let Some(profile) = self.active_profile() else {
-            return div();
+        let Some(profile) = self.profile(connection_id) else {
+            return rows;
         };
 
-        let mut rows: Vec<AnyElement> = Vec::new();
-
-        // Connection root
-        let conn_id = format!("conn:{}", profile.name);
+        let database_key = NodeKey::Database(connection_id);
         rows.push(self.render_tree_row(
-            &conn_id,
-            &format!("{} (connected)", profile.name),
-            0,
+            &database_key,
+            &profile.database,
+            1,
             true,
-            Some(IconName::DatabaseZap),
+            Some(IconName::Server),
             cx,
         ));
-
-        if self.is_expanded(&conn_id) {
-            // Database level
-            let db_id = format!("db:{}", profile.database);
-            rows.push(self.render_tree_row(
-                &db_id,
-                &profile.database,
-                1,
-                true,
-                Some(IconName::Server),
-                cx,
-            ));
-
-            if self.is_expanded(&db_id) {
-                for schema in &tree.schemas {
-                    let schema_id = format!("schema:{}", schema.info.name);
-                    rows.push(self.render_tree_row(
-                        &schema_id,
-                        &schema.info.name,
-                        2,
-                        true,
-                        Some(IconName::Folder),
-                        cx,
-                    ));
-
-                    if self.is_expanded(&schema_id) {
-                        // Tables category
-                        let tables_id = format!("tables:{}", schema.info.name);
-                        rows.push(self.render_tree_row(
-                            &tables_id,
-                            &format!("Tables ({})", schema.tables.len()),
-                            3,
-                            !schema.tables.is_empty(),
-                            Some(IconName::ListTree),
-                            cx,
-                        ));
-
-                        if self.is_expanded(&tables_id) {
-                            for table in &schema.tables {
-                                self.render_table_entry(table, &schema.info.name, 4, &mut rows, cx);
-                            }
-                        }
-
-                        // Views
-                        let views_id = format!("views:{}", schema.info.name);
-                        rows.push(self.render_tree_row(
-                            &views_id,
-                            &format!("Views ({})", schema.views.len()),
-                            3,
-                            !schema.views.is_empty(),
-                            Some(IconName::Eye),
-                            cx,
-                        ));
-                        if self.is_expanded(&views_id) {
-                            for view in &schema.views {
-                                self.render_table_entry(view, &schema.info.name, 4, &mut rows, cx);
-                            }
-                        }
-
-                        // Materialized Views
-                        let mv_id = format!("matviews:{}", schema.info.name);
-                        rows.push(self.render_tree_row(
-                            &mv_id,
-                            &format!("Materialized Views ({})", schema.materialized_views.len()),
-                            3,
-                            !schema.materialized_views.is_empty(),
-                            Some(IconName::Eye),
-                            cx,
-                        ));
-                        if self.is_expanded(&mv_id) {
-                            for mv in &schema.materialized_views {
-                                self.render_table_entry(mv, &schema.info.name, 4, &mut rows, cx);
-                            }
-                        }
-
-                        // Functions
-                        let fn_id = format!("functions:{}", schema.info.name);
-                        rows.push(self.render_tree_row(
-                            &fn_id,
-                            &format!("Functions ({})", schema.functions.len()),
-                            3,
-                            !schema.functions.is_empty(),
-                            Some(IconName::Code),
-                            cx,
-                        ));
-                        if self.is_expanded(&fn_id) {
-                            for func in &schema.functions {
-                                let label = format!(
-                                    "{}({}) -> {}",
-                                    func.name, func.arguments, func.return_type
-                                );
-                                rows.push(self.render_function_row(
-                                    &format!("func:{}.{}", schema.info.name, func.name),
-                                    &label,
-                                    &func.name,
-                                    &schema.info.name,
-                                    4,
-                                    cx,
-                                ));
-                            }
-                        }
-
-                        // Sequences
-                        let seq_id = format!("sequences:{}", schema.info.name);
-                        rows.push(self.render_tree_row(
-                            &seq_id,
-                            &format!("Sequences ({})", schema.sequences.len()),
-                            3,
-                            !schema.sequences.is_empty(),
-                            Some(IconName::Hash),
-                            cx,
-                        ));
-                        if self.is_expanded(&seq_id) {
-                            for seq in &schema.sequences {
-                                rows.push(self.render_tree_row(
-                                    &format!("seq:{}.{}", schema.info.name, seq.name),
-                                    &seq.name,
-                                    4,
-                                    false,
-                                    Some(IconName::Hash),
-                                    cx,
-                                ));
-                            }
-                        }
-                    }
-                }
+        if self.is_expanded(&database_key) {
+            for schema in &tree.schemas {
+                self.render_schema_rows(connection_id, schema, &mut rows, cx);
             }
+        }
 
-            // Server admin section divider and nodes
-            rows.push(
-                div()
-                    .h(px(1.))
-                    .w_full()
-                    .my_1()
-                    .bg(cx.theme().colors().border)
-                    .into_any_element(),
-            );
+        // Server admin section divider and nodes
+        rows.push(
+            div()
+                .h(px(1.))
+                .w_full()
+                .my_1()
+                .bg(cx.theme().colors().border)
+                .into_any_element(),
+        );
 
-            rows.push(
-                div()
-                    .px_2()
-                    .py_1()
-                    .child(
-                        Label::new("SERVER")
-                            .size(LabelSize::XSmall)
-                            .weight(FontWeight::SEMIBOLD)
-                            .color(Color::Muted),
-                    )
-                    .into_any_element(),
-            );
+        rows.push(
+            div()
+                .px_2()
+                .py_1()
+                .child(
+                    Label::new("SERVER")
+                        .size(LabelSize::XSmall)
+                        .weight(FontWeight::SEMIBOLD)
+                        .color(Color::Muted),
+                )
+                .into_any_element(),
+        );
 
-            let admin_items: Vec<(&str, &str, IconName, &str)> = vec![
-                (
-                    "admin:roles",
-                    "Roles & Users",
-                    IconName::Person,
-                    "SELECT rolname AS role, rolsuper AS superuser, \
+        let admin_items: Vec<(&str, &str, IconName, &str)> = vec![
+            (
+                "admin:roles",
+                "Roles & Users",
+                IconName::Person,
+                "SELECT rolname AS role, rolsuper AS superuser, \
                      rolcreaterole AS can_create_role, rolcreatedb AS can_create_db, \
                      rolcanlogin AS can_login, rolconnlimit AS conn_limit \
                      FROM pg_roles WHERE rolname NOT LIKE 'pg_%' ORDER BY rolname",
-                ),
-                (
-                    "admin:sessions",
-                    "Active Sessions",
-                    IconName::Clock,
-                    "SELECT pid, usename AS user_name, datname AS database, state, \
+            ),
+            (
+                "admin:sessions",
+                "Active Sessions",
+                IconName::Clock,
+                "SELECT pid, usename AS user_name, datname AS database, state, \
                      CASE WHEN state = 'active' THEN (now() - query_start)::text \
                      ELSE '' END AS duration, LEFT(query, 200) AS query \
                      FROM pg_stat_activity WHERE datname IS NOT NULL \
                      ORDER BY state DESC, query_start",
-                ),
-                (
-                    "admin:settings",
-                    "Server Settings",
-                    IconName::Filter,
-                    "SELECT name, setting, unit, short_desc \
+            ),
+            (
+                "admin:settings",
+                "Server Settings",
+                IconName::Filter,
+                "SELECT name, setting, unit, short_desc \
                      FROM pg_settings WHERE source != 'default' ORDER BY name",
-                ),
-                (
-                    "admin:extensions",
-                    "Extensions",
-                    IconName::Plus,
-                    "SELECT extname AS name, extversion AS version, \
+            ),
+            (
+                "admin:extensions",
+                "Extensions",
+                IconName::Plus,
+                "SELECT extname AS name, extversion AS version, \
                      n.nspname AS schema \
                      FROM pg_extension e \
                      JOIN pg_namespace n ON n.oid = e.extnamespace \
                      ORDER BY extname",
-                ),
-                (
-                    "admin:tablespaces",
-                    "Tablespaces",
-                    IconName::Server,
-                    "SELECT spcname AS tablespace, \
+            ),
+            (
+                "admin:tablespaces",
+                "Tablespaces",
+                IconName::Server,
+                "SELECT spcname AS tablespace, \
                      pg_size_pretty(pg_tablespace_size(spcname)) AS size, \
                      spcowner::regrole AS owner \
                      FROM pg_tablespace ORDER BY spcname",
-                ),
-                (
-                    "admin:locks",
-                    "Lock Monitor",
-                    IconName::Lock,
-                    "SELECT blocked_locks.pid AS blocked_pid, \
+            ),
+            (
+                "admin:locks",
+                "Lock Monitor",
+                IconName::Lock,
+                "SELECT blocked_locks.pid AS blocked_pid, \
                      LEFT(blocked_activity.query, 100) AS blocked_query, \
                      blocking_locks.pid AS blocking_pid, \
                      LEFT(blocking_activity.query, 100) AS blocking_query \
@@ -2774,12 +2910,12 @@ impl ConnectionPanel {
                      JOIN pg_catalog.pg_stat_activity blocking_activity \
                          ON blocking_activity.pid = blocking_locks.pid \
                      WHERE NOT blocked_locks.granted",
-                ),
-                (
-                    "admin:activity",
-                    "Database Activity",
-                    IconName::DatabaseZap,
-                    "SELECT datname AS database, numbackends AS connections, \
+            ),
+            (
+                "admin:activity",
+                "Database Activity",
+                IconName::DatabaseZap,
+                "SELECT datname AS database, numbackends AS connections, \
                      xact_commit AS commits, xact_rollback AS rollbacks, \
                      blks_read AS disk_reads, blks_hit AS cache_hits, \
                      CASE WHEN blks_read + blks_hit > 0 \
@@ -2788,12 +2924,12 @@ impl ConnectionPanel {
                      tup_inserted + tup_updated + tup_deleted AS dml_ops \
                      FROM pg_stat_database WHERE datname NOT LIKE 'template%' \
                      ORDER BY numbackends DESC",
-                ),
-                (
-                    "admin:health",
-                    "Health Check",
-                    IconName::Info,
-                    "WITH db_size AS (\
+            ),
+            (
+                "admin:health",
+                "Health Check",
+                IconName::Info,
+                "WITH db_size AS (\
                          SELECT pg_size_pretty(pg_database_size(current_database())) AS database_size\
                      ), connections AS (\
                          SELECT count(*) AS total, \
@@ -2815,32 +2951,30 @@ impl ConnectionPanel {
                      UNION ALL SELECT 'Cache Hit %', hit_pct::text FROM cache \
                      UNION ALL SELECT 'Tables', total::text FROM tables \
                      UNION ALL SELECT 'Dead Tuples', dead_tuples::text FROM tables",
-                ),
-            ];
+            ),
+        ];
 
-            for (id, label, icon, sql) in &admin_items {
-                let sql_owned = sql.to_string();
+        for (id, label, icon, sql) in &admin_items {
+            let sql_owned = sql.to_string();
 
-                rows.push(
-                    ListItem::new(SharedString::from(format!("tree-{id}")))
-                        .indent_level(1)
-                        .indent_step_size(px(12.))
-                        .spacing(ListItemSpacing::ExtraDense)
-                        .child(
-                            h_flex()
-                                .gap_1()
-                                .child(Icon::new(*icon).size(IconSize::XSmall).color(Color::Muted))
-                                .child(Label::new(label.to_string()).size(LabelSize::Small)),
-                        )
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            this.execute_metadata_in_result_panel(&sql_owned, window, cx);
-                        }))
-                        .into_any_element(),
-                );
-            }
+            rows.push(
+                ListItem::new(SharedString::from(format!("tree-{id}")))
+                    .indent_level(1)
+                    .indent_step_size(px(12.))
+                    .spacing(ListItemSpacing::ExtraDense)
+                    .child(
+                        h_flex()
+                            .gap_1()
+                            .child(Icon::new(*icon).size(IconSize::XSmall).color(Color::Muted))
+                            .child(Label::new(label.to_string()).size(LabelSize::Small)),
+                    )
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.execute_metadata_in_result_panel(&sql_owned, window, cx);
+                    }))
+                    .into_any_element(),
+            );
         }
-
-        div().flex().flex_col().children(rows)
+        rows
     }
 
     /// Render a compact toolbar with quick action icon buttons for common database tasks.
@@ -3135,9 +3269,10 @@ impl ConnectionPanel {
         }
     }
 
-    fn render_connection_list(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    /// Every saved connection as a top-level row. Connected ones expand into
+    /// their schema tree. Saved rows that could not be read come last.
+    fn render_navigator(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let mut list = v_flex();
-
         if self.saved_connections.is_empty() && self.unreadable_connections.is_empty() {
             list = list.child(
                 v_flex()
@@ -3163,170 +3298,265 @@ impl ConnectionPanel {
                     ),
             );
         }
+        for (index, profile) in self.saved_connections.iter().enumerate() {
+            list = list.child(self.render_connection_node(index, profile, cx));
+        }
+        for (index, row) in self.unreadable_connections.iter().enumerate() {
+            list = list.child(self.render_unreadable_node(index, row, cx));
+        }
+        list
+    }
 
-        for (i, conn) in self.saved_connections.iter().enumerate() {
-            let env_color = match conn.environment {
-                Environment::Production => rgb(0xf14c4c),
-                Environment::Staging => rgb(0xccaa00),
-                _ => rgb(0x4ec94e),
-            };
-            let name = conn.name.clone();
-            let host_info = format!("{}:{} / {}", conn.host, conn.port, conn.database);
-            let env_label = match conn.environment {
-                Environment::Production => "PROD",
-                Environment::Staging => "STG",
-                Environment::Development => "DEV",
-                Environment::Local => "LOCAL",
-            };
-            let idx = i;
-            let connect_idx = i;
-            let edit_idx = i;
+    fn environment_color(environment: Environment) -> Rgba {
+        match environment {
+            Environment::Production => rgb(0xf14c4c),
+            Environment::Staging => rgb(0xccaa00),
+            _ => rgb(0x4ec94e),
+        }
+    }
 
-            let connection_row = ListItem::new(SharedString::from(format!("conn-{i}")))
-                .spacing(ListItemSpacing::Dense)
-                .inset(true)
-                .start_slot(
-                    div()
-                        .w(px(8.))
-                        .h(px(8.))
-                        .rounded_full()
-                        .bg(env_color)
-                        .flex_shrink_0(),
+    fn environment_label(environment: Environment) -> &'static str {
+        match environment {
+            Environment::Production => "PROD",
+            Environment::Staging => "STG",
+            Environment::Development => "DEV",
+            Environment::Local => "LOCAL",
+        }
+    }
+
+    fn render_connection_node(
+        &self,
+        index: usize,
+        profile: &ConnectionProfile,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let connection_id = profile.id;
+        let connected = self.connections.get(connection_id).is_some();
+        let expanded = self.is_expanded(&NodeKey::Connection(connection_id));
+        let env_color = Self::environment_color(profile.environment);
+        let host_info = format!("{}:{} / {}", profile.host, profile.port, profile.database);
+        let badge_bg: Hsla = env_color.into();
+        let faded_bg = Hsla {
+            a: 0.15,
+            ..badge_bg
+        };
+        let connection_row = ListItem::new(SharedString::from(format!("conn-{index}")))
+            .spacing(ListItemSpacing::Dense)
+            .inset(true)
+            .toggle(connected.then_some(expanded))
+            .on_toggle(cx.listener(move |this, _, _window, cx| {
+                this.toggle_node(&NodeKey::Connection(connection_id), cx);
+            }))
+            .on_click(cx.listener(move |this, _, window, cx| {
+                if connected {
+                    this.toggle_node(&NodeKey::Connection(connection_id), cx);
+                } else {
+                    this.connect_saved(index, window, cx);
+                }
+            }))
+            .start_slot(
+                div()
+                    .w(px(8.))
+                    .h(px(8.))
+                    .rounded_full()
+                    .bg(env_color)
+                    .flex_shrink_0(),
+            )
+            .end_slot_on_hover(
+                IconButton::new(
+                    SharedString::from(format!("del-conn-{index}")),
+                    IconName::Trash,
                 )
-                .end_slot_on_hover(
-                    IconButton::new(SharedString::from(format!("del-conn-{i}")), IconName::Trash)
-                        .icon_size(IconSize::XSmall)
-                        .icon_color(Color::Error)
-                        .style(ButtonStyle::Subtle)
-                        .tooltip(Tooltip::text("Delete Connection"))
-                        .on_click(cx.listener(move |this, _, _window, cx| {
-                            this.delete_connection(idx, cx);
-                        })),
-                )
-                .on_click(cx.listener(move |this, _, window, cx| {
-                    this.connect_saved(connect_idx, window, cx);
-                }))
-                .child(
-                    v_flex()
-                        .child(
-                            h_flex()
-                                .gap_1()
-                                .child(Label::new(name).size(LabelSize::Small))
-                                .child({
-                                    let badge_bg: Hsla = env_color.into();
-                                    let faded_bg = Hsla {
-                                        a: 0.15,
-                                        ..badge_bg
-                                    };
-                                    div()
-                                        .px(px(4.))
-                                        .py(px(1.))
-                                        .rounded(px(3.))
-                                        .bg(faded_bg)
-                                        .child(
-                                            Label::new(env_label)
-                                                .size(LabelSize::XSmall)
-                                                .color(Color::Muted),
-                                        )
-                                }),
-                        )
-                        .child(
-                            Label::new(host_info)
+                .icon_size(IconSize::XSmall)
+                .icon_color(Color::Error)
+                .style(ButtonStyle::Subtle)
+                .tooltip(Tooltip::text("Delete Connection"))
+                .on_click(cx.listener(move |this, _, _window, cx| {
+                    this.delete_connection(index, cx);
+                })),
+            )
+            .child(
+                v_flex()
+                    .child(
+                        h_flex()
+                            .gap_1()
+                            .child(Label::new(profile.name.clone()).size(LabelSize::Small))
+                            .child(
+                                div()
+                                    .px(px(4.))
+                                    .py(px(1.))
+                                    .rounded(px(3.))
+                                    .bg(faded_bg)
+                                    .child(
+                                        Label::new(Self::environment_label(profile.environment))
+                                            .size(LabelSize::XSmall)
+                                            .color(Color::Muted),
+                                    ),
+                            ),
+                    )
+                    .child(
+                        Label::new(host_info)
+                            .size(LabelSize::XSmall)
+                            .color(Color::Muted),
+                    )
+                    .when(connected, |this| {
+                        this.child(
+                            Label::new("Connected")
                                 .size(LabelSize::XSmall)
-                                .color(Color::Muted),
-                        ),
-                );
-
-            let panel_handle = cx.entity().downgrade();
-            list = list.child(
-                right_click_menu(SharedString::from(format!("conn-ctx-{i}")))
-                    .trigger(move |_, _, _| connection_row)
-                    .menu(move |window, cx| {
-                        let entity_connect = panel_handle.clone();
-                        let entity_edit = panel_handle.clone();
-                        let entity_delete = panel_handle.clone();
-                        ContextMenu::build(window, cx, move |menu, _window, _cx| {
-                            menu.entry("Connect", None, move |window, cx| {
-                                if let Some(panel) = entity_connect.upgrade() {
-                                    panel.update(cx, |panel, cx| {
-                                        panel.connect_saved(connect_idx, window, cx);
-                                    });
-                                }
-                            })
-                            .entry("Edit Connection", None, move |window, cx| {
-                                if let Some(panel) = entity_edit.upgrade() {
-                                    panel.update(cx, |panel, cx| {
-                                        if let Some(profile) =
-                                            panel.saved_connections.get(edit_idx).cloned()
-                                        {
-                                            panel.prefill_form_from_profile(&profile, window, cx);
-                                            panel.show_form = true;
-                                            panel.error_message = None;
-                                            cx.notify();
-                                        }
-                                    });
-                                }
-                            })
-                            .separator()
-                            .entry(
-                                "Delete Connection",
-                                None,
-                                move |_window, cx| {
-                                    if let Some(panel) = entity_delete.upgrade() {
-                                        panel.update(cx, |panel, cx| {
-                                            panel.delete_connection(idx, cx);
-                                        });
-                                    }
-                                },
-                            )
-                        })
+                                .color(Color::Success),
+                        )
                     }),
             );
-        }
 
-        for (i, row) in self.unreadable_connections.iter().enumerate() {
-            let idx = i;
-            let message = format!(
-                "Cannot be loaded. Delete it and add it again. ({})",
-                row.name
+        let panel_handle = cx.entity().downgrade();
+        let menu_row = right_click_menu(SharedString::from(format!("conn-ctx-{index}")))
+            .trigger(move |_, _, _| connection_row)
+            .menu(move |window, cx| {
+                let connect_handle = panel_handle.clone();
+                let edit_handle = panel_handle.clone();
+                let duplicate_handle = panel_handle.clone();
+                let disconnect_handle = panel_handle.clone();
+                let refresh_handle = panel_handle.clone();
+                let delete_handle = panel_handle.clone();
+                ContextMenu::build(window, cx, move |menu, _window, _cx| {
+                    let menu = if connected {
+                        menu.entry("Disconnect", None, move |window, cx| {
+                            Self::run_on_panel(
+                                &disconnect_handle,
+                                window,
+                                cx,
+                                |panel, _window, cx| {
+                                    panel.disconnect(connection_id, cx);
+                                },
+                            );
+                        })
+                        .entry(
+                            "Refresh Schema",
+                            None,
+                            move |window, cx| {
+                                Self::run_on_panel(
+                                    &refresh_handle,
+                                    window,
+                                    cx,
+                                    |panel, _window, cx| {
+                                        panel.fetch_schema(connection_id, cx);
+                                    },
+                                );
+                            },
+                        )
+                    } else {
+                        menu.entry("Connect", None, move |window, cx| {
+                            Self::run_on_panel(&connect_handle, window, cx, |panel, window, cx| {
+                                panel.connect_saved(index, window, cx);
+                            });
+                        })
+                    };
+                    menu.entry("Edit Connection", None, move |window, cx| {
+                        Self::run_on_panel(&edit_handle, window, cx, |panel, window, cx| {
+                            panel.edit_connection(index, window, cx);
+                        });
+                    })
+                    .entry("Duplicate Connection", None, move |window, cx| {
+                        Self::run_on_panel(&duplicate_handle, window, cx, |panel, window, cx| {
+                            panel.duplicate_connection(index, window, cx);
+                        });
+                    })
+                    .separator()
+                    .entry("Delete Connection", None, move |window, cx| {
+                        Self::run_on_panel(&delete_handle, window, cx, |panel, _window, cx| {
+                            panel.delete_connection(index, cx);
+                        });
+                    })
+                })
+            });
+
+        let mut node = v_flex().child(menu_row);
+        if connected {
+            // Mouse-down on any row of a connection selects it, so the actions
+            // below act on the connection the user clicked.
+            let subtree = self.render_connection_subtree(connection_id, cx);
+            node = node
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, _, _window, cx| {
+                        this.select_connection(connection_id, cx);
+                    }),
+                )
+                .children(subtree);
+        }
+        node.into_any_element()
+    }
+
+    fn render_unreadable_node(
+        &self,
+        index: usize,
+        row: &UnreadableConnection,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let message = format!(
+            "Cannot be loaded. Delete it and add it again. ({})",
+            row.name
+        );
+        let unreadable_row = ListItem::new(SharedString::from(format!("unreadable-conn-{index}")))
+            .spacing(ListItemSpacing::Dense)
+            .inset(true)
+            .start_slot(
+                div()
+                    .w(px(8.))
+                    .h(px(8.))
+                    .rounded_full()
+                    .bg(rgb(0xf14c4c))
+                    .flex_shrink_0(),
+            )
+            .end_slot_on_hover(
+                IconButton::new(
+                    SharedString::from(format!("del-unreadable-conn-{index}")),
+                    IconName::Trash,
+                )
+                .icon_size(IconSize::XSmall)
+                .icon_color(Color::Error)
+                .style(ButtonStyle::Subtle)
+                .tooltip(Tooltip::text("Delete Connection"))
+                .on_click(cx.listener(move |this, _, _window, cx| {
+                    this.delete_unreadable_connection(index, cx);
+                })),
+            )
+            .child(
+                v_flex()
+                    .child(Label::new(row.name.clone()).size(LabelSize::Small))
+                    .child(
+                        Label::new(message)
+                            .size(LabelSize::XSmall)
+                            .color(Color::Error),
+                    ),
             );
-            let unreadable_row = ListItem::new(SharedString::from(format!("unreadable-conn-{i}")))
-                .spacing(ListItemSpacing::Dense)
-                .inset(true)
-                .start_slot(
-                    div()
-                        .w(px(8.))
-                        .h(px(8.))
-                        .rounded_full()
-                        .bg(rgb(0xf14c4c))
-                        .flex_shrink_0(),
-                )
-                .end_slot_on_hover(
-                    IconButton::new(
-                        SharedString::from(format!("del-unreadable-conn-{i}")),
-                        IconName::Trash,
-                    )
-                    .icon_size(IconSize::XSmall)
-                    .icon_color(Color::Error)
-                    .style(ButtonStyle::Subtle)
-                    .tooltip(Tooltip::text("Delete Connection"))
-                    .on_click(cx.listener(move |this, _, _window, cx| {
-                        this.delete_unreadable_connection(idx, cx);
-                    })),
-                )
-                .child(
-                    v_flex()
-                        .child(Label::new(row.name.clone()).size(LabelSize::Small))
-                        .child(
-                            Label::new(message)
-                                .size(LabelSize::XSmall)
-                                .color(Color::Error),
-                        ),
-                );
-            list = list.child(unreadable_row);
-        }
 
-        list
+        let panel_handle = cx.entity().downgrade();
+        right_click_menu(SharedString::from(format!("unreadable-ctx-{index}")))
+            .trigger(move |_, _, _| unreadable_row)
+            .menu(move |window, cx| {
+                let delete_handle = panel_handle.clone();
+                ContextMenu::build(window, cx, move |menu, _window, _cx| {
+                    menu.entry("Delete Connection", None, move |window, cx| {
+                        Self::run_on_panel(&delete_handle, window, cx, |panel, _window, cx| {
+                            panel.delete_unreadable_connection(index, cx);
+                        });
+                    })
+                })
+            })
+            .into_any_element()
+    }
+
+    /// Runs `action` on the panel behind a menu entry, if the panel still exists.
+    fn run_on_panel(
+        handle: &WeakEntity<Self>,
+        window: &mut Window,
+        cx: &mut App,
+        action: impl FnOnce(&mut Self, &mut Window, &mut Context<Self>),
+    ) {
+        if let Some(panel) = handle.upgrade() {
+            panel.update(cx, |panel, cx| action(panel, window, cx));
+        }
     }
 
     fn render_editor_field(
@@ -3683,38 +3913,19 @@ impl Render for ConnectionPanel {
 
         if self.show_form {
             panel = panel.child(self.render_form(cx));
-        } else if self.active_schema_tree().is_some() {
-            // Connected with schema loaded — show toolbar + tree
-            panel = panel.child(self.render_toolbar(cx));
+        } else {
+            if self.active_connection().is_some() {
+                panel = panel.child(self.render_toolbar(cx));
+            }
             panel = panel.child(
                 div()
-                    .id("schema-tree-container")
+                    .id("navigator")
                     .flex_1()
                     .overflow_y_scroll()
                     .py_1()
-                    .child(self.render_schema_tree(cx)),
-            );
-        } else if self.active_connection().is_some() {
-            // Connected but schema still loading — show toolbar
-            panel = panel.child(self.render_toolbar(cx));
-            panel = panel.child(
-                div()
-                    .p_2()
-                    .text_xs()
-                    .text_color(cx.theme().colors().text_muted)
-                    .child("Loading schema..."),
-            );
-        } else {
-            // Not connected — show connection list
-            panel = panel.child(
-                div()
-                    .flex_1()
-                    .overflow_hidden()
-                    .py_1()
-                    .child(self.render_connection_list(cx)),
+                    .child(self.render_navigator(cx)),
             );
         }
-
         panel
     }
 }

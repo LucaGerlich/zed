@@ -33,11 +33,11 @@ const OUTPUT_TAB_LABEL: &str = "Output";
 actions!(database_result_panel, [ToggleFocus, ToggleDataMasking]);
 
 /// Events emitted by the ResultPanel for cross-panel communication.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub enum ResultPanelEvent {
-    /// A DDL query (CREATE, ALTER, DROP, TRUNCATE) completed successfully,
-    /// so the schema tree should be refreshed.
-    SchemaChanged,
+    /// A DDL query (CREATE, ALTER, DROP, TRUNCATE) completed successfully on
+    /// this session, so the schema tree of its connection should be refreshed.
+    SchemaChanged(Arc<dyn DatabaseSession>),
 }
 
 pub fn register(workspace: &mut Workspace) {
@@ -757,13 +757,19 @@ impl ResultPanel {
         self.push_tab(tab);
     }
 
-    fn finish_script(&mut self, log: ScriptLog, total: usize, cx: &mut Context<Self>) {
+    fn finish_script(
+        &mut self,
+        log: ScriptLog,
+        total: usize,
+        session: Arc<dyn DatabaseSession>,
+        cx: &mut Context<Self>,
+    ) {
         self.end_operation(cx);
         if log.ran_command || total > 1 {
             self.show_script_output(log.lines.join("\n"));
         }
         if log.schema_changed {
-            cx.emit(ResultPanelEvent::SchemaChanged);
+            cx.emit(ResultPanelEvent::SchemaChanged(session));
         }
         cx.notify();
     }
@@ -2393,7 +2399,8 @@ async fn run_script(this: WeakEntity<ResultPanel>, cx: &mut AsyncApp, script: Sc
             }
         }
     }
-    this.update(cx, |panel, cx| panel.finish_script(log, total, cx))
+    let session = script.context.session.clone();
+    this.update(cx, |panel, cx| panel.finish_script(log, total, session, cx))
         .ok();
 }
 

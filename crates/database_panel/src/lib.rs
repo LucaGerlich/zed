@@ -1,6 +1,7 @@
 mod connection_panel;
 mod connection_registry;
 mod database_status;
+mod navigator_key;
 mod result_panel;
 mod sql_completion;
 pub mod sql_completion_provider;
@@ -200,11 +201,7 @@ pub fn init(cx: &mut App) {
             // Register the Disconnect action on the workspace
             workspace.register_action(|workspace, _: &Disconnect, _window, cx| {
                 if let Some(conn_panel) = workspace.panel::<ConnectionPanel>(cx) {
-                    conn_panel.update(cx, |panel, cx| {
-                        if let Some(connection_id) = panel.active_connection_id() {
-                            panel.disconnect(connection_id, cx);
-                        }
-                    });
+                    conn_panel.update(cx, |panel, cx| panel.disconnect_selected(cx));
                 }
             });
 
@@ -515,11 +512,7 @@ pub fn init(cx: &mut App) {
             // Register the RefreshSchema action on the workspace
             workspace.register_action(|workspace, _: &RefreshSchema, _window, cx| {
                 if let Some(conn_panel) = workspace.panel::<ConnectionPanel>(cx) {
-                    conn_panel.update(cx, |panel, cx| {
-                        if let Some(connection_id) = panel.active_connection_id() {
-                            panel.fetch_schema(connection_id, cx);
-                        }
-                    });
+                    conn_panel.update(cx, |panel, cx| panel.refresh_selected(cx));
                 }
             });
 
@@ -697,10 +690,12 @@ pub fn init(cx: &mut App) {
                 cx.subscribe(
                     &results,
                     |workspace: &mut Workspace, _panel, event: &ResultPanelEvent, cx| match event {
-                        ResultPanelEvent::SchemaChanged => {
+                        ResultPanelEvent::SchemaChanged(session) => {
                             if let Some(conn_panel) = workspace.panel::<ConnectionPanel>(cx) {
                                 conn_panel.update(cx, |panel, cx| {
-                                    if let Some(connection_id) = panel.active_connection_id() {
+                                    if let Some(connection_id) =
+                                        panel.connection_for_session(session)
+                                    {
                                         panel.fetch_schema(connection_id, cx);
                                     }
                                 });

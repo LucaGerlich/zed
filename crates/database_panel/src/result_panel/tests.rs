@@ -841,7 +841,7 @@ async fn schema_change_emits_event_once_after_create(cx: &mut TestAppContext) {
     cx.update(|cx| {
         let events = events.clone();
         cx.subscribe(&panel, move |_panel, event: &ResultPanelEvent, _cx| {
-            if matches!(event, ResultPanelEvent::SchemaChanged) {
+            if matches!(event, ResultPanelEvent::SchemaChanged(_)) {
                 events.fetch_add(1, Ordering::SeqCst);
             }
         })

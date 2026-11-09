@@ -29,6 +29,16 @@ impl<Entry> ConnectionRegistry<Entry> {
         self.entries.insert(id, entry);
     }
 
+    /// Selects an open connection. Returns false, and changes nothing, when no
+    /// entry exists for `id`.
+    pub fn select(&mut self, id: ConnectionId) -> bool {
+        if !self.entries.contains_key(&id) {
+            return false;
+        }
+        self.selected = Some(id);
+        true
+    }
+
     /// Removes the entry for `id` (dropping it) and clears the selection if it pointed at it.
     pub fn remove(&mut self, id: ConnectionId) {
         if self.selected == Some(id) {
@@ -143,6 +153,19 @@ mod tests {
         registry.remove(second);
         assert_eq!(registry.selected(), None);
         assert_eq!(registry.active_id(), Some(first));
+    }
+
+    #[test]
+    fn select_only_accepts_open_connections() {
+        let (open, unknown) = (ConnectionId::new(), ConnectionId::new());
+        let mut registry = ConnectionRegistry::default();
+        registry.insert(open, "a");
+        registry.insert(unknown, "b");
+        registry.remove(unknown);
+        assert!(!registry.select(unknown));
+        assert_eq!(registry.selected(), None);
+        assert!(registry.select(open));
+        assert_eq!(registry.selected(), Some(open));
     }
 
     #[test]
