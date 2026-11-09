@@ -1286,3 +1286,19 @@ fn update_without_settable_columns_is_a_comment_only() {
     assert!(sql.starts_with("--"));
     assert!(!sql.contains("SET"));
 }
+
+#[test]
+fn smart_label_names_the_table_after_multibyte_text() {
+    assert_eq!(
+        ResultPanel::smart_label("SELECT * FROM ǰtable"),
+        "SELECT ǰtable"
+    );
+}
+
+#[test]
+fn smart_label_survives_emoji_before_from() {
+    assert_eq!(
+        ResultPanel::smart_label("select '😀' from 😀t"),
+        "SELECT 😀t"
+    );
+}

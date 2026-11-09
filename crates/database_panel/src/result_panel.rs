@@ -586,7 +586,9 @@ impl ResultPanel {
     /// Generate a concise, meaningful tab label from a SQL statement.
     fn smart_label(sql: &str) -> String {
         let trimmed = sql.trim();
-        let upper = trimmed.to_uppercase();
+        // ASCII-only uppercasing keeps byte offsets aligned with `trimmed`; full Unicode
+        // uppercasing can change byte lengths (e.g. `ǰ`) and make the slice below panic.
+        let upper = trimmed.to_ascii_uppercase();
 
         if upper.starts_with("SELECT") {
             // Try to extract table name after FROM
