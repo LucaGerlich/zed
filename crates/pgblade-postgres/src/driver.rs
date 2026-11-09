@@ -150,7 +150,9 @@ impl PostgresDriver {
 
 const READ_ONLY_SESSION_SQL: &str = "SET SESSION CHARACTERISTICS AS TRANSACTION READ ONLY";
 
-/// Everything needed to open a replacement user connection with the same settings.
+/// Holds the config and TLS connector for the session's lifetime, because a lost user connection
+/// is reopened later with the same settings. Opening must run on the runtime: connecting spawns
+/// the connection's I/O task.
 #[derive(Clone)]
 pub(crate) struct UserConnector {
     config: Config,
@@ -159,7 +161,14 @@ pub(crate) struct UserConnector {
 }
 
 impl UserConnector {
-    /// Must run on the runtime: connecting spawns the connection's I/O task.
+    pub(crate) fn new(config: Config, tls: Option<MakeTlsConnector>, read_only: bool) -> Self {
+        Self {
+            config,
+            tls,
+            read_only,
+        }
+    }
+
     pub(crate) async fn open(&self) -> Result<Client, tokio_postgres::Error> {
         let client = connect_client(&self.config, self.tls.clone()).await?;
         if self.read_only {
@@ -247,11 +256,7 @@ impl DatabaseDriver for PostgresDriver {
         let read_only = profile.read_only_default;
         let runtime = self.runtime.clone();
 
-        let connector = UserConnector {
-            config: config.clone(),
-            tls: tls.clone(),
-            read_only,
-        };
+        let connector = UserConnector::new(config.clone(), tls.clone(), read_only);
         let (metadata, user) = futures::try_join!(
             Self::open_connection(&runtime, config.clone(), tls.clone(), profile),
             Self::open_connection(&runtime, config, tls, profile),

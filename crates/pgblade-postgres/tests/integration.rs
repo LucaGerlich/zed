@@ -2093,7 +2093,7 @@ fn apply_changes_cancel_applies_nothing() {
 }
 
 #[test]
-fn apply_changes_reports_failed_rollback_outside_user_transaction() {
+fn apply_changes_reports_reset_when_rollback_cannot_reach_the_server() {
     let runtime = test_runtime();
     if !require_test_db(&runtime) {
         return;
@@ -2125,18 +2125,20 @@ fn apply_changes_reports_failed_rollback_outside_user_transaction() {
         let error = result.expect_err("batch should fail once its backend is gone");
         assert_eq!(error.statement_index, Some(1));
         assert!(
-            matches!(error.kind, ApplyErrorKind::RollbackFailed { .. }),
+            matches!(
+                error.kind,
+                ApplyErrorKind::Query(QueryError::ConnectionReset {
+                    transaction_rolled_back: true
+                })
+            ),
             "got: {error:?}"
         );
-        assert!(
-            session.in_transaction(),
-            "a failed ROLLBACK keeps the transaction flag set"
-        );
+        assert!(!session.in_transaction());
     });
 }
 
 #[test]
-fn apply_changes_reports_failed_rollback_inside_user_transaction() {
+fn apply_changes_reports_reset_inside_user_transaction_when_server_is_gone() {
     let runtime = test_runtime();
     if !require_test_db(&runtime) {
         return;
@@ -2169,13 +2171,15 @@ fn apply_changes_reports_failed_rollback_inside_user_transaction() {
         let error = result.expect_err("batch should fail once its backend is gone");
         assert_eq!(error.statement_index, Some(1));
         assert!(
-            matches!(error.kind, ApplyErrorKind::RollbackFailed { .. }),
+            matches!(
+                error.kind,
+                ApplyErrorKind::Query(QueryError::ConnectionReset {
+                    transaction_rolled_back: true
+                })
+            ),
             "got: {error:?}"
         );
-        assert!(
-            session.in_transaction(),
-            "a failed ROLLBACK TO SAVEPOINT keeps the user's transaction flag set"
-        );
+        assert!(!session.in_transaction());
     });
 }
 
@@ -3092,6 +3096,71 @@ fn killed_user_connection_reports_reset_and_reconnects() {
             rows_of(after).0.is_empty(),
             "the insert must not survive the reset"
         );
+        session
+            .execute_user(&format!("DROP TABLE {table}"), 500)
+            .await
+            .unwrap();
+    });
+}
+
+#[test]
+fn apply_changes_after_killed_connection_reports_reset_and_recovers() {
+    let runtime = test_runtime();
+    if !require_test_db(&runtime) {
+        return;
+    }
+    let session = connect_with(&runtime, &test_profile());
+    let observer = connect_with(&runtime, &test_profile());
+    let table = unique_table("t_apply_reset");
+
+    runtime.block_on(async {
+        session
+            .execute_user(&format!("CREATE TABLE {table} (id int)"), 500)
+            .await
+            .unwrap();
+        session.execute_user("BEGIN", 500).await.unwrap();
+        let pid_outcome = session
+            .execute_user("SELECT pg_backend_pid()", 500)
+            .await
+            .unwrap();
+        let pid = *integers(&rows_of(pid_outcome).0)
+            .first()
+            .expect("backend pid row");
+        observer
+            .execute(&format!("SELECT pg_terminate_backend({pid})"))
+            .await
+            .unwrap();
+        for _ in 0..50 {
+            if session.is_closed() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert!(session.is_closed(), "the user backend should have exited");
+
+        let error = session
+            .apply_changes(vec![planned(
+                &format!("INSERT INTO {table} VALUES (9)"),
+                None,
+            )])
+            .await
+            .expect_err("a batch on a killed connection must fail");
+        assert!(
+            matches!(
+                error.kind,
+                ApplyErrorKind::Query(QueryError::ConnectionReset {
+                    transaction_rolled_back: true
+                })
+            ),
+            "got: {error:?}"
+        );
+        assert!(!session.in_transaction());
+
+        let after = session
+            .execute_user(&format!("SELECT id FROM {table}"), 500)
+            .await
+            .unwrap();
+        assert!(rows_of(after).0.is_empty(), "the batch must not persist");
         session
             .execute_user(&format!("DROP TABLE {table}"), 500)
             .await

@@ -55,11 +55,11 @@ pub struct PostgresSession {
 /// dropping its future cannot interrupt a multi-step protocol sequence
 /// (BEGIN/DECLARE/FETCH/CLOSE/COMMIT) and leave a cursor or transaction orphaned.
 struct UserConnection {
-    /// Replaced when the connection is lost. Readers clone the `Arc` and drop the lock first.
-    client: RwLock<Arc<Client>>,
+    /// `None` while the connection is lost. Readers clone the `Arc` and drop the lock before
+    /// awaiting, so no guard is held across an await point.
+    client: RwLock<Option<Arc<Client>>>,
     connector: UserConnector,
     runtime: Arc<Runtime>,
-    /// Set once the connection is lost, so the next user operation reconnects before it runs.
     broken: AtomicBool,
     user_state: Mutex<UserState>,
     in_transaction: AtomicBool,
@@ -106,7 +106,7 @@ impl PostgresSession {
         Self {
             metadata,
             user: Arc::new(UserConnection {
-                client: RwLock::new(Arc::new(user)),
+                client: RwLock::new(Some(Arc::new(user))),
                 connector,
                 runtime: runtime.clone(),
                 broken: AtomicBool::new(false),
@@ -120,9 +120,8 @@ impl PostgresSession {
         }
     }
 
-    /// Runs a user operation on the runtime. A task that panics or is cancelled, or an operation
-    /// that fails because the server closed the connection, is reported as a reset: any open
-    /// transaction is gone, and the next user operation reconnects.
+    /// A panicked task or a closed connection is reported as a reset, not as the error text,
+    /// because the server has already rolled back the transaction.
     async fn run_user_operation<T, F, Fut>(&self, operation: F) -> Result<T, QueryError>
     where
         T: Send + 'static,
@@ -148,30 +147,37 @@ impl PostgresSession {
 }
 
 impl UserConnection {
-    fn client(&self) -> Arc<Client> {
+    fn current_client(&self) -> Option<Arc<Client>> {
         self.client
             .read()
             .unwrap_or_else(PoisonError::into_inner)
             .clone()
     }
 
-    fn is_closed(&self) -> bool {
-        self.client().is_closed()
+    fn client(&self) -> Result<Arc<Client>, QueryError> {
+        self.current_client().ok_or(QueryError::NotConnected)
     }
 
-    /// Clears the transaction state of a lost connection. The server rolled back any open
-    /// transaction when the connection dropped, so the caller is told it was.
+    fn is_closed(&self) -> bool {
+        self.current_client()
+            .is_none_or(|client| client.is_closed())
+    }
+
+    /// The server rolls back an open transaction when its connection drops, so the reset
+    /// reports it.
     fn reset_after_loss(&self) -> QueryError {
         let transaction_rolled_back = self.in_transaction.swap(false, Ordering::SeqCst);
         self.transaction_failed.store(false, Ordering::SeqCst);
         self.broken.store(true, Ordering::SeqCst);
+        // Dropping the last handle closes the socket, so the server ends the backend and rolls
+        // back now rather than when the next operation reconnects.
+        *self.client.write().unwrap_or_else(PoisonError::into_inner) = None;
         QueryError::ConnectionReset {
             transaction_rolled_back,
         }
     }
 
-    /// Replaces a lost connection with a new one. Cursor state belonged to the lost connection
-    /// and is discarded. The user's auto-commit setting survives the reconnect.
+    /// Cursor state belonged to the lost connection and is discarded.
     async fn reconnect_if_broken(&self) -> Result<(), QueryError> {
         if !self.broken.load(Ordering::SeqCst) {
             return Ok(());
@@ -192,7 +198,7 @@ impl UserConnection {
             })?
             .map_err(map_query_error)?;
 
-        *self.client.write().unwrap_or_else(PoisonError::into_inner) = Arc::new(client);
+        *self.client.write().unwrap_or_else(PoisonError::into_inner) = Some(Arc::new(client));
         self.broken.store(false, Ordering::SeqCst);
         Ok(())
     }
@@ -284,7 +290,7 @@ impl UserConnection {
     /// Asks the server whether the open transaction is aborted by an earlier error. Any
     /// statement is refused in that state with SQLSTATE 25P02.
     async fn transaction_failed_on_server(&self) -> Result<bool, QueryError> {
-        match self.client().simple_query("SELECT 1").await {
+        match self.client()?.simple_query("SELECT 1").await {
             Ok(_) => Ok(false),
             Err(error) if error.code() == Some(&SqlState::IN_FAILED_SQL_TRANSACTION) => Ok(true),
             Err(error) => Err(map_query_error(error)),
@@ -390,7 +396,7 @@ impl UserConnection {
     }
 
     async fn batch(&self, sql: &str) -> Result<(), QueryError> {
-        self.client()
+        self.client()?
             .batch_execute(sql)
             .await
             .map_err(map_query_error)
@@ -496,7 +502,7 @@ impl UserConnection {
             u32::try_from(CURSOR_DECLARE_PREFIX.chars().count()).unwrap_or(u32::MAX);
         // Extended protocol: unlike a simple query it rejects stacked statements
         // such as `SELECT 1; COMMIT`.
-        self.client()
+        self.client()?
             .execute(&format!("{CURSOR_DECLARE_PREFIX}{statement}"), &[])
             .await
             .map_err(|error| position_within_user_text(map_query_error(error), wrapper_chars))?;
@@ -520,12 +526,13 @@ impl UserConnection {
 
         let wanted = page_size + 1 - cursor.lookahead.len().min(page_size);
         let statement = self
-            .client()
+            .client()?
             .prepare(&format!("FETCH FORWARD {wanted} FROM {CURSOR_NAME}"))
             .await
             .map_err(map_query_error)?;
         let columns = extract_columns(statement.columns());
-        let fetched = Self::collect_rows(&self.client(), &statement, None).await?;
+        let client = self.client()?;
+        let fetched = Self::collect_rows(&client, &statement, None).await?;
 
         let mut rows = std::mem::take(&mut cursor.lookahead);
         rows.extend(fetched.rows);
@@ -546,12 +553,12 @@ impl UserConnection {
     }
 
     async fn execute_direct(&self, sql: &str) -> Result<ExecutionOutcome, QueryError> {
-        let statement = self.client().prepare(sql).await.map_err(map_query_error)?;
+        let statement = self.client()?.prepare(sql).await.map_err(map_query_error)?;
 
         if statement.columns().is_empty() {
             let no_params: NoParams = Vec::new();
             let affected = self
-                .client()
+                .client()?
                 .execute_raw(&statement, no_params)
                 .await
                 .map_err(map_query_error)?;
@@ -564,8 +571,8 @@ impl UserConnection {
             });
         }
 
-        let collected =
-            Self::collect_rows(&self.client(), &statement, Some(STREAMED_MAX_ROWS)).await?;
+        let client = self.client()?;
+        let collected = Self::collect_rows(&client, &statement, Some(STREAMED_MAX_ROWS)).await?;
         Ok(ExecutionOutcome::Rows {
             columns: extract_columns(statement.columns()),
             rows: collected.rows,
@@ -626,9 +633,7 @@ impl UserConnection {
         }
     }
 
-    /// Returns `error`, with the rollback failure attached when ROLLBACK fails. The
-    /// transaction flag stays set in that case, because the server may still hold the
-    /// transaction open.
+    /// The flag stays set when ROLLBACK fails: the server may still hold the transaction open.
     async fn rollback_apply_transaction(&self, error: ApplyError) -> ApplyError {
         match self.batch("ROLLBACK").await {
             Ok(()) => {
@@ -667,9 +672,7 @@ impl UserConnection {
         }
     }
 
-    /// Rolls back to the apply savepoint and releases it, leaving the user's transaction
-    /// usable. If that fails, the user's transaction may stay aborted, which the
-    /// returned error reports.
+    /// If the savepoint rollback fails, the user's transaction may stay aborted.
     async fn rollback_apply_savepoint(&self, error: ApplyError) -> ApplyError {
         let rollback = match self.batch(APPLY_SAVEPOINT_ROLLBACK).await {
             Ok(()) => self.batch(APPLY_SAVEPOINT_RELEASE).await,
@@ -694,8 +697,10 @@ impl UserConnection {
     ) -> Result<Vec<u64>, ApplyError> {
         let mut affected_rows = Vec::with_capacity(statements.len());
         for (statement_index, planned) in statements.iter().enumerate() {
-            let actual = self
-                .client()
+            let client = self.client().map_err(|error| {
+                statement_error(statement_index, &planned.sql, ApplyErrorKind::Query(error))
+            })?;
+            let actual = client
                 .execute(planned.sql.as_str(), &[])
                 .await
                 .map_err(|error| {
@@ -808,18 +813,24 @@ impl DatabaseSession for PostgresSession {
             .await
             .map_err(|error| control_error("reconnect", ApplyErrorKind::Query(error)))?;
 
-        // A closed connection keeps its detailed batch error, which names the statement and the
-        // rollback outcome. A failed task leaves no detail, so it is reported as a reset.
         let task_user = user.clone();
         match self
             .runtime
             .spawn(async move { task_user.apply_changes(&statements).await })
             .await
         {
-            Ok(result) => result,
+            Ok(Ok(affected)) => Ok(affected),
+            Ok(Err(error)) if user.is_closed() => {
+                tracing::warn!(%error, "user connection closed during a change batch");
+                Err(reset_batch_error(error, user.reset_after_loss()))
+            }
+            Ok(Err(error)) => Err(error),
             Err(join_error) => {
                 tracing::error!(%join_error, "change batch task failed");
-                Err(reset_apply_error(user.reset_after_loss()))
+                Err(control_error(
+                    "runtime task",
+                    ApplyErrorKind::Query(user.reset_after_loss()),
+                ))
             }
         }
     }
@@ -861,7 +872,7 @@ impl DatabaseSession for PostgresSession {
     async fn cancel(&self) -> Result<(), QueryError> {
         // Cancel must run on the tokio runtime because it opens
         // a new TCP connection to send the cancel signal.
-        let token = self.user.client().cancel_token();
+        let token = self.user.client()?.cancel_token();
         self.runtime
             .spawn(async move { token.cancel_query(NoTls).await })
             .await
@@ -894,8 +905,13 @@ fn failed_transaction_error() -> QueryError {
     }
 }
 
-fn reset_apply_error(reset: QueryError) -> ApplyError {
-    control_error("runtime task", ApplyErrorKind::Query(reset))
+/// Keeps the statement the batch failed at, because the reset replaces the error that caused it.
+fn reset_batch_error(error: ApplyError, reset: QueryError) -> ApplyError {
+    ApplyError {
+        statement_index: error.statement_index,
+        statement: error.statement,
+        kind: ApplyErrorKind::Query(reset),
+    }
 }
 
 fn no_open_cursor_error() -> QueryError {
@@ -943,4 +959,101 @@ fn validate_apply_statements(statements: &[PlannedStatement]) -> Result<(), Appl
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use tokio::runtime::Builder;
+    use tokio_postgres::{Config, NoTls};
+
+    use super::*;
+
+    fn test_config() -> Config {
+        let mut config = Config::new();
+        config
+            .host("127.0.0.1")
+            .port(15432)
+            .user("pgblade_test")
+            .password("pgblade_test")
+            .dbname("pgblade_test");
+        config
+    }
+
+    async fn open_client(config: &Config) -> Option<Client> {
+        let (client, connection) = config.connect(NoTls).await.ok()?;
+        tokio::spawn(async move {
+            if let Err(error) = connection.await {
+                tracing::warn!(%error, "test connection ended with an error");
+            }
+        });
+        Some(client)
+    }
+
+    #[test]
+    fn reset_closes_the_lost_connection_at_once() {
+        let runtime = Arc::new(
+            Builder::new_multi_thread()
+                .worker_threads(2)
+                .enable_all()
+                .build()
+                .expect("test runtime"),
+        );
+        let config = test_config();
+        let clients = runtime.block_on(async {
+            let metadata = open_client(&config).await?;
+            let user = open_client(&config).await?;
+            Some((metadata, user))
+        });
+        let Some((metadata, user)) = clients else {
+            if std::env::var("PGBLADE_REQUIRE_TEST_DB").is_ok_and(|value| !value.is_empty()) {
+                panic!("test database is required but unreachable");
+            }
+            eprintln!("SKIPPING: test database not available");
+            return;
+        };
+
+        let user_pid: i32 = runtime
+            .block_on(async { user.query_one("SELECT pg_backend_pid()", &[]).await })
+            .expect("backend pid")
+            .get(0);
+        let session = PostgresSession::new(
+            metadata,
+            user,
+            runtime.clone(),
+            String::new(),
+            UserConnector::new(config, None, false),
+        );
+
+        let reset = session.user.reset_after_loss();
+        assert!(matches!(
+            reset,
+            QueryError::ConnectionReset {
+                transaction_rolled_back: false
+            }
+        ));
+
+        let backend_present = runtime.block_on(async {
+            for _ in 0..50 {
+                let row = session
+                    .metadata
+                    .query_one(
+                        "SELECT count(*) FROM pg_stat_activity WHERE pid = $1",
+                        &[&user_pid],
+                    )
+                    .await
+                    .expect("pg_stat_activity query");
+                if row.get::<_, i64>(0) == 0 {
+                    return false;
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            true
+        });
+        assert!(
+            !backend_present,
+            "the lost backend should end at the reset, not at the next operation"
+        );
+    }
 }

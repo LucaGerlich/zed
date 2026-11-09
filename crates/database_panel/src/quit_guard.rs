@@ -1,6 +1,3 @@
-//! Resolves user transactions that are still open when the app quits. Quitting would roll them
-//! back silently, so the user chooses first.
-
 use std::sync::Arc;
 
 use gpui::{AsyncApp, Entity, PromptLevel, WindowHandle};
@@ -10,7 +7,6 @@ use workspace::MultiWorkspace;
 
 use crate::connection_panel::ConnectionPanel;
 
-/// The part of an open transaction that the quit prompt shows.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct TransactionState {
     pub(crate) connection_name: String,
@@ -31,10 +27,8 @@ pub(crate) enum QuitChoice {
     Cancel,
 }
 
-/// `None` when no transaction is open, so the app quits without a prompt.
-///
-/// An aborted transaction cannot commit, so once any transaction is aborted the prompt drops
-/// "Commit all" for every connection.
+/// An aborted transaction cannot commit, so one aborted transaction removes "Commit all" for
+/// every connection.
 pub(crate) fn quit_prompt(transactions: &[TransactionState]) -> Option<QuitPrompt> {
     if transactions.is_empty() {
         return None;
@@ -75,7 +69,6 @@ pub(crate) fn quit_prompt(transactions: &[TransactionState]) -> Option<QuitPromp
     })
 }
 
-/// Maps the index of the button the user chose. Out-of-range answers cancel the quit.
 pub(crate) fn quit_choice(any_aborted: bool, answer: usize) -> QuitChoice {
     match (any_aborted, answer) {
         (false, 0) => QuitChoice::CommitAll,
@@ -95,9 +88,6 @@ struct OpenTransaction {
     panel: Entity<ConnectionPanel>,
 }
 
-/// Asks what to do with every open user transaction before the windows are closed. Returns
-/// `false` when the quit must not proceed: the user cancelled, or a commit or rollback failed.
-///
 /// `workspace_windows` must list the active window first, because the prompt goes there.
 pub async fn resolve_open_transactions_before_quit(
     workspace_windows: &[WindowHandle<MultiWorkspace>],
@@ -117,23 +107,25 @@ pub async fn resolve_open_transactions_before_quit(
     let any_aborted = states.iter().any(|transaction| transaction.aborted);
 
     let Some(window) = workspace_windows.first() else {
+        tracing::warn!("open transactions found without a window; quit cancelled");
         return false;
     };
-    let answer = window
-        .update(cx, |_, window, cx| {
-            window.prompt(
-                PromptLevel::Warning,
-                &prompt.title,
-                Some(&prompt.detail),
-                prompt.labels.as_slice(),
-                cx,
-            )
-        })
-        .ok();
-    let answer = match answer {
-        Some(answer) => answer.await.ok(),
-        None => None,
+    let answer = match window.update(cx, |_, window, cx| {
+        window.prompt(
+            PromptLevel::Warning,
+            &prompt.title,
+            Some(&prompt.detail),
+            prompt.labels.as_slice(),
+            cx,
+        )
+    }) {
+        Ok(answer) => answer,
+        Err(error) => {
+            tracing::warn!(%error, "could not show the open-transaction prompt; quit cancelled");
+            return false;
+        }
     };
+    let answer = answer.await.ok();
     let choice = match answer {
         Some(index) => quit_choice(any_aborted, index),
         None => QuitChoice::Cancel,

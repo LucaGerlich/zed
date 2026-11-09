@@ -47,8 +47,6 @@ pub enum QueryError {
     #[error("write blocked: connection is in read-only mode")]
     ReadOnlyViolation,
 
-    /// The user connection was lost mid-operation (a task panic or a dropped server connection).
-    /// The next user operation reconnects.
     #[error("{}", reset_message(*transaction_rolled_back))]
     ConnectionReset { transaction_rolled_back: bool },
 

@@ -1796,7 +1796,12 @@ fn quit(_: &Quit, cx: &mut App) {
             }
         }
 
-        if !database_panel::resolve_open_transactions_before_quit(&workspace_windows, cx).await {
+        // Guards the transaction prompt against a second quit, like the confirmation prompt above.
+        WAITING_QUIT_CONFIRMATION.store(true, atomic::Ordering::Release);
+        let may_quit =
+            database_panel::resolve_open_transactions_before_quit(&workspace_windows, cx).await;
+        WAITING_QUIT_CONFIRMATION.store(false, atomic::Ordering::Release);
+        if !may_quit {
             return Ok(());
         }
 
