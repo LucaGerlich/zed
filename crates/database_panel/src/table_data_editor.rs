@@ -473,6 +473,13 @@ impl TableDataEditor {
         cx.notify();
     }
 
+    fn begin_column_drag(&mut self, column: usize, pointer_x: Pixels, cx: &mut Context<Self>) {
+        if let Some(grid) = self.grid.as_mut() {
+            grid.begin_column_drag(column, pointer_x);
+        }
+        cx.notify();
+    }
+
     fn resize_column(&mut self, column: usize, pointer_x: Pixels, cx: &mut Context<Self>) {
         if let Some(grid) = self.grid.as_mut() {
             grid.drag_column(column, pointer_x);

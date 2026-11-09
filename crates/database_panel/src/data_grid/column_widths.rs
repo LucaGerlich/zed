@@ -4,11 +4,10 @@
 use gpui::{Pixels, px};
 use pgblade_core::result::ColumnMeta;
 
-/// Narrowest a column is drawn, so its header stays readable.
 pub(crate) const MIN_COLUMN_WIDTH: f32 = 48.0;
-/// Widest a column is drawn, whether auto-fitted or dragged.
 pub(crate) const MAX_COLUMN_WIDTH: f32 = 480.0;
-/// The fixed row-number column on the left edge of the grid.
+/// Dragging may go past the auto-fit cap, so a wide column the user asked for is not cut short.
+pub(crate) const MAX_DRAGGED_COLUMN_WIDTH: f32 = 2000.0;
 pub(crate) const ROW_NUMBER_COLUMN_WIDTH: f32 = 56.0;
 /// Advance of one character in the XSmall label font. Text is measured by character count so the
 /// width rules stay pure and need no text system.
@@ -17,7 +16,6 @@ const CELL_PADDING: f32 = 16.0;
 /// The header label gets a " ^" or " v" suffix while its column is the sort column.
 const SORT_INDICATOR_CHARS: usize = 2;
 
-/// The width that fits the longest of the header and the cells, within the bounds.
 pub(crate) fn auto_fit_width<'a>(
     header: &str,
     cells: impl IntoIterator<Item = &'a str>,
@@ -35,15 +33,15 @@ pub(crate) fn clamp_width(width: Pixels) -> Pixels {
     width.clamp(px(MIN_COLUMN_WIDTH), px(MAX_COLUMN_WIDTH))
 }
 
-/// The width a column border dragged to `pointer_x` gives its column. `pointer_x` is measured from
-/// the left edge of the table, the same space the row-number column starts in.
-pub(crate) fn width_from_drag(widths: &[Pixels], column: usize, pointer_x: Pixels) -> Pixels {
-    let left_edge = widths
-        .iter()
-        .take(column)
-        .copied()
-        .fold(px(ROW_NUMBER_COLUMN_WIDTH), |acc, width| acc + width);
-    clamp_width(pointer_x - left_edge)
+/// Both pointer positions must be in the same coordinate space. The delta cancels any offset, so
+/// a scrolled grid drags the same as an unscrolled one.
+pub(crate) fn width_from_pointer_delta(
+    start_width: Pixels,
+    start_pointer_x: Pixels,
+    pointer_x: Pixels,
+) -> Pixels {
+    (start_width + (pointer_x - start_pointer_x))
+        .clamp(px(MIN_COLUMN_WIDTH), px(MAX_DRAGGED_COLUMN_WIDTH))
 }
 
 /// Keeps the previous widths when the columns have the same names and types, since a re-run of
@@ -176,18 +174,28 @@ mod tests {
     }
 
     #[test]
-    fn drag_sets_the_column_to_the_pointer_distance_from_its_left_edge() {
-        let widths = [px(120.0), px(120.0)];
-        let pointer = px(ROW_NUMBER_COLUMN_WIDTH + 120.0 + 200.0);
-        assert_eq!(width_from_drag(&widths, 1, pointer), px(200.0));
+    fn drag_follows_the_pointer_delta_when_the_grid_is_scrolled() {
+        // The handle sat at x=500 when the drag began. The grid had scrolled, so the same
+        // 60px drag must give the same width as it would unscrolled (x=100 to x=160).
+        let scrolled = width_from_pointer_delta(px(120.0), px(500.0), px(560.0));
+        let unscrolled = width_from_pointer_delta(px(120.0), px(100.0), px(160.0));
+        assert_eq!(scrolled, px(180.0));
+        assert_eq!(unscrolled, px(180.0));
     }
 
     #[test]
-    fn drag_is_clamped_to_the_bounds() {
-        let widths = [px(120.0)];
-        let far_left = px(ROW_NUMBER_COLUMN_WIDTH);
-        let far_right = px(MAX_COLUMN_WIDTH * 4.0);
-        assert_eq!(width_from_drag(&widths, 0, far_left), px(MIN_COLUMN_WIDTH));
-        assert_eq!(width_from_drag(&widths, 0, far_right), px(MAX_COLUMN_WIDTH));
+    fn drag_may_widen_past_the_auto_fit_cap() {
+        assert_eq!(
+            width_from_pointer_delta(px(120.0), px(0.0), px(1000.0)),
+            px(1120.0)
+        );
+    }
+
+    #[test]
+    fn drag_is_clamped_to_the_minimum_and_the_dragged_maximum() {
+        let far_left = width_from_pointer_delta(px(120.0), px(500.0), px(0.0));
+        let far_right = width_from_pointer_delta(px(120.0), px(0.0), px(100_000.0));
+        assert_eq!(far_left, px(MIN_COLUMN_WIDTH));
+        assert_eq!(far_right, px(MAX_DRAGGED_COLUMN_WIDTH));
     }
 }

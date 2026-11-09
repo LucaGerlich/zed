@@ -19,7 +19,7 @@ use workspace::dock::{DockPosition, Panel, PanelEvent};
 use crate::cell_viewer::{CellViewerRequest, grid_cell_request};
 use crate::copy_formats::{CopyFormat, sql_literal};
 use crate::data_grid::{
-    CellCallback, CellClick, CellMenuAction, CellMenuCallback, ColumnResizeCallback, DataGrid,
+    CellCallback, CellClick, CellMenuAction, CellMenuCallback, ColumnPointerCallback, DataGrid,
     GridCallback, SortSpec, TableOptions, copy_as_popover, render_table,
 };
 use crate::export::{
@@ -383,7 +383,7 @@ impl ResultPanel {
         self.reset_view();
         let tab_id = self.allocate_tab_id();
         let state = ResultState::Success {
-            grid: DataGrid::new(columns, rows),
+            grid: DataGrid::new(columns, rows).with_masking(self.data_masking_enabled),
             duration_ms: 0,
         };
         self.push_tab(ResultTab::new(tab_id, "Results".to_string(), state));
@@ -682,6 +682,13 @@ impl ResultPanel {
         }
     }
 
+    fn begin_column_drag(&mut self, column: usize, pointer_x: Pixels, cx: &mut Context<Self>) {
+        if let Some(grid) = self.active_grid_mut() {
+            grid.begin_column_drag(column, pointer_x);
+            cx.notify();
+        }
+    }
+
     fn resize_column(&mut self, column: usize, pointer_x: Pixels, cx: &mut Context<Self>) {
         if let Some(grid) = self.active_grid_mut() {
             grid.drag_column(column, pointer_x);
@@ -915,7 +922,9 @@ impl ResultPanel {
         }
         let state = match result {
             Ok(result_set) => ResultState::Success {
-                grid: DataGrid::new(result_set.columns, result_set.rows).with_sort(sort),
+                grid: DataGrid::new(result_set.columns, result_set.rows)
+                    .with_masking(self.data_masking_enabled)
+                    .with_sort(sort),
                 duration_ms: elapsed_ms,
             },
             Err(error) => ResultState::Error(format_query_error(&error)),
@@ -1018,7 +1027,7 @@ impl ResultPanel {
                     tab.grid_truncated = truncated;
                 }
                 ResultState::Success {
-                    grid: DataGrid::new(columns, rows),
+                    grid: DataGrid::new(columns, rows).with_masking(self.data_masking_enabled),
                     duration_ms: elapsed_ms,
                 }
             }
@@ -1425,6 +1434,12 @@ impl ResultPanel {
     /// Toggle data masking for sensitive columns in query results.
     fn toggle_data_masking(&mut self, cx: &mut Context<Self>) {
         self.data_masking_enabled = !self.data_masking_enabled;
+        let enabled = self.data_masking_enabled;
+        for tab in &mut self.tabs {
+            if let ResultState::Success { grid, .. } = &mut tab.state {
+                grid.set_masking(enabled);
+            }
+        }
         cx.notify();
     }
 
@@ -2161,7 +2176,18 @@ impl ResultPanel {
                     .ok();
             })
         };
-        let on_resize_column: ColumnResizeCallback = {
+        let on_begin_column_drag: ColumnPointerCallback = {
+            let this = this.clone();
+            Rc::new(
+                move |column: usize, pointer_x: Pixels, _window: &mut Window, cx: &mut App| {
+                    this.update(cx, |panel, cx| {
+                        panel.begin_column_drag(column, pointer_x, cx)
+                    })
+                    .ok();
+                },
+            )
+        };
+        let on_resize_column: ColumnPointerCallback = {
             let this = this.clone();
             Rc::new(
                 move |column: usize, pointer_x: Pixels, _window: &mut Window, cx: &mut App| {
@@ -2220,6 +2246,7 @@ impl ResultPanel {
                 masking_enabled: self.data_masking_enabled,
                 overrides: None,
                 on_sort,
+                on_begin_column_drag,
                 on_resize_column,
                 on_fit_column,
                 on_select,
@@ -2547,13 +2574,14 @@ async fn run_script(this: WeakEntity<ResultPanel>, cx: &mut AsyncApp, script: Sc
                 ));
                 log.record_success(statement);
                 let label = ResultPanel::smart_label(statement);
-                let state = ResultState::Success {
-                    grid: DataGrid::new(columns, rows),
-                    duration_ms: elapsed,
-                };
+                let grid = DataGrid::new(columns, rows);
                 let context = script.context.clone();
                 let sql = statement.clone();
                 this.update(cx, move |panel, _cx| {
+                    let state = ResultState::Success {
+                        grid: grid.with_masking(panel.data_masking_enabled),
+                        duration_ms: elapsed,
+                    };
                     let tab_id = panel.allocate_tab_id();
                     let mut tab = ResultTab::new(tab_id, label, state).with_query(sql, &context);
                     tab.has_more = has_more;

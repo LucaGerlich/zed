@@ -10,7 +10,7 @@ use ui::{Button, ButtonStyle, Label, LabelSize};
 use crate::CopySelection;
 use crate::copy_formats::CopyFormat;
 use crate::data_grid::{
-    CellCallback, CellClick, CellMenuAction, CellMenuCallback, ColumnResizeCallback, DataGrid,
+    CellCallback, CellClick, CellMenuAction, CellMenuCallback, ColumnPointerCallback, DataGrid,
     GridCallback, TableOptions, copy_as_popover, render_table,
 };
 
@@ -186,7 +186,19 @@ impl TableDataEditor {
                 }
             })
         };
-        let on_resize_column: ColumnResizeCallback = {
+        let on_begin_column_drag: ColumnPointerCallback = {
+            let weak = weak.clone();
+            Rc::new(
+                move |column: usize, pointer_x: Pixels, _window: &mut Window, cx: &mut App| {
+                    if let Err(error) = weak.update(cx, |editor, cx| {
+                        editor.begin_column_drag(column, pointer_x, cx)
+                    }) {
+                        tracing::warn!(%error, "table editor closed before a column drag");
+                    }
+                },
+            )
+        };
+        let on_resize_column: ColumnPointerCallback = {
             let weak = weak.clone();
             Rc::new(
                 move |column: usize, pointer_x: Pixels, _window: &mut Window, cx: &mut App| {
@@ -252,6 +264,7 @@ impl TableDataEditor {
                 masking_enabled: false,
                 overrides: self.grid_overrides(),
                 on_sort,
+                on_begin_column_drag,
                 on_resize_column,
                 on_fit_column,
                 on_select,

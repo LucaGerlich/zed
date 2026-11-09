@@ -483,7 +483,7 @@ fn appended_pages_keep_the_widths() {
 #[test]
 fn rerun_with_the_same_columns_keeps_dragged_widths() {
     let mut previous = DataGrid::new(vec![text_column("name")], Vec::new());
-    previous.drag_column(0, px(ROW_NUMBER_COLUMN_WIDTH + 300.0));
+    drag_to_width(&mut previous, 0, 300.0);
     let mut next = DataGrid::new(vec![text_column("name")], vec![vec![text_cell("ab")]]);
     next.keep_widths_from(&previous);
     assert_eq!(next.column_widths().to_vec(), vec![px(300.0)]);
@@ -492,7 +492,7 @@ fn rerun_with_the_same_columns_keeps_dragged_widths() {
 #[test]
 fn rerun_with_different_column_types_refits_the_widths() {
     let mut previous = DataGrid::new(vec![text_column("name")], Vec::new());
-    previous.drag_column(0, px(ROW_NUMBER_COLUMN_WIDTH + 300.0));
+    drag_to_width(&mut previous, 0, 300.0);
     let mut next = DataGrid::new(vec![integer_column("name")], Vec::new());
     next.keep_widths_from(&previous);
     // Header "name" plus the sort indicator is six characters: 6 * 6.5 + 16.
@@ -517,8 +517,61 @@ fn sorting_and_filtering_keep_the_widths() {
         vec![text_column("name")],
         vec![vec![text_cell("b")], vec![text_cell("a")]],
     );
-    grid.drag_column(0, px(ROW_NUMBER_COLUMN_WIDTH + 200.0));
+    drag_to_width(&mut grid, 0, 200.0);
     grid.toggle_sort(0);
-    let _ = grid.visible_indices("a");
+    assert_eq!(grid.visible_indices("a").as_slice(), &[1]);
     assert_eq!(grid.column_widths().to_vec(), vec![px(200.0)]);
+}
+
+/// Drags a border so the column ends at `width`, starting from an arbitrary scrolled position.
+fn drag_to_width(grid: &mut DataGrid, column: usize, width: f32) {
+    let start = px(500.0);
+    let start_width = grid.column_widths()[column];
+    grid.begin_column_drag(column, start);
+    grid.drag_column(column, start + px(width) - start_width);
+}
+
+#[test]
+fn dragging_a_border_follows_the_pointer_when_the_grid_is_scrolled() {
+    let mut grid = DataGrid::new(vec![text_column("name")], vec![vec![text_cell("ab")]]);
+    let start_width = grid.column_widths()[0];
+    grid.begin_column_drag(0, px(500.0));
+    grid.drag_column(0, px(560.0));
+    assert_eq!(grid.column_widths().to_vec(), vec![start_width + px(60.0)]);
+}
+
+#[test]
+fn masked_column_fits_to_its_mask_not_the_secret() {
+    let secret = "s".repeat(40);
+    let rows = vec![vec![text_cell(&secret)]];
+    let grid = DataGrid::new(vec![text_column("password")], rows).with_masking(true);
+    // "****" with the 10-character header ("password" plus the sort indicator) gives 81px.
+    assert_eq!(grid.column_widths().to_vec(), vec![px(81.0)]);
+}
+
+#[test]
+fn unmasked_column_fits_to_the_real_value() {
+    let secret = "s".repeat(40);
+    let rows = vec![vec![text_cell(&secret)]];
+    let grid = DataGrid::new(vec![text_column("note")], rows);
+    assert_eq!(grid.column_widths().to_vec(), vec![px(276.0)]);
+}
+
+#[test]
+fn double_click_fit_of_a_masked_column_measures_the_mask() {
+    let secret = "s".repeat(40);
+    let rows = vec![vec![text_cell(&secret)]];
+    let mut grid = DataGrid::new(vec![text_column("password")], rows).with_masking(true);
+    grid.fit_column(0, "");
+    assert_eq!(grid.column_widths().to_vec(), vec![px(81.0)]);
+}
+
+#[test]
+fn toggling_masking_refits_the_widths() {
+    let secret = "s".repeat(40);
+    let rows = vec![vec![text_cell(&secret)]];
+    let mut grid = DataGrid::new(vec![text_column("password")], rows);
+    assert_eq!(grid.column_widths().to_vec(), vec![px(276.0)]);
+    grid.set_masking(true);
+    assert_eq!(grid.column_widths().to_vec(), vec![px(81.0)]);
 }
