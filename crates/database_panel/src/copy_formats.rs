@@ -91,37 +91,50 @@ fn delimited(
     line_end: &str,
     escape: fn(&str) -> String,
 ) -> String {
-    let mut output = String::new();
-    let header: Vec<String> = input
-        .columns
-        .iter()
-        .map(|column| escape(&column.name))
-        .collect();
-    output.push_str(&header.join(separator));
-    output.push_str(line_end);
+    let mut output = delimited_header(input.columns, separator, line_end, escape);
     for row in selected_rows(input) {
-        let fields: Vec<String> = row
-            .iter()
-            .map(|cell| match cell {
-                CellValue::Null => String::new(),
-                other => escape(&text_of(other)),
-            })
-            .collect();
-        output.push_str(&fields.join(separator));
-        output.push_str(line_end);
+        output.push_str(&delimited_row(row, separator, line_end, escape));
     }
     output
 }
 
+/// The header line of a delimited text, one escaped column name per field.
+pub(crate) fn delimited_header(
+    columns: &[ColumnMeta],
+    separator: &str,
+    line_end: &str,
+    escape: fn(&str) -> String,
+) -> String {
+    let header: Vec<String> = columns.iter().map(|column| escape(&column.name)).collect();
+    format!("{}{line_end}", header.join(separator))
+}
+
+/// One data line of a delimited text. NULL is an empty field.
+pub(crate) fn delimited_row(
+    row: &[CellValue],
+    separator: &str,
+    line_end: &str,
+    escape: fn(&str) -> String,
+) -> String {
+    let fields: Vec<String> = row
+        .iter()
+        .map(|cell| match cell {
+            CellValue::Null => String::new(),
+            other => escape(&text_of(other)),
+        })
+        .collect();
+    format!("{}{line_end}", fields.join(separator))
+}
+
 /// Backslash is escaped first, so the escapes added for tabs and line breaks are not doubled.
-fn tsv_escape(text: &str) -> String {
+pub(crate) fn tsv_escape(text: &str) -> String {
     text.replace('\\', "\\\\")
         .replace('\t', "\\t")
         .replace('\n', "\\n")
         .replace('\r', "\\r")
 }
 
-fn csv_escape(text: &str) -> String {
+pub(crate) fn csv_escape(text: &str) -> String {
     if text.contains([',', '"', '\r', '\n']) {
         format!("\"{}\"", text.replace('"', "\"\""))
     } else {
@@ -133,22 +146,25 @@ fn json_array(input: &CopyInput<'_>) -> anyhow::Result<String> {
     let names = unique_column_names(input.columns);
     let objects: Vec<serde_json::Value> = selected_rows(input)
         .into_iter()
-        .map(|row| {
-            let object: serde_json::Map<String, serde_json::Value> = names
-                .iter()
-                .zip(row.iter())
-                .map(|(name, cell)| (name.clone(), json_value(cell)))
-                .collect();
-            serde_json::Value::Object(object)
-        })
+        .map(|row| json_object(&names, row))
         .collect();
     serde_json::to_string_pretty(&objects).context("failed to build the JSON copy")
+}
+
+/// One JSON object per row, keyed by the names from `unique_column_names`.
+pub(crate) fn json_object(names: &[String], row: &[CellValue]) -> serde_json::Value {
+    let object: serde_json::Map<String, serde_json::Value> = names
+        .iter()
+        .zip(row.iter())
+        .map(|(name, cell)| (name.clone(), json_value(cell)))
+        .collect();
+    serde_json::Value::Object(object)
 }
 
 /// A join can return two columns with one name, and a JSON object keeps one value per key. The
 /// first keeps its name and later repeats get the lowest free `_n` suffix, where a suffix that
 /// is a real column name is skipped.
-fn unique_column_names(columns: &[ColumnMeta]) -> Vec<String> {
+pub(crate) fn unique_column_names(columns: &[ColumnMeta]) -> Vec<String> {
     let real_names: HashSet<&str> = columns.iter().map(|column| column.name.as_str()).collect();
     let mut assigned: HashSet<String> = HashSet::new();
     let mut names = Vec::with_capacity(columns.len());
@@ -173,7 +189,7 @@ fn unique_column_names(columns: &[ColumnMeta]) -> Vec<String> {
 
 /// Numbers become JSON numbers only when exact. Numeric values and larger integers become
 /// strings, and Json values are embedded when they parse.
-fn json_value(cell: &CellValue) -> serde_json::Value {
+pub(crate) fn json_value(cell: &CellValue) -> serde_json::Value {
     match cell {
         CellValue::Null => serde_json::Value::Null,
         CellValue::Boolean(value) => serde_json::Value::Bool(*value),
@@ -196,24 +212,36 @@ fn markdown_table(input: &CopyInput<'_>) -> String {
     if input.columns.is_empty() {
         return String::new();
     }
-    let header: Vec<String> = input
-        .columns
+    let mut output = markdown_header(input.columns);
+    for row in selected_rows(input) {
+        output.push_str(&markdown_row(row));
+    }
+    output
+}
+
+/// The header and divider lines. A table without columns has no lines at all.
+pub(crate) fn markdown_header(columns: &[ColumnMeta]) -> String {
+    if columns.is_empty() {
+        return String::new();
+    }
+    let header: Vec<String> = columns
         .iter()
         .map(|column| markdown_escape(&column.name))
         .collect();
-    let divider = vec!["---"; input.columns.len()];
-    let mut output = format!("| {} |\n| {} |\n", header.join(" | "), divider.join(" | "));
-    for row in selected_rows(input) {
-        let cells: Vec<String> = row
-            .iter()
-            .map(|cell| match cell {
-                CellValue::Null => "NULL".to_string(),
-                other => markdown_escape(&text_of(other)),
-            })
-            .collect();
-        output.push_str(&format!("| {} |\n", cells.join(" | ")));
-    }
-    output
+    let divider = vec!["---"; columns.len()];
+    format!("| {} |\n| {} |\n", header.join(" | "), divider.join(" | "))
+}
+
+/// One data line of a Markdown table. NULL is shown as the word NULL.
+pub(crate) fn markdown_row(row: &[CellValue]) -> String {
+    let cells: Vec<String> = row
+        .iter()
+        .map(|cell| match cell {
+            CellValue::Null => "NULL".to_string(),
+            other => markdown_escape(&text_of(other)),
+        })
+        .collect();
+    format!("| {} |\n", cells.join(" | "))
 }
 
 /// A pipe would end the cell, and a line break would end the row, so both are escaped.
@@ -228,9 +256,37 @@ fn sql_insert(input: &CopyInput<'_>) -> anyhow::Result<String> {
     if input.columns.is_empty() || rows.is_empty() {
         return Ok(String::new());
     }
-    // A column is left out when any copied row holds an unsupported value in it, so every row of
-    // the one INSERT lines up with the same column list.
-    let kept: Vec<usize> = (0..input.columns.len())
+    let (prefix, table) = insert_target(input.source_table);
+    let row_slices: Vec<&[CellValue]> = rows.iter().map(|row| row.as_slice()).collect();
+    Ok(format!(
+        "{prefix}{}",
+        insert_statement(input.columns, &row_slices, &table)?
+    ))
+}
+
+/// The comment and target table for INSERT statements. Without a known source table, the
+/// comment asks the user to name the target.
+pub(crate) fn insert_target(source_table: Option<&(String, String)>) -> (String, String) {
+    match source_table {
+        Some((schema, table)) => (
+            String::new(),
+            format!("{}.{}", quote_identifier(schema), quote_identifier(table)),
+        ),
+        None => (
+            "-- replace \"table_name\" with the target table\n".to_string(),
+            quote_identifier("table_name"),
+        ),
+    }
+}
+
+/// One INSERT statement for `rows`. A column is left out when any row holds an unsupported
+/// value in it, so every row of the statement lines up with the same column list.
+pub(crate) fn insert_statement(
+    columns: &[ColumnMeta],
+    rows: &[&[CellValue]],
+    table: &str,
+) -> anyhow::Result<String> {
+    let kept: Vec<usize> = (0..columns.len())
         .filter(|&index| {
             !rows
                 .iter()
@@ -240,19 +296,9 @@ fn sql_insert(input: &CopyInput<'_>) -> anyhow::Result<String> {
     if kept.is_empty() {
         anyhow::bail!("No column can be inserted: every value is of an unsupported type.");
     }
-    let (prefix, table) = match input.source_table {
-        Some((schema, table)) => (
-            String::new(),
-            format!("{}.{}", quote_identifier(schema), quote_identifier(table)),
-        ),
-        None => (
-            "-- replace \"table_name\" with the target table\n".to_string(),
-            quote_identifier("table_name"),
-        ),
-    };
     let names: Vec<String> = kept
         .iter()
-        .filter_map(|&index| input.columns.get(index))
+        .filter_map(|&index| columns.get(index))
         .map(|column| quote_identifier(&column.name))
         .collect();
     let values: Vec<String> = rows
@@ -269,7 +315,7 @@ fn sql_insert(input: &CopyInput<'_>) -> anyhow::Result<String> {
         })
         .collect();
     Ok(format!(
-        "{prefix}INSERT INTO {table} ({})\nVALUES\n{};\n",
+        "INSERT INTO {table} ({})\nVALUES\n{};\n",
         names.join(", "),
         values.join(",\n")
     ))

@@ -1,6 +1,10 @@
 use std::future::Future;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use futures::StreamExt as _;
 
 use gpui::*;
 use tokio::runtime::Runtime;
@@ -17,6 +21,10 @@ use crate::copy_formats::{CopyFormat, sql_literal};
 use crate::data_grid::{
     CellCallback, CellClick, CellMenuAction, CellMenuCallback, DataGrid, GridCallback, SortSpec,
     TableOptions, copy_as_popover, render_table,
+};
+use crate::export::{
+    ExportFormat, ExportOutcome, ExportRequest, default_export_directory, export_popover,
+    export_rows, suggested_file_name,
 };
 use crate::{
     CopySelection, PERFORMANCE_ITERATIONS, PERFORMANCE_PAGE_SIZE, PerformanceSample, ViewCell,
@@ -75,6 +83,11 @@ pub(crate) enum ResultState {
     Output(String),
     Explain(String),
     Error(String),
+    /// A finished export. The path is revealed in the file manager on request.
+    Exported {
+        rows: u64,
+        path: PathBuf,
+    },
 }
 
 /// Which connection a tab's query ran on, so a refresh re-runs it the same way.
@@ -84,6 +97,16 @@ pub(crate) enum QueryOrigin {
     User,
     /// The metadata connection, capped at 5,000 rows and never paged.
     Metadata,
+}
+
+/// What an export needs from the connection, statement and table it starts from.
+pub(crate) struct ExportJob {
+    pub(crate) session: Arc<dyn DatabaseSession>,
+    pub(crate) runtime: Arc<Runtime>,
+    pub(crate) sql: String,
+    pub(crate) format: ExportFormat,
+    pub(crate) source_table: Option<(String, String)>,
+    pub(crate) directory: PathBuf,
 }
 
 /// The connection and table context shared by the statements of one run.
@@ -165,6 +188,8 @@ struct ActiveOperation {
     cancellable: bool,
     /// Set by `cancel_active`; a script checks it before starting each statement.
     cancel_requested: bool,
+    /// Set by `cancel_active`; an export checks it between chunks.
+    export_cancel: Option<Arc<AtomicBool>>,
     status: String,
 }
 
@@ -189,6 +214,8 @@ pub struct ResultPanel {
     operation: Option<ActiveOperation>,
     /// Why the last copy or save did not produce text, shown in the footer.
     copy_error: Option<String>,
+    /// Where the save dialog opens for an export from a result tab.
+    export_directory: PathBuf,
 }
 
 /// One statement of a script run, with the output log accumulated so far.
@@ -229,6 +256,7 @@ impl ResultPanel {
             cursor: None,
             operation: None,
             copy_error: None,
+            export_directory: default_export_directory(None),
         }
     }
 
@@ -330,6 +358,9 @@ impl ResultPanel {
             return;
         }
         operation.cancel_requested = true;
+        if let Some(export_cancel) = &operation.export_cancel {
+            export_cancel.store(true, Ordering::SeqCst);
+        }
         let session = operation.session.clone();
         let runtime = operation.runtime.clone();
         cx.spawn(async move |_this, _cx| {
@@ -683,6 +714,7 @@ impl ResultPanel {
             runtime: context.runtime.clone(),
             cancellable,
             cancel_requested: false,
+            export_cancel: None,
             status,
         });
     }
@@ -971,6 +1003,188 @@ impl ResultPanel {
         self.end_operation(cx);
         self.set_tab_state(tab_id, state);
         cx.notify();
+    }
+
+    /// Exports the active tab's statement, re-run in full, to a file chosen in the save dialog.
+    pub(crate) fn export_current_tab(&mut self, format: ExportFormat, cx: &mut Context<Self>) {
+        let Some(tab) = self.tabs.get(self.active_tab) else {
+            return;
+        };
+        let (Some(sql), Some(context)) = (tab.sql.clone(), tab.query_context()) else {
+            self.open_error_tab(
+                "Export",
+                "This result has no statement to export.".to_string(),
+                None,
+                cx,
+            );
+            return;
+        };
+        let job = ExportJob {
+            session: context.session,
+            runtime: context.runtime,
+            sql,
+            format,
+            source_table: context.source_table,
+            directory: self.export_directory.clone(),
+        };
+        self.start_export(job, cx);
+    }
+
+    pub(crate) fn set_export_directory(&mut self, directory: PathBuf) {
+        self.export_directory = directory;
+    }
+
+    /// Asks for a save path, then exports. Only read statements are exported: a write would
+    /// run its side effects again.
+    pub(crate) fn start_export(&mut self, job: ExportJob, cx: &mut Context<Self>) {
+        if classify_sql(&job.sql) != QueryClassification::Read {
+            self.open_error_tab(
+                "Export",
+                "Only read statements can be exported. Nothing was run.".to_string(),
+                Some(job.sql),
+                cx,
+            );
+            return;
+        }
+        if self.operation.is_some() {
+            self.reject_busy(cx);
+            return;
+        }
+        let suggested_name = suggested_file_name(job.source_table.as_ref(), job.format);
+        let chosen = cx.prompt_for_new_path(&job.directory, Some(&suggested_name));
+        cx.spawn(async move |this, cx| {
+            let path = match chosen.await {
+                Ok(Ok(Some(path))) => path,
+                Ok(Ok(None)) => return,
+                Ok(Err(error)) => {
+                    this.update(cx, |panel, cx| {
+                        panel.open_error_tab(
+                            "Export",
+                            format!("The save dialog failed: {error:#}"),
+                            None,
+                            cx,
+                        );
+                    })
+                    .ok();
+                    return;
+                }
+                Err(_) => return,
+            };
+            this.update(cx, |panel, cx| panel.begin_export(job, path, cx))
+                .ok();
+        })
+        .detach();
+    }
+
+    fn begin_export(&mut self, job: ExportJob, path: PathBuf, cx: &mut Context<Self>) {
+        if self.operation.is_some() {
+            self.reject_busy(cx);
+            return;
+        }
+        self.supersede_cursor(cx);
+        let path = if path.extension().is_some() {
+            path
+        } else {
+            path.with_extension(job.format.extension())
+        };
+        let context = QueryContext {
+            session: job.session.clone(),
+            runtime: job.runtime.clone(),
+            source_table: job.source_table.clone(),
+            origin: QueryOrigin::User,
+        };
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.begin_operation(&context, true, "Exporting...".to_string());
+        if let Some(operation) = self.operation.as_mut() {
+            operation.export_cancel = Some(Arc::clone(&cancel));
+        }
+        cx.notify();
+
+        let (progress_sender, mut progress_receiver) = futures::channel::mpsc::unbounded::<u64>();
+        let request = ExportRequest {
+            sql: job.sql,
+            format: job.format,
+            source_table: job.source_table,
+            path: path.clone(),
+        };
+        let session = job.session;
+        let runtime = job.runtime;
+        // The export runs on a background thread that blocks on the tokio runtime, because the
+        // session's futures need that runtime's context. The progress sender is dropped when
+        // the export ends, which closes the progress loop below.
+        let export = cx.background_spawn(async move {
+            let mut on_progress = move |rows: u64| {
+                if let Err(error) = progress_sender.unbounded_send(rows) {
+                    tracing::debug!(%error, "export progress is no longer shown");
+                }
+            };
+            runtime.block_on(export_rows(session, request, &cancel, &mut on_progress))
+        });
+        cx.spawn(async move |this, cx| {
+            while let Some(rows) = progress_receiver.next().await {
+                this.update(cx, |panel, cx| panel.set_export_progress(rows, cx))
+                    .ok();
+            }
+            let outcome = export.await;
+            this.update(cx, |panel, cx| panel.finish_export(outcome, path, cx))
+                .ok();
+        })
+        .detach();
+    }
+
+    fn set_export_progress(&mut self, rows: u64, cx: &mut Context<Self>) {
+        self.set_operation_status(format!("Exported {rows} rows..."));
+        cx.notify();
+    }
+
+    fn finish_export(
+        &mut self,
+        outcome: anyhow::Result<ExportOutcome>,
+        path: PathBuf,
+        cx: &mut Context<Self>,
+    ) {
+        self.end_operation(cx);
+        match outcome {
+            Ok(ExportOutcome::Written { rows }) => {
+                let tab_id = self.allocate_tab_id();
+                self.push_tab(ResultTab::new(
+                    tab_id,
+                    "Export".to_string(),
+                    ResultState::Exported { rows, path },
+                ));
+                cx.notify();
+            }
+            Ok(ExportOutcome::Cancelled) => self.open_error_tab(
+                "Export",
+                "The export was cancelled and its partial file was deleted.".to_string(),
+                None,
+                cx,
+            ),
+            Err(error) => {
+                self.open_error_tab("Export", format!("{error:#}"), None, cx);
+            }
+        }
+    }
+
+    /// An export replaces the open cursor like any statement. The tab that owned it can no
+    /// longer load more rows, so it shows as finished.
+    fn supersede_cursor(&mut self, cx: &mut Context<Self>) {
+        let owner_id = self.cursor_owner.take();
+        let owner_context = owner_id
+            .and_then(|tab_id| self.tabs.iter().find(|tab| tab.id == tab_id))
+            .and_then(ResultTab::query_context);
+        if let Some(tab) = owner_id.and_then(|tab_id| self.tab_mut(tab_id)) {
+            tab.has_more = false;
+        }
+        if let (Some(token), Some(context)) = (self.cursor.take(), owner_context) {
+            let QueryContext {
+                session, runtime, ..
+            } = context;
+            cx.spawn(async move |_this, _cx| {
+                close_cursor(session, token, &runtime).await;
+            })
+            .detach();
+        }
     }
 
     /// Fetch the next page into the tab that owns the open cursor.
@@ -1986,6 +2200,34 @@ impl ResultPanel {
             ))
     }
 
+    fn render_exported(&self, rows: u64, path: &Path) -> impl IntoElement {
+        let reveal_path = path.to_path_buf();
+        v_flex()
+            .size_full()
+            .p_3()
+            .gap_2()
+            .child(
+                Label::new(format!("Exported {rows} rows to {}", path.display()))
+                    .size(LabelSize::Small),
+            )
+            .child(
+                Button::new("reveal-export", "Reveal")
+                    .style(ButtonStyle::Subtle)
+                    .label_size(LabelSize::XSmall)
+                    .on_click(move |_, _window, cx| cx.reveal_path(&reveal_path)),
+            )
+    }
+
+    fn render_export_menu(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        export_popover(
+            "export-menu",
+            cx.entity().downgrade(),
+            |panel, format, cx| {
+                panel.export_current_tab(format, cx);
+            },
+        )
+    }
+
     fn render_copy_as_menu(&self, cx: &mut Context<Self>) -> impl IntoElement {
         copy_as_popover(
             "copy-as-menu",
@@ -2183,6 +2425,7 @@ impl ResultPanel {
                     .on_click(cx.listener(|this, _, _window, cx| this.clear_all(cx))),
             )
             .child(self.render_copy_as_menu(cx))
+            .child(self.render_export_menu(cx))
             .child(
                 Button::new("save-csv", "Save CSV")
                     .style(ButtonStyle::Subtle)
@@ -2691,6 +2934,9 @@ impl Render for ResultPanel {
             ResultState::Ddl(ddl) => self.render_ddl(&ddl, cx).into_any_element(),
             ResultState::Output(output) => self.render_ddl(&output, cx).into_any_element(),
             ResultState::Explain(plan) => self.render_explain(&plan, cx).into_any_element(),
+            ResultState::Exported { rows, path } => {
+                self.render_exported(rows, &path).into_any_element()
+            }
             ResultState::Success { grid, duration_ms } => self
                 .render_results(&grid, visible, duration_ms, cx)
                 .into_any_element(),

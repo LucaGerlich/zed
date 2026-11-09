@@ -42,7 +42,9 @@ use crate::editor_binding::{
     ActionConnection, ActionTarget, EditorKey, action_target, canonical_path, completion_target,
     repair_stored_bindings, resolve_editor_connection,
 };
+use crate::export::{EXPORT_FORMAT_CHOICES, ExportFormat, project_root_directory};
 use crate::navigator_key::{Category, NodeKey, Section};
+use crate::result_panel::ExportJob;
 use crate::table_data_editor::{
     EditorSource, TableDataEditor, TableMeta, TableTarget, open_table_data_editor,
 };
@@ -3034,6 +3036,38 @@ impl ConnectionPanel {
         self.execute_metadata_on_connection(connection_id, sql, label, window, cx);
     }
 
+    /// Exports every row of a table through the save dialog, on the table's connection.
+    fn export_table(
+        &self,
+        connection_id: ConnectionId,
+        schema: &str,
+        table: &str,
+        format: ExportFormat,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(session) = self.session(connection_id) else {
+            return;
+        };
+        let Some(workspace) = self.workspace.upgrade() else {
+            return;
+        };
+        let job = ExportJob {
+            session,
+            runtime: self.runtime.clone(),
+            sql: format!("SELECT * FROM {}", qualified_table_name(schema, table)),
+            format,
+            source_table: Some((schema.to_string(), table.to_string())),
+            directory: project_root_directory(workspace.read(cx).project(), cx),
+        };
+        workspace.update(cx, |workspace, cx| {
+            workspace.open_panel::<ResultPanel>(window, cx);
+            if let Some(result_panel) = workspace.panel::<ResultPanel>(cx) {
+                result_panel.update(cx, |panel, cx| panel.start_export(job, cx));
+            }
+        });
+    }
+
     /// Run a catalog or admin query on the given connection and show it in the result panel.
     fn execute_metadata_on_connection(
         &self,
@@ -3859,10 +3893,34 @@ impl ConnectionPanel {
                 let schema = menu_schema.clone();
                 let table = menu_table.clone();
                 ContextMenu::build(window, cx, move |menu, _window, _cx| {
+                    let export_handle = open_handle.clone();
+                    let export_schema = schema.clone();
+                    let export_table = table.clone();
                     menu.entry("Open data", None, move |window, cx| {
                         Self::run_on_panel(&open_handle, window, cx, |panel, window, cx| {
                             panel.open_data_editor(connection_id, &schema, &table, window, cx);
                         });
+                    })
+                    .submenu("Export data", move |submenu, _window, _cx| {
+                        EXPORT_FORMAT_CHOICES
+                            .iter()
+                            .fold(submenu, |submenu, &(label, format)| {
+                                let handle = export_handle.clone();
+                                let schema = export_schema.clone();
+                                let table = export_table.clone();
+                                submenu.entry(label, None, move |window, cx| {
+                                    Self::run_on_panel(&handle, window, cx, |panel, window, cx| {
+                                        panel.export_table(
+                                            connection_id,
+                                            &schema,
+                                            &table,
+                                            format,
+                                            window,
+                                            cx,
+                                        );
+                                    });
+                                })
+                            })
                     })
                 })
             })

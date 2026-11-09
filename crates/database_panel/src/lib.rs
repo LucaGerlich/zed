@@ -8,6 +8,7 @@ mod data_grid;
 mod database_status;
 mod derived_connection;
 mod editor_binding;
+mod export;
 mod navigator_key;
 mod result_panel;
 mod sql_completion;
@@ -737,7 +738,11 @@ pub fn init(cx: &mut App) {
                     }
                 };
 
+                let export_directory = export::project_root_directory(workspace.project(), cx);
                 let results = cx.new(ResultPanel::new);
+                results.update(cx, |panel, _cx| {
+                    panel.set_export_directory(export_directory)
+                });
 
                 // Subscribe to ResultPanel events for schema change detection (Feature 4)
                 cx.subscribe_in(
