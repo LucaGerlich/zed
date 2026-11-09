@@ -1596,6 +1596,7 @@ async fn wait_for_sleeping_update(observer: &dyn DatabaseSession, table: &str) -
             .execute(&format!(
                 "SELECT pid::text FROM pg_stat_activity \
                      WHERE state = 'active' AND position('{table}' IN query) > 0 \
+                     AND position('pg_sleep' IN query) > 0 \
                      AND pid <> pg_backend_pid()"
             ))
             .await
