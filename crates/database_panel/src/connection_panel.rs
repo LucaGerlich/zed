@@ -15,6 +15,7 @@ use workspace::dock::{DockPosition, Panel, PanelEvent};
 
 use pgblade_core::connection::{ConnectionProfile, Environment, SshAuth, SshConfig, SslMode};
 use pgblade_core::driver::{DatabaseDriver, DatabaseSession};
+use pgblade_core::error::QueryError;
 use pgblade_core::schema::{SchemaTree, TableEntry, TableKind};
 use pgblade_core::security::CredentialStore;
 use pgblade_core::ssh::SshTunnel;
@@ -41,9 +42,26 @@ pub(crate) fn escape_sql_like(s: &str) -> String {
 }
 
 /// Escape a string for use inside a double-quoted SQL identifier.
-#[allow(dead_code)]
 pub(crate) fn escape_sql_identifier(s: &str) -> String {
     s.replace('"', "\"\"")
+}
+
+/// Schema-qualified, quoted table name for generated SQL.
+fn qualified_table_name(schema: &str, table: &str) -> String {
+    format!(
+        "\"{}\".\"{}\"",
+        escape_sql_identifier(schema),
+        escape_sql_identifier(table)
+    )
+}
+
+/// Result of one health check ping on the metadata connection.
+enum HealthOutcome {
+    Healthy,
+    /// The server rejected the ping, the connection itself still works.
+    ServerError(String),
+    /// The connection is closed or the ping failed at the transport level.
+    Lost,
 }
 
 actions!(database_panel, [ToggleFocus, AddConnection]);
@@ -661,16 +679,29 @@ impl ConnectionPanel {
                 };
 
                 let rt = runtime.clone();
-                let result = rt
-                    .spawn(async move { session.execute("SELECT 1").await })
+                let outcome = rt
+                    .spawn(async move {
+                        if session.is_closed() {
+                            return HealthOutcome::Lost;
+                        }
+                        match session.ping().await {
+                            Ok(()) => HealthOutcome::Healthy,
+                            // The server answered with an error (e.g. a statement timeout), so the
+                            // connection itself is still usable.
+                            Err(error @ QueryError::Postgres(_)) => {
+                                HealthOutcome::ServerError(error.to_string())
+                            }
+                            Err(_) => HealthOutcome::Lost,
+                        }
+                    })
                     .await;
 
-                match result {
-                    Ok(Ok(_)) => {
-                        // Connection is healthy
+                match outcome {
+                    Ok(HealthOutcome::Healthy) => {}
+                    Ok(HealthOutcome::ServerError(message)) => {
+                        tracing::warn!("health check returned a server error: {message}");
                     }
-                    _ => {
-                        // Connection dropped
+                    Ok(HealthOutcome::Lost) | Err(_) => {
                         tracing::warn!("health check failed, marking connection as lost");
                         this.update(cx, |panel, cx| {
                             panel.error_message = Some(
@@ -827,7 +858,7 @@ impl ConnectionPanel {
             return;
         };
         let runtime = self.runtime.clone();
-        let sql = format!("SELECT * FROM \"{schema}\".\"{table}\"");
+        let sql = format!("SELECT * FROM {}", qualified_table_name(schema, table));
         let source_table = Some((schema.to_string(), table.to_string()));
 
         if let Some(workspace) = self.workspace.upgrade() {
@@ -835,7 +866,7 @@ impl ConnectionPanel {
                 workspace.open_panel::<ResultPanel>(window, cx);
                 if let Some(result_panel) = workspace.panel::<ResultPanel>(cx) {
                     result_panel.update(cx, |panel, cx| {
-                        panel.execute_query_with_source(sql, session, runtime, source_table, cx);
+                        panel.run_statements(vec![sql], session, runtime, source_table, cx);
                     });
                 }
             });
@@ -972,30 +1003,44 @@ impl ConnectionPanel {
         }
     }
 
-    /// Execute a SQL statement in the result panel (shared helper for table actions).
-    fn execute_in_result_panel(&self, sql: &str, window: &mut Window, cx: &mut Context<Self>) {
+    /// Run a write action on the user connection. The statement goes through the same
+    /// confirmation prompt as the run commands, using this connection's environment.
+    fn run_write_action(&self, sql: String, window: &mut Window, cx: &mut Context<Self>) {
         let Some(session) = self.session.clone() else {
             return;
         };
+        let Some(workspace) = self.workspace.upgrade() else {
+            return;
+        };
         let runtime = self.runtime.clone();
-        let sql = sql.to_string();
+        let environment = self
+            .connection_environment()
+            .unwrap_or(Environment::Production);
 
-        if let Some(workspace) = self.workspace.upgrade() {
-            workspace.update(cx, |workspace, cx| {
-                workspace.open_panel::<ResultPanel>(window, cx);
-                if let Some(result_panel) = workspace.panel::<ResultPanel>(cx) {
-                    result_panel.update(cx, |panel, cx| {
-                        panel.execute_query(sql, session, runtime, cx);
-                    });
-                }
+        let result_panel = workspace.update(cx, |workspace, cx| {
+            workspace.open_panel::<ResultPanel>(window, cx);
+            workspace.panel::<ResultPanel>(cx)
+        });
+        let Some(result_panel) = result_panel else {
+            return;
+        };
+
+        let statements = vec![sql];
+        let confirmed_statements = statements.clone();
+        crate::run_with_confirmation(&statements, environment, false, window, cx, move |app| {
+            result_panel.update(app, |panel, cx| {
+                panel.run_statements(confirmed_statements, session, runtime, None, cx);
             });
-        }
+        });
     }
 
     /// Run SELECT COUNT(*) for a table and show the result.
     fn count_table(&self, schema: &str, table: &str, window: &mut Window, cx: &mut Context<Self>) {
-        let sql = format!("SELECT COUNT(*) AS row_count FROM \"{schema}\".\"{table}\"");
-        self.execute_in_result_panel(&sql, window, cx);
+        let sql = format!(
+            "SELECT COUNT(*) AS row_count FROM {}",
+            qualified_table_name(schema, table)
+        );
+        self.execute_metadata_in_result_panel(&sql, window, cx);
     }
 
     /// Run TRUNCATE TABLE for a table.
@@ -1006,14 +1051,14 @@ impl ConnectionPanel {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let sql = format!("TRUNCATE TABLE \"{schema}\".\"{table}\"");
-        self.execute_in_result_panel(&sql, window, cx);
+        let sql = format!("TRUNCATE TABLE {}", qualified_table_name(schema, table));
+        self.run_write_action(sql, window, cx);
     }
 
     /// Run ANALYZE for a table (VACUUM cannot run inside a transaction).
     fn vacuum_table(&self, schema: &str, table: &str, window: &mut Window, cx: &mut Context<Self>) {
-        let sql = format!("ANALYZE \"{schema}\".\"{table}\"");
-        self.execute_in_result_panel(&sql, window, cx);
+        let sql = format!("ANALYZE {}", qualified_table_name(schema, table));
+        self.run_write_action(sql, window, cx);
     }
 
     /// Refresh a materialized view.
@@ -1024,8 +1069,11 @@ impl ConnectionPanel {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let sql = format!("REFRESH MATERIALIZED VIEW \"{schema}\".\"{name}\"");
-        self.execute_in_result_panel(&sql, window, cx);
+        let sql = format!(
+            "REFRESH MATERIALIZED VIEW {}",
+            qualified_table_name(schema, name)
+        );
+        self.run_write_action(sql, window, cx);
     }
 
     /// Show DDL for a table by finding it in the schema tree and generating the statement.
@@ -1073,7 +1121,7 @@ impl ConnectionPanel {
              UNION ALL \
              SELECT definition FROM pg_matviews WHERE matviewname = '{safe_name}'"
         );
-        self.execute_in_result_panel(&sql, window, cx);
+        self.execute_metadata_in_result_panel(&sql, window, cx);
     }
 
     /// Show the source code of a stored function as DDL in the result panel.
@@ -2133,7 +2181,7 @@ impl ConnectionPanel {
                                 .child(Label::new(label.to_string()).size(LabelSize::Small)),
                         )
                         .on_click(cx.listener(move |this, _, window, cx| {
-                            this.execute_in_result_panel(&sql_owned, window, cx);
+                            this.execute_metadata_in_result_panel(&sql_owned, window, cx);
                         }))
                         .into_any_element(),
                 );
@@ -2179,7 +2227,7 @@ impl ConnectionPanel {
                             .style(ButtonStyle::Subtle)
                             .tooltip(Tooltip::text("View Locks"))
                             .on_click(cx.listener(|this, _, window, cx| {
-                                this.execute_in_result_panel(
+                                this.execute_metadata_in_result_panel(
                                     "SELECT blocked_locks.pid AS blocked_pid, \
                                      LEFT(blocked_activity.query, 100) AS blocked_query, \
                                      blocking_locks.pid AS blocking_pid, \
@@ -2203,7 +2251,7 @@ impl ConnectionPanel {
                             .style(ButtonStyle::Subtle)
                             .tooltip(Tooltip::text("Table Sizes"))
                             .on_click(cx.listener(|this, _, window, cx| {
-                                this.execute_in_result_panel(
+                                this.execute_metadata_in_result_panel(
                                     "SELECT schemaname || '.' || tablename AS table_name, \
                                      pg_size_pretty(pg_total_relation_size(schemaname || '.' || tablename)) AS total_size, \
                                      (SELECT reltuples::bigint FROM pg_class WHERE relname = tablename) AS est_rows \
@@ -2220,7 +2268,7 @@ impl ConnectionPanel {
                             .style(ButtonStyle::Subtle)
                             .tooltip(Tooltip::text("Slow Queries"))
                             .on_click(cx.listener(|this, _, window, cx| {
-                                this.execute_in_result_panel(
+                                this.execute_metadata_in_result_panel(
                                     "SELECT pid, now() - query_start AS duration, usename, LEFT(query, 200) AS query \
                                      FROM pg_stat_activity WHERE state != 'idle' AND query NOT ILIKE '%pg_stat_activity%' \
                                      ORDER BY duration DESC LIMIT 10",
@@ -2235,7 +2283,7 @@ impl ConnectionPanel {
                             .style(ButtonStyle::Subtle)
                             .tooltip(Tooltip::text("Table Bloat"))
                             .on_click(cx.listener(|this, _, window, cx| {
-                                this.execute_in_result_panel(
+                                this.execute_metadata_in_result_panel(
                                     "SELECT schemaname || '.' || tablename AS table_name, \
                                      n_dead_tup AS dead_rows, n_live_tup AS live_rows, \
                                      CASE WHEN n_live_tup > 0 THEN round(100.0 * n_dead_tup / n_live_tup, 1) ELSE 0 END AS bloat_pct \
@@ -2259,7 +2307,7 @@ impl ConnectionPanel {
                             .style(ButtonStyle::Subtle)
                             .tooltip(Tooltip::text("Health Check"))
                             .on_click(cx.listener(|this, _, window, cx| {
-                                this.execute_in_result_panel(
+                                this.execute_metadata_in_result_panel(
                                     "WITH db_size AS (\
                                          SELECT pg_size_pretty(pg_database_size(current_database())) AS database_size\
                                      ), connections AS (\
@@ -2293,7 +2341,7 @@ impl ConnectionPanel {
                             .style(ButtonStyle::Subtle)
                             .tooltip(Tooltip::text("Roles & Users"))
                             .on_click(cx.listener(|this, _, window, cx| {
-                                this.execute_in_result_panel(
+                                this.execute_metadata_in_result_panel(
                                     "SELECT rolname AS role, rolsuper AS superuser, \
                                      rolcreaterole AS can_create_role, rolcreatedb AS can_create_db, \
                                      rolcanlogin AS can_login, rolconnlimit AS conn_limit \
@@ -2309,7 +2357,7 @@ impl ConnectionPanel {
                             .style(ButtonStyle::Subtle)
                             .tooltip(Tooltip::text("Server Settings"))
                             .on_click(cx.listener(|this, _, window, cx| {
-                                this.execute_in_result_panel(
+                                this.execute_metadata_in_result_panel(
                                     "SELECT name, setting, unit, short_desc \
                                      FROM pg_settings WHERE source != 'default' ORDER BY name",
                                     window,

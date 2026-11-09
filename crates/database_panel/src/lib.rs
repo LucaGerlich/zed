@@ -14,8 +14,11 @@ use picker::Picker;
 use tokio::runtime::Runtime;
 use workspace::Workspace;
 
+use pgblade_core::classifier::classify_sql;
 use pgblade_core::connection::{ConnectionId, ConnectionProfile, Environment, SshConfig, SslMode};
 use pgblade_core::driver::DatabaseSession;
+use pgblade_core::query::QueryClassification;
+use pgblade_core::result::ExecutionOutcome;
 use pgblade_core::safety::run_confirmation;
 use result_panel::ResultPanelEvent;
 
@@ -3683,6 +3686,32 @@ fn generate_migration_action(
     insert_into_editor(workspace, &sql, window, cx);
 }
 
+const PERFORMANCE_ITERATIONS: usize = 3;
+const PERFORMANCE_PAGE_SIZE: usize = 500;
+const PERFORMANCE_SINGLE_STATEMENT_MESSAGE: &str =
+    "Performance analysis needs exactly one statement. Place the cursor on it or select it.";
+const PERFORMANCE_READ_ONLY_MESSAGE: &str = "Performance analysis only runs read-only queries";
+
+/// One timed execution of the analyzed query on the user connection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct PerformanceSample {
+    elapsed_micros: u128,
+    rows_returned: usize,
+    has_more: bool,
+}
+
+/// The single statement to analyze. The analysis executes it several times, so anything
+/// that is not a read-only query is refused.
+fn performance_statement(statements: &[String]) -> Result<&str, &'static str> {
+    let [statement] = statements else {
+        return Err(PERFORMANCE_SINGLE_STATEMENT_MESSAGE);
+    };
+    if classify_sql(statement) != QueryClassification::Read {
+        return Err(PERFORMANCE_READ_ONLY_MESSAGE);
+    }
+    Ok(statement.as_str())
+}
+
 /// Run the current query multiple times and present a performance analysis report.
 fn analyze_query_performance_action(
     workspace: &mut Workspace,
@@ -3695,14 +3724,26 @@ fn analyze_query_performance_action(
     let Some(editor) = active_item.act_as::<Editor>(cx) else {
         return;
     };
-    let Some(sql) = get_sql_from_editor(&editor, cx) else {
-        return;
+    let statements = match resolve_run_statements(&editor, RunMode::Current, cx) {
+        Ok(statements) => statements,
+        Err(message) => {
+            show_result_message(workspace, message, window, cx);
+            return;
+        }
+    };
+    let sql = match performance_statement(&statements) {
+        Ok(sql) => sql.to_string(),
+        Err(message) => {
+            show_result_message(workspace, message, window, cx);
+            return;
+        }
     };
 
     let Some(conn_panel) = workspace.panel::<ConnectionPanel>(cx) else {
         return;
     };
     let Some(session) = conn_panel.read(cx).session() else {
+        show_result_message(workspace, "Not connected to a database.", window, cx);
         return;
     };
     let runtime = conn_panel.read(cx).runtime();
@@ -3712,95 +3753,18 @@ fn analyze_query_performance_action(
         return;
     };
 
-    let sql_clone = sql.clone();
-
     result_panel.update(cx, |panel, cx| {
         panel.show_ddl(
-            "Running performance analysis (3 iterations)...".to_string(),
+            format!("Running performance analysis ({PERFORMANCE_ITERATIONS} iterations)..."),
             cx,
         );
-        let tab_idx = panel.tabs.len() - 1;
+        let tab_idx = panel.tabs.len().saturating_sub(1);
 
         cx.spawn(async move |this, cx| {
-            let mut timings = Vec::new();
-            let mut row_count = 0;
-
-            for _i in 0..3 {
-                let sql = sql_clone.clone();
-                let session = session.clone();
-                let runtime = runtime.clone();
-                let start = std::time::Instant::now();
-
-                let result = runtime
-                    .spawn(async move { session.execute(&sql).await })
-                    .await;
-
-                let elapsed = start.elapsed().as_micros();
-                timings.push(elapsed);
-
-                if let Ok(Ok(rs)) = &result {
-                    row_count = rs.rows.len();
-                }
-            }
-
-            let min = timings.iter().min().copied().unwrap_or(0);
-            let max = timings.iter().max().copied().unwrap_or(0);
-            let avg = timings.iter().sum::<u128>() / timings.len() as u128;
-            let median = {
-                let mut sorted = timings.clone();
-                sorted.sort();
-                sorted[sorted.len() / 2]
+            let report = match run_performance_samples(session, runtime, sql.clone()).await {
+                Ok(samples) => performance_report(&sql, &samples),
+                Err(message) => format!("Performance analysis failed: {message}"),
             };
-
-            let mut report = format!(
-                "=== Query Performance Report ===\n\n\
-                 Query: {}\n\n\
-                 Iterations: 3\n\
-                 Rows returned: {}\n\n\
-                 Timing (microseconds):\n\
-                 - Min:    {} us ({:.2} ms)\n\
-                 - Max:    {} us ({:.2} ms)\n\
-                 - Avg:    {} us ({:.2} ms)\n\
-                 - Median: {} us ({:.2} ms)\n\n",
-                sql_clone.chars().take(200).collect::<String>(),
-                row_count,
-                min,
-                min as f64 / 1000.0,
-                max,
-                max as f64 / 1000.0,
-                avg,
-                avg as f64 / 1000.0,
-                median,
-                median as f64 / 1000.0,
-            );
-
-            // Recommendations
-            report.push_str("Recommendations:\n");
-            if avg > 1_000_000 {
-                report.push_str("- SLOW: Query takes >1s. Consider adding indexes or rewriting.\n");
-            } else if avg > 100_000 {
-                report.push_str(
-                    "- MODERATE: Query takes >100ms. May benefit from index optimization.\n",
-                );
-            } else if avg > 10_000 {
-                report.push_str("- ACCEPTABLE: Query takes >10ms. Good for most use cases.\n");
-            } else {
-                report.push_str("- FAST: Query takes <10ms. Excellent performance.\n");
-            }
-
-            if max > avg * 3 {
-                report.push_str(
-                    "- HIGH VARIANCE: Max is 3x+ the average. \
-                     May indicate lock contention or cache misses.\n",
-                );
-            }
-
-            if row_count > 1000 {
-                report.push_str(&format!(
-                    "- LARGE RESULT SET: {} rows. Consider adding LIMIT or pagination.\n",
-                    row_count
-                ));
-            }
 
             this.update(cx, |panel, cx| {
                 if let Some(tab) = panel.tabs.get_mut(tab_idx) {
@@ -3813,6 +3777,121 @@ fn analyze_query_performance_action(
         })
         .detach();
     });
+}
+
+async fn run_performance_samples(
+    session: Arc<dyn DatabaseSession>,
+    runtime: Arc<Runtime>,
+    sql: String,
+) -> Result<Vec<PerformanceSample>, String> {
+    let mut samples = Vec::with_capacity(PERFORMANCE_ITERATIONS);
+    for _ in 0..PERFORMANCE_ITERATIONS {
+        let sample = runtime
+            .spawn(time_read_query(session.clone(), sql.clone()))
+            .await
+            .map_err(|error| error.to_string())??;
+        samples.push(sample);
+    }
+    Ok(samples)
+}
+
+/// Times the first page of a query on the user connection, then closes its cursor.
+async fn time_read_query(
+    session: Arc<dyn DatabaseSession>,
+    sql: String,
+) -> Result<PerformanceSample, String> {
+    let start = std::time::Instant::now();
+    let outcome = session
+        .execute_user(&sql, PERFORMANCE_PAGE_SIZE)
+        .await
+        .map_err(|error| error.to_string())?;
+    let elapsed_micros = start.elapsed().as_micros();
+
+    // Plain queries keep a server-side cursor open until it is closed.
+    session
+        .close_cursor()
+        .await
+        .map_err(|error| error.to_string())?;
+
+    Ok(match outcome {
+        ExecutionOutcome::Rows { rows, has_more, .. } => PerformanceSample {
+            elapsed_micros,
+            rows_returned: rows.len(),
+            has_more,
+        },
+        ExecutionOutcome::Command { .. } => PerformanceSample {
+            elapsed_micros,
+            rows_returned: 0,
+            has_more: false,
+        },
+    })
+}
+
+fn performance_report(sql: &str, samples: &[PerformanceSample]) -> String {
+    let mut timings: Vec<u128> = samples.iter().map(|sample| sample.elapsed_micros).collect();
+    timings.sort_unstable();
+    let (Some(&min), Some(&max)) = (timings.first(), timings.last()) else {
+        return "No timing samples were collected.".to_string();
+    };
+    let avg = timings.iter().sum::<u128>() / timings.len() as u128;
+    let median = timings.get(timings.len() / 2).copied().unwrap_or(min);
+    let row_count = samples.last().map_or(0, |sample| sample.rows_returned);
+    let more_rows_note = if samples.iter().any(|sample| sample.has_more) {
+        format!(" (first page of {PERFORMANCE_PAGE_SIZE}, more rows available)")
+    } else {
+        String::new()
+    };
+
+    let mut report = format!(
+        "=== Query Performance Report ===\n\n\
+         Query: {}\n\n\
+         Iterations: {}\n\
+         Rows returned: {}{}\n\n\
+         Timing (microseconds):\n\
+         - Min:    {} us ({:.2} ms)\n\
+         - Max:    {} us ({:.2} ms)\n\
+         - Avg:    {} us ({:.2} ms)\n\
+         - Median: {} us ({:.2} ms)\n\n",
+        sql.chars().take(200).collect::<String>(),
+        samples.len(),
+        row_count,
+        more_rows_note,
+        min,
+        min as f64 / 1000.0,
+        max,
+        max as f64 / 1000.0,
+        avg,
+        avg as f64 / 1000.0,
+        median,
+        median as f64 / 1000.0,
+    );
+
+    report.push_str("Recommendations:\n");
+    if avg > 1_000_000 {
+        report.push_str("- SLOW: Query takes >1s. Consider adding indexes or rewriting.\n");
+    } else if avg > 100_000 {
+        report.push_str("- MODERATE: Query takes >100ms. May benefit from index optimization.\n");
+    } else if avg > 10_000 {
+        report.push_str("- ACCEPTABLE: Query takes >10ms. Good for most use cases.\n");
+    } else {
+        report.push_str("- FAST: Query takes <10ms. Excellent performance.\n");
+    }
+
+    if max > avg * 3 {
+        report.push_str(
+            "- HIGH VARIANCE: Max is 3x+ the average. \
+             May indicate lock contention or cache misses.\n",
+        );
+    }
+
+    if row_count > 1000 {
+        report.push_str(&format!(
+            "- LARGE RESULT SET: {} rows. Consider adding LIMIT or pagination.\n",
+            row_count
+        ));
+    }
+
+    report
 }
 
 /// Generate data profiling SQL for the selected table name and insert into the editor.
@@ -4829,5 +4908,77 @@ mod tests {
         );
         assert_eq!(empty_run_message(false, true), "No SQL statement at cursor");
         assert_eq!(empty_run_message(true, false), "No SQL statement at cursor");
+    }
+
+    #[test]
+    fn performance_statement_accepts_a_single_read_query() {
+        let statements = vec!["SELECT 1".to_string()];
+        assert_eq!(performance_statement(&statements), Ok("SELECT 1"));
+    }
+
+    #[test]
+    fn performance_statement_refuses_writes() {
+        let statements = vec!["DELETE FROM users".to_string()];
+        assert_eq!(
+            performance_statement(&statements),
+            Err(PERFORMANCE_READ_ONLY_MESSAGE)
+        );
+    }
+
+    #[test]
+    fn performance_statement_refuses_explain_analyze_of_a_write() {
+        let statements = vec!["EXPLAIN ANALYZE DELETE FROM users".to_string()];
+        assert_eq!(
+            performance_statement(&statements),
+            Err(PERFORMANCE_READ_ONLY_MESSAGE)
+        );
+    }
+
+    #[test]
+    fn performance_statement_requires_exactly_one_statement() {
+        let none: Vec<String> = Vec::new();
+        assert_eq!(
+            performance_statement(&none),
+            Err(PERFORMANCE_SINGLE_STATEMENT_MESSAGE)
+        );
+        let two = vec!["SELECT 1".to_string(), "SELECT 2".to_string()];
+        assert_eq!(
+            performance_statement(&two),
+            Err(PERFORMANCE_SINGLE_STATEMENT_MESSAGE)
+        );
+    }
+
+    #[test]
+    fn performance_report_summarizes_samples() {
+        let samples = [30_u128, 10, 20].map(|elapsed_micros| PerformanceSample {
+            elapsed_micros,
+            rows_returned: 5,
+            has_more: false,
+        });
+        let report = performance_report("SELECT 1", &samples);
+        assert!(report.contains("- Min:    10 us"));
+        assert!(report.contains("- Max:    30 us"));
+        assert!(report.contains("- Avg:    20 us"));
+        assert!(report.contains("- Median: 20 us"));
+        assert!(report.contains("Rows returned: 5\n"));
+    }
+
+    #[test]
+    fn performance_report_notes_partial_first_page() {
+        let samples = [PerformanceSample {
+            elapsed_micros: 5,
+            rows_returned: PERFORMANCE_PAGE_SIZE,
+            has_more: true,
+        }];
+        let report = performance_report("SELECT 1", &samples);
+        assert!(report.contains("more rows available"));
+    }
+
+    #[test]
+    fn performance_report_handles_no_samples() {
+        assert_eq!(
+            performance_report("SELECT 1", &[]),
+            "No timing samples were collected."
+        );
     }
 }
