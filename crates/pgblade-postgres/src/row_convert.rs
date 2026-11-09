@@ -440,6 +440,11 @@ fn format_mac(bytes: &[u8]) -> String {
         .join(":")
 }
 
+/// Postgres' MAXDIM.
+const MAX_ARRAY_DIMENSIONS: usize = 6;
+/// Every array element carries at least its 4-byte length prefix.
+const MIN_ARRAY_ELEMENT_BYTES: usize = 4;
+
 fn decode_array(member: &Type, raw: &[u8]) -> Result<CellValue, DecodeError> {
     let mut reader = Reader::new(raw);
     let dimension_count = reader.i32()?;
@@ -448,14 +453,26 @@ fn decode_array(member: &Type, raw: &[u8]) -> Result<CellValue, DecodeError> {
     if dimension_count == 0 {
         return Ok(CellValue::Array(Vec::new()));
     }
-    let dimension_count =
-        usize::try_from(dimension_count).map_err(|_| "negative array dimension count")?;
+    let dimension_count = usize::try_from(dimension_count)
+        .ok()
+        .filter(|count| *count <= MAX_ARRAY_DIMENSIONS)
+        .ok_or("array dimension count out of range")?;
 
     let mut lengths = Vec::with_capacity(dimension_count);
+    let mut element_count: usize = 1;
     for _ in 0..dimension_count {
         let length = usize::try_from(reader.i32()?).map_err(|_| "negative array length")?;
         let _lower_bound = reader.i32()?;
+        if length == 0 {
+            return Err("array dimension has zero length".into());
+        }
+        element_count = element_count
+            .checked_mul(length)
+            .ok_or("array element count overflows")?;
         lengths.push(length);
+    }
+    if element_count > reader.remaining.len() / MIN_ARRAY_ELEMENT_BYTES {
+        return Err("array element count exceeds value size".into());
     }
 
     let value = decode_array_level(member, &mut reader, &lengths)?;
@@ -554,6 +571,54 @@ mod tests {
     fn numeric(weight: i16, sign: u16, display_scale: u16, digits: &[i16]) -> String {
         decode_numeric(&numeric_bytes(weight, sign, display_scale, digits))
             .expect("numeric should decode")
+    }
+
+    fn array_header(dimensions: &[(i32, i32)]) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(&(dimensions.len() as i32).to_be_bytes());
+        bytes.extend_from_slice(&0i32.to_be_bytes());
+        bytes.extend_from_slice(&23i32.to_be_bytes());
+        for (length, lower_bound) in dimensions {
+            bytes.extend_from_slice(&length.to_be_bytes());
+            bytes.extend_from_slice(&lower_bound.to_be_bytes());
+        }
+        bytes
+    }
+
+    #[test]
+    fn array_rejects_excessive_dimension_count() {
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(&1_000_000i32.to_be_bytes());
+        bytes.extend_from_slice(&0i32.to_be_bytes());
+        bytes.extend_from_slice(&23i32.to_be_bytes());
+        assert!(decode_array(&Type::INT4, &bytes).is_err());
+    }
+
+    #[test]
+    fn array_rejects_element_count_larger_than_buffer() {
+        let bytes = array_header(&[(1 << 30, 1)]);
+        assert_eq!(bytes.len(), 20);
+        assert!(decode_array(&Type::INT4, &bytes).is_err());
+    }
+
+    #[test]
+    fn array_rejects_overflowing_dimension_product() {
+        let bytes = array_header(&[(i32::MAX, 1); 6]);
+        assert!(decode_array(&Type::INT4, &bytes).is_err());
+    }
+
+    #[test]
+    fn array_decodes_valid_one_dimensional_value() {
+        let mut bytes = array_header(&[(2, 1)]);
+        for value in [7i32, 9] {
+            bytes.extend_from_slice(&4i32.to_be_bytes());
+            bytes.extend_from_slice(&value.to_be_bytes());
+        }
+        let CellValue::Array(items) = decode_array(&Type::INT4, &bytes).expect("valid array")
+        else {
+            panic!("expected array");
+        };
+        assert_eq!(items.len(), 2);
     }
 
     #[test]
