@@ -774,17 +774,12 @@ fn strip_string_delimiters(s: &str) -> String {
         .replace("& \"", "")
 }
 
-/// Which part of the editor buffer a run command executes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum RunMode {
-    /// The statement under the cursor, or every statement inside the selection.
     Current,
-    /// The selection if non-empty, otherwise the whole buffer.
     Script,
 }
 
-/// Resolves the statements a run command should execute.
-///
 /// `selection` is a byte range into `text`; an empty range is treated as no selection.
 /// Non-SQL buffers (Python, JS, ...) only run an explicit selection, which is unquoted
 /// before splitting, because surrounding source code is not SQL. SQL buffers are never
@@ -827,8 +822,6 @@ fn split_to_strings(source: &str) -> Vec<String> {
         .collect()
 }
 
-/// A buffer is treated as SQL when its language is SQL, its file has an SQL extension,
-/// or it is an unsaved scratch buffer with no language.
 fn is_sql_buffer(language_name: Option<&str>, extension: Option<&str>, has_file: bool) -> bool {
     let sql_language = language_name.is_some_and(|name| name.eq_ignore_ascii_case("SQL"));
     let sql_extension = extension.is_some_and(|ext| {
@@ -863,7 +856,6 @@ fn empty_run_message(is_sql_buffer: bool, has_selection: bool) -> &'static str {
     }
 }
 
-/// Reads the editor text, the newest selection and cursor, and whether the buffer is SQL.
 /// The cursor is the head of the newest selection.
 fn statement_source_from_editor(
     editor: &Entity<Editor>,
