@@ -87,8 +87,9 @@ impl SshTunnel {
     }
 }
 
-/// Dropping runs on the UI thread when a connection is replaced or disconnected, so it
-/// never waits for the process. Reaping happens on a detached thread instead.
+/// Dropping runs on the UI thread when a connection is replaced or disconnected. It does not
+/// wait for the process: the killed child is reaped on a detached thread, and the drop waits
+/// only when that thread cannot start.
 impl Drop for SshTunnel {
     fn drop(&mut self) {
         let Some(mut child) = self.child.take() else {
