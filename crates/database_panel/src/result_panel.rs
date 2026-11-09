@@ -14,8 +14,10 @@ use workspace::dock::{DockPosition, Panel, PanelEvent};
 
 use crate::connection_panel::{escape_sql_identifier, sql_string_literal};
 use crate::{PERFORMANCE_ITERATIONS, PERFORMANCE_PAGE_SIZE, PerformanceSample, performance_report};
+use pgblade_core::classifier::classify_sql;
 use pgblade_core::driver::DatabaseSession;
 use pgblade_core::error::QueryError;
+use pgblade_core::query::QueryClassification;
 use pgblade_core::result::{CellValue, ColumnMeta, ExecutionOutcome, ResultSet};
 use pgblade_core::sql_split::leading_keyword;
 
@@ -886,6 +888,15 @@ impl ResultPanel {
         context: &QueryContext,
         cx: &mut Context<Self>,
     ) {
+        // Re-running a write would repeat its side effects, so only reads are refreshed.
+        if classify_sql(&sql) != QueryClassification::Read {
+            self.set_tab_state(
+                tab_id,
+                ResultState::Output("Re-run this statement from the editor".to_string()),
+            );
+            cx.notify();
+            return;
+        }
         // Executing a statement on the user connection replaces any open cursor.
         self.cursor_owner = None;
         self.cursor_open = false;

@@ -146,6 +146,12 @@ impl DatabaseSession for FakeSession {
             "INSERT" => Ok(ExecutionOutcome::Command {
                 rows_affected: Some(1),
             }),
+            "UPDATE" => Ok(ExecutionOutcome::Rows {
+                columns: column(),
+                rows: vec![row(2)],
+                has_more: false,
+                truncated: false,
+            }),
             "CREATE" => Ok(ExecutionOutcome::Command {
                 rows_affected: None,
             }),
@@ -753,6 +759,43 @@ async fn load_more_after_refresh_keeps_cursor_open(cx: &mut TestAppContext) {
         ResultState::Success { rows, .. } => assert_eq!(rows.len(), 2 * PAGE_SIZE),
         ResultState::Error(message) => panic!("load more failed: {message}"),
         _ => panic!("expected the result grid after load more"),
+    });
+}
+
+#[gpui::test]
+async fn refresh_of_write_statement_executes_nothing(cx: &mut TestAppContext) {
+    let runtime = new_runtime();
+    let session = Arc::new(FakeSession::default());
+    let panel = cx.new(ResultPanel::new);
+
+    panel.update(cx, |panel, cx| {
+        panel.run_statements(
+            vec!["UPDATE alpha SET id = 2 RETURNING id".to_string()],
+            session.clone(),
+            runtime.clone(),
+            None,
+            cx,
+        );
+    });
+    wait_until(cx, &panel, idle);
+    let executions_before_refresh = session.executed().len();
+
+    panel.update(cx, |panel, cx| panel.refresh_current_tab(cx));
+    wait_until(cx, &panel, idle);
+
+    assert_eq!(session.executed().len(), executions_before_refresh);
+    panel.read_with(cx, |panel, _| {
+        let tab = panel
+            .tabs
+            .iter()
+            .find(|tab| tab.label == "UPDATE")
+            .expect("the update result tab");
+        match &tab.state {
+            ResultState::Output(message) => {
+                assert_eq!(message, "Re-run this statement from the editor")
+            }
+            _ => panic!("expected the re-run notice"),
+        }
     });
 }
 
