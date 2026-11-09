@@ -156,45 +156,4 @@ impl ResultPanel {
             }
         }
     }
-
-    /// Export the visible rows as CSV to a file in ~/Downloads.
-    pub(super) fn export_csv_to_file(&mut self, _cx: &mut Context<Self>) {
-        self.save_visible_rows(CopyFormat::Csv, "csv", "CSV");
-    }
-
-    /// Export the visible rows as JSON to a file in ~/Downloads.
-    pub(super) fn export_json_to_file(&mut self, _cx: &mut Context<Self>) {
-        self.save_visible_rows(CopyFormat::Json, "json", "JSON");
-    }
-
-    fn save_visible_rows(&mut self, format: CopyFormat, extension: &str, label: &str) {
-        let outcome = match self.active_grid() {
-            Some(grid) => grid.format_visible(format, &self.filter_text),
-            None => return,
-        };
-        let content = match outcome {
-            Ok(content) => content,
-            Err(error) => {
-                self.copy_error = Some(format!("{error:#}"));
-                return;
-            }
-        };
-        let filename = format!(
-            "pgblade_export_{}.{extension}",
-            chrono::Utc::now().format("%Y%m%d_%H%M%S")
-        );
-        let path = dirs::download_dir()
-            .unwrap_or_else(|| dirs::home_dir().unwrap_or_default())
-            .join(&filename);
-
-        match std::fs::write(&path, content) {
-            Ok(_) => {
-                self.copy_error = None;
-                tracing::info!("Exported {label} to {}", path.display());
-            }
-            Err(error) => {
-                self.copy_error = Some(format!("{label} export failed: {error}"));
-            }
-        }
-    }
 }

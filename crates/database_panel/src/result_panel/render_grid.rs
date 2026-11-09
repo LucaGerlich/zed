@@ -344,20 +344,6 @@ impl ResultPanel {
             .child(self.render_copy_as_menu(cx))
             .child(self.render_export_menu(cx))
             .child(
-                Button::new("save-csv", "Save CSV")
-                    .style(ButtonStyle::Subtle)
-                    .label_size(LabelSize::XSmall)
-                    .tooltip(Tooltip::text("Save CSV to ~/Downloads"))
-                    .on_click(cx.listener(|this, _, _window, cx| this.export_csv_to_file(cx))),
-            )
-            .child(
-                Button::new("save-json", "Save JSON")
-                    .style(ButtonStyle::Subtle)
-                    .label_size(LabelSize::XSmall)
-                    .tooltip(Tooltip::text("Save JSON to ~/Downloads"))
-                    .on_click(cx.listener(|this, _, _window, cx| this.export_json_to_file(cx))),
-            )
-            .child(
                 Button::new("export-update", "UPD")
                     .style(ButtonStyle::Subtle)
                     .label_size(LabelSize::XSmall)

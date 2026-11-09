@@ -377,16 +377,6 @@ impl DataGrid {
             .map(Some)
     }
 
-    /// Every visible row in `format`, ignoring the selection. Used by the file exports.
-    pub(crate) fn format_visible(
-        &self,
-        format: CopyFormat,
-        filter: &str,
-    ) -> anyhow::Result<String> {
-        let rows = self.visible_indices(filter);
-        self.format_indices(format, &rows, None, None)
-    }
-
     fn format_indices(
         &self,
         format: CopyFormat,
