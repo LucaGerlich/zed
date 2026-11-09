@@ -15,21 +15,27 @@ impl StorageManager {
             "SELECT id FROM connections WHERE host = ?1 AND port = ?2 AND database_name = ?3 AND username = ?4",
         )?;
 
-        let result = stmt.query_row(
+        let ids = stmt.query_map(
             params![
                 profile.host,
                 profile.port as i64,
                 profile.database,
                 profile.username
             ],
-            |row| row.get::<_, String>(0),
-        );
+            |row| row.get::<_, Value>(0),
+        )?;
 
-        match result {
-            Ok(id_text) => Ok(Some(parse_connection_id(&id_text)?)),
-            Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
-            Err(e) => Err(StorageError::Database(e)),
+        // Rows with a NULL or non-UUID id are reported by load_connections; they must not
+        // block saving a connection to the same target, so they are skipped here.
+        for id in ids {
+            let Value::Text(text) = id? else {
+                continue;
+            };
+            if let Ok(connection_id) = parse_connection_id(&text) {
+                return Ok(Some(connection_id));
+            }
         }
+        Ok(None)
     }
 
     /// Persists a connection profile, updating any existing entry with the same ID.
@@ -588,6 +594,32 @@ mod corrupt_row_tests {
 
         assert_eq!(loaded.profiles.len(), 1);
         assert!(!loaded.profiles[0].ssh.enabled);
+    }
+
+    #[test]
+    fn broken_id_rows_do_not_block_saving_the_same_target() {
+        let storage = StorageManager::in_memory().unwrap();
+        storage.save_connection(&sample_profile("null-id")).unwrap();
+        storage.save_connection(&sample_profile("text-id")).unwrap();
+        corrupt(&storage, "null-id", "id = NULL");
+        corrupt(&storage, "text-id", "id = 'not-a-uuid'");
+
+        let result = storage.find_duplicate(&sample_profile("new")).unwrap();
+
+        assert_eq!(result, None);
+    }
+
+    #[test]
+    fn find_duplicate_returns_valid_row_next_to_broken_one() {
+        let storage = StorageManager::in_memory().unwrap();
+        let valid = sample_profile("valid");
+        storage.save_connection(&sample_profile("broken")).unwrap();
+        storage.save_connection(&valid).unwrap();
+        corrupt(&storage, "broken", "id = NULL");
+
+        let result = storage.find_duplicate(&valid).unwrap();
+
+        assert_eq!(result, Some(valid.id));
     }
 
     #[test]
