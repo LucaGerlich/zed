@@ -19,6 +19,15 @@ pub struct ConnectionChoice {
     pub connected: bool,
 }
 
+/// The colour that marks a connection's environment in the status bar and the picker.
+pub fn environment_color(environment: Environment) -> Color {
+    match environment {
+        Environment::Production => Color::Error,
+        Environment::Staging => Color::Warning,
+        Environment::Local | Environment::Development => Color::Success,
+    }
+}
+
 /// Lists saved connections, connected ones first, and binds the editor to the
 /// one that is confirmed.
 pub struct ConnectionPickerDelegate {
@@ -120,26 +129,21 @@ impl PickerDelegate for ConnectionPickerDelegate {
 
     fn render_match(
         &self,
-        ix: usize,
+        row_index: usize,
         selected: bool,
         _window: &mut Window,
         cx: &mut Context<Picker<Self>>,
     ) -> Option<Self::ListItem> {
-        let &index = self.filtered.get(ix)?;
+        let &index = self.filtered.get(row_index)?;
         let choice = &self.choices[index];
         let detail = if choice.connected {
             format!("{} (connected)", choice.database)
         } else {
             choice.database.clone()
         };
-        let environment_color = match choice.environment {
-            Environment::Production => Color::Error,
-            Environment::Staging => Color::Warning,
-            _ => Color::Success,
-        };
 
         Some(
-            ui::ListItem::new(SharedString::from(format!("editor-connection-{ix}")))
+            ui::ListItem::new(SharedString::from(format!("editor-connection-{row_index}")))
                 .inset(true)
                 .spacing(ui::ListItemSpacing::Sparse)
                 .toggle_state(selected)
@@ -150,7 +154,7 @@ impl PickerDelegate for ConnectionPickerDelegate {
                         .child(
                             ui::Icon::new(ui::IconName::DatabaseZap)
                                 .size(ui::IconSize::Small)
-                                .color(environment_color),
+                                .color(environment_color(choice.environment)),
                         )
                         .child(ui::Label::new(choice.name.clone()).size(ui::LabelSize::Small))
                         .child(

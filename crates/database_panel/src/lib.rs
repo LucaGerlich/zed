@@ -24,7 +24,7 @@ use pgblade_core::connection::{ConnectionId, ConnectionProfile, Environment, Ssh
 use pgblade_core::driver::DatabaseSession;
 use pgblade_core::query::QueryClassification;
 use pgblade_core::result::ExecutionOutcome;
-use pgblade_core::safety::run_confirmation;
+use pgblade_core::safety::{ConfirmationRequest, run_confirmation};
 use result_panel::ResultPanelEvent;
 
 pub use connection_panel::ConnectionPanel;
@@ -971,19 +971,22 @@ fn execute_query_action(
     let Some(conn_panel) = workspace.panel::<ConnectionPanel>(cx) else {
         return;
     };
-    let connection_id = match editor_action_connection(&conn_panel, Some(&editor), window, cx) {
-        Ok(connection_id) => connection_id,
+    let target = match resolve_editor_target(
+        workspace,
+        Some(&editor),
+        move |workspace, window, cx| execute_query_action(workspace, mode, window, cx),
+        window,
+        cx,
+    ) {
+        Ok(target) => target,
         Err(message) => {
             show_result_message(workspace, &message, window, cx);
             return;
         }
     };
-    let Some(session) = conn_panel.read(cx).session(connection_id) else {
-        tracing::warn!("ExecuteQuery: the resolved connection is not open");
-        return;
-    };
-    let runtime = conn_panel.read(cx).runtime();
-    let environment = connection_environment(&conn_panel, connection_id, cx);
+    let session = target.session;
+    let runtime = target.runtime;
+    let environment = target.environment;
     let from_non_sql_buffer = !is_sql_editor(editor.read(cx), cx);
 
     workspace.open_panel::<ResultPanel>(window, cx);
@@ -1009,29 +1012,87 @@ fn execute_query_action(
     );
 }
 
-/// The connection an editor action runs on, decided by the editor's binding. Without an
-/// editor the navigator's connection is used. The error is shown to the user by the caller.
-fn editor_action_connection(
-    conn_panel: &Entity<ConnectionPanel>,
-    editor: Option<&Entity<Editor>>,
-    window: &mut Window,
-    cx: &mut Context<Workspace>,
-) -> Result<ConnectionId, String> {
-    let key = editor.and_then(|editor| editor_key(editor.read(cx), cx));
-    conn_panel.update(cx, |panel, cx| panel.connection_for_action(key, window, cx))
+/// What an action run from an editor executes against.
+struct EditorTarget {
+    session: Arc<dyn DatabaseSession>,
+    runtime: Arc<Runtime>,
+    environment: Environment,
 }
 
-/// The environment of a connection. Falls back to Production so that an unknown
-/// connection gets the strictest confirmation rules.
-fn connection_environment(
-    conn_panel: &Entity<ConnectionPanel>,
-    connection_id: ConnectionId,
+/// Resolves the connection an editor-originated action runs on: the editor's binding, or the
+/// navigator's connection when there is no editor. A saved binding is connected here, and
+/// `rerun` runs the action again once it is open. The error text is shown to the user.
+fn resolve_editor_target(
+    workspace: &mut Workspace,
+    editor: Option<&Entity<Editor>>,
+    rerun: impl FnOnce(&mut Workspace, &mut Window, &mut Context<Workspace>) + 'static,
+    window: &mut Window,
+    cx: &mut Context<Workspace>,
+) -> Result<EditorTarget, String> {
+    let Some(conn_panel) = workspace.panel::<ConnectionPanel>(cx) else {
+        return Err(connection_panel::NOT_CONNECTED_MESSAGE.to_string());
+    };
+    let key = editor.and_then(|editor| editor_key(editor.read(cx), cx));
+    let connection_id = conn_panel.update(cx, |panel, cx| {
+        panel.connection_for_action(key, Box::new(rerun), window, cx)
+    })?;
+    let panel = conn_panel.read(cx);
+    let Some(session) = panel.session(connection_id) else {
+        return Err("The bound connection is not open.".to_string());
+    };
+    Ok(EditorTarget {
+        session,
+        runtime: panel.runtime(),
+        environment: panel
+            .environment(connection_id)
+            .unwrap_or(Environment::Production),
+    })
+}
+
+/// The connection an editor's schema context comes from. It only reads: nothing is connected
+/// or bound, so these callers never start a connect.
+fn editor_context_connection(
+    workspace: &Workspace,
+    editor: Option<&Entity<Editor>>,
     cx: &App,
-) -> Environment {
-    conn_panel
-        .read(cx)
-        .environment(connection_id)
-        .unwrap_or(Environment::Production)
+) -> Option<(Entity<ConnectionPanel>, ConnectionId)> {
+    let conn_panel = workspace.panel::<ConnectionPanel>(cx)?;
+    let key = editor.and_then(|editor| editor_key(editor.read(cx), cx));
+    let connection_id = conn_panel.read(cx).connection_for_context(key)?;
+    Some((conn_panel, connection_id))
+}
+
+/// Runs a metadata query on the connection the editor is bound to.
+fn run_metadata_for_editor(
+    workspace: &mut Workspace,
+    editor: &Entity<Editor>,
+    sql: &str,
+    rerun: impl FnOnce(&mut Workspace, &mut Window, &mut Context<Workspace>) + 'static,
+    window: &mut Window,
+    cx: &mut Context<Workspace>,
+) {
+    match resolve_editor_target(workspace, Some(editor), rerun, window, cx) {
+        Ok(target) => run_metadata_on(workspace, target.session, target.runtime, sql, window, cx),
+        Err(message) => show_result_message(workspace, &message, window, cx),
+    }
+}
+
+/// Opens the result panel and runs a metadata query on the given session.
+fn run_metadata_on(
+    workspace: &mut Workspace,
+    session: Arc<dyn DatabaseSession>,
+    runtime: Arc<Runtime>,
+    sql: &str,
+    window: &mut Window,
+    cx: &mut Context<Workspace>,
+) {
+    workspace.open_panel::<ResultPanel>(window, cx);
+    let Some(result_panel) = workspace.panel::<ResultPanel>(cx) else {
+        return;
+    };
+    result_panel.update(cx, |panel, cx| {
+        panel.run_metadata_query(sql.to_string(), None, session, runtime, cx);
+    });
 }
 
 /// Runs `on_confirmed` right away when the statements need no confirmation. Otherwise
@@ -1044,7 +1105,23 @@ pub(crate) fn run_with_confirmation<T: 'static>(
     cx: &mut Context<T>,
     on_confirmed: impl FnOnce(&mut App) + 'static,
 ) {
-    let Some(request) = run_confirmation(statements, environment, from_non_sql_buffer) else {
+    confirm_request(
+        run_confirmation(statements, environment, from_non_sql_buffer),
+        window,
+        cx,
+        on_confirmed,
+    );
+}
+
+/// Runs `on_confirmed` right away when `request` is None. Otherwise shows the prompt and runs
+/// `on_confirmed` only if the user picks "Execute".
+fn confirm_request<T: 'static>(
+    request: Option<ConfirmationRequest>,
+    window: &mut Window,
+    cx: &mut Context<T>,
+    on_confirmed: impl FnOnce(&mut App) + 'static,
+) {
+    let Some(request) = request else {
         on_confirmed(cx);
         return;
     };
@@ -1127,22 +1204,17 @@ fn explain_analyze_action(
     let explain_sql = format!("EXPLAIN (ANALYZE, COSTS, BUFFERS, FORMAT JSON) {sql}");
 
     // Get session from ConnectionPanel
-    let Some(conn_panel) = workspace.panel::<ConnectionPanel>(cx) else {
-        return;
-    };
-    let connection_id = match editor_action_connection(&conn_panel, Some(&editor), window, cx) {
-        Ok(connection_id) => connection_id,
-        Err(message) => {
-            show_result_message(workspace, &message, window, cx);
-            return;
-        }
-    };
-    let Some(session) = conn_panel.read(cx).session(connection_id) else {
-        tracing::warn!("ExplainAnalyze: the resolved connection is not open");
-        return;
-    };
-    let runtime = conn_panel.read(cx).runtime();
-    let environment = connection_environment(&conn_panel, connection_id, cx);
+    let target =
+        match resolve_editor_target(workspace, Some(&editor), explain_analyze_action, window, cx) {
+            Ok(target) => target,
+            Err(message) => {
+                show_result_message(workspace, &message, window, cx);
+                return;
+            }
+        };
+    let session = target.session;
+    let runtime = target.runtime;
+    let environment = target.environment;
 
     // Open and update the result panel with explain view
     workspace.open_panel::<ResultPanel>(window, cx);
@@ -1280,16 +1352,7 @@ fn execute_system_query(
         return;
     };
     let runtime = conn_panel.read(cx).runtime();
-
-    workspace.open_panel::<ResultPanel>(window, cx);
-
-    let Some(result_panel) = workspace.panel::<ResultPanel>(cx) else {
-        return;
-    };
-
-    result_panel.update(cx, |panel, cx| {
-        panel.run_metadata_query(sql.to_string(), None, session, runtime, cx);
-    });
+    run_metadata_on(workspace, session, runtime, sql, window, cx);
 }
 
 /// Search database objects (tables, columns, functions) matching the selected text.
@@ -1331,7 +1394,7 @@ fn search_objects_action(
          LIMIT 50"
     );
 
-    execute_system_query(workspace, &sql, window, cx);
+    run_metadata_for_editor(workspace, &editor, &sql, search_objects_action, window, cx);
 }
 
 /// Terminate a PostgreSQL backend by PID. Reads the PID from the active editor selection.
@@ -1350,15 +1413,44 @@ fn kill_backend_action(
         tracing::warn!("KillBackend: no text selected");
         return;
     };
-    let pid = selected.trim();
+    let pid = selected.trim().to_string();
 
     if pid.parse::<i32>().is_err() {
         tracing::warn!("KillBackend: selected text is not a valid PID: {pid}");
         return;
     }
 
+    let target =
+        match resolve_editor_target(workspace, Some(&editor), kill_backend_action, window, cx) {
+            Ok(target) => target,
+            Err(message) => {
+                show_result_message(workspace, &message, window, cx);
+                return;
+            }
+        };
+
     let sql = format!("SELECT pg_terminate_backend({pid})");
-    execute_system_query(workspace, &sql, window, cx);
+    // Terminating a backend is always confirmed. The environment only adds its risk text.
+    let reason = match run_confirmation(std::slice::from_ref(&sql), target.environment, false) {
+        Some(request) => format!("Terminate backend {pid}: {}", request.reason),
+        None => format!("Terminate backend {pid}"),
+    };
+    let request = ConfirmationRequest {
+        reason,
+        statements: vec![sql.clone()],
+    };
+
+    workspace.open_panel::<ResultPanel>(window, cx);
+    let Some(result_panel) = workspace.panel::<ResultPanel>(cx) else {
+        return;
+    };
+    let session = target.session;
+    let runtime = target.runtime;
+    confirm_request(Some(request), window, cx, move |app| {
+        result_panel.update(app, |panel, cx| {
+            panel.run_metadata_query(sql, None, session, runtime, cx);
+        });
+    });
 }
 
 /// Show database-level statistics (size, connections, collation).
@@ -1620,20 +1712,20 @@ fn sql_complete_action(
     window: &mut Window,
     cx: &mut Context<Workspace>,
 ) {
-    let Some(conn_panel) = workspace.panel::<ConnectionPanel>(cx) else {
-        return;
-    };
     let active_editor = workspace
         .active_item(cx)
         .and_then(|item| item.act_as::<Editor>(cx));
-    let connection_id =
-        match editor_action_connection(&conn_panel, active_editor.as_ref(), window, cx) {
-            Ok(connection_id) => connection_id,
-            Err(message) => {
-                show_result_message(workspace, &message, window, cx);
-                return;
-            }
-        };
+    let Some((conn_panel, connection_id)) =
+        editor_context_connection(workspace, active_editor.as_ref(), cx)
+    else {
+        show_result_message(
+            workspace,
+            connection_panel::NOT_CONNECTED_MESSAGE,
+            window,
+            cx,
+        );
+        return;
+    };
     let Some(schema_tree) = conn_panel.read(cx).schema_tree(connection_id) else {
         tracing::warn!("SqlComplete: no schema tree available (schema not loaded)");
         return;
@@ -1860,7 +1952,7 @@ fn view_definition_action(
          UNION ALL \
          SELECT definition FROM pg_matviews WHERE schemaname = {schema} AND matviewname = {view}"
     );
-    execute_system_query(workspace, &sql, window, cx);
+    run_metadata_for_editor(workspace, &editor, &sql, view_definition_action, window, cx);
 }
 
 /// Show column-level statistics from pg_stats for a table.
@@ -1901,7 +1993,7 @@ fn column_stats_action(
         WHERE schemaname = {schema} AND tablename = {table} \
         ORDER BY attname"
     );
-    execute_system_query(workspace, &sql, window, cx);
+    run_metadata_for_editor(workspace, &editor, &sql, column_stats_action, window, cx);
 }
 
 /// Show the progress of any currently running VACUUM operations.
@@ -2044,7 +2136,14 @@ fn view_dependencies_action(
         ) \
         ORDER BY dependent_object"
     );
-    execute_system_query(workspace, &sql, window, cx);
+    run_metadata_for_editor(
+        workspace,
+        &editor,
+        &sql,
+        view_dependencies_action,
+        window,
+        cx,
+    );
 }
 
 /// Show database connection statistics grouped by database.
@@ -2676,7 +2775,7 @@ fn table_structure_action(
         WHERE c.table_schema = {schema} AND c.table_name = {table} \
         ORDER BY c.ordinal_position"
     );
-    execute_system_query(workspace, &sql, window, cx);
+    run_metadata_for_editor(workspace, &editor, &sql, table_structure_action, window, cx);
 }
 
 /// Generate ALTER TABLE templates for the selected table name.
@@ -2981,26 +3080,25 @@ fn import_csv_execute_action(
         }
     };
 
-    let Some(conn_panel) = workspace.panel::<ConnectionPanel>(cx) else {
-        return;
-    };
     let active_editor = workspace
         .active_item(cx)
         .and_then(|item| item.act_as::<Editor>(cx));
-    let connection_id =
-        match editor_action_connection(&conn_panel, active_editor.as_ref(), window, cx) {
-            Ok(connection_id) => connection_id,
-            Err(message) => {
-                show_result_message(workspace, &message, window, cx);
-                return;
-            }
-        };
-    let Some(session) = conn_panel.read(cx).session(connection_id) else {
-        tracing::warn!("ImportCsvExecute: the resolved connection is not open");
-        return;
+    let target = match resolve_editor_target(
+        workspace,
+        active_editor.as_ref(),
+        import_csv_execute_action,
+        window,
+        cx,
+    ) {
+        Ok(target) => target,
+        Err(message) => {
+            show_result_message(workspace, &message, window, cx);
+            return;
+        }
     };
-    let runtime = conn_panel.read(cx).runtime();
-    let environment = connection_environment(&conn_panel, connection_id, cx);
+    let session = target.session;
+    let runtime = target.runtime;
+    let environment = target.environment;
 
     workspace.open_panel::<ResultPanel>(window, cx);
     let Some(result_panel) = workspace.panel::<ResultPanel>(cx) else {
@@ -3020,20 +3118,20 @@ fn snippet_select_join_action(
     window: &mut Window,
     cx: &mut Context<Workspace>,
 ) {
-    let Some(conn_panel) = workspace.panel::<ConnectionPanel>(cx) else {
-        return;
-    };
     let active_editor = workspace
         .active_item(cx)
         .and_then(|item| item.act_as::<Editor>(cx));
-    let connection_id =
-        match editor_action_connection(&conn_panel, active_editor.as_ref(), window, cx) {
-            Ok(connection_id) => connection_id,
-            Err(message) => {
-                insert_into_editor(workspace, &format!("-- {message}"), window, cx);
-                return;
-            }
-        };
+    let Some((conn_panel, connection_id)) =
+        editor_context_connection(workspace, active_editor.as_ref(), cx)
+    else {
+        insert_into_editor(
+            workspace,
+            &format!("-- {}", connection_panel::NOT_CONNECTED_MESSAGE),
+            window,
+            cx,
+        );
+        return;
+    };
     let Some(schema_tree) = conn_panel.read(cx).schema_tree(connection_id) else {
         insert_into_editor(
             workspace,
@@ -3475,7 +3573,7 @@ fn set_timeout_action(workspace: &mut Workspace, window: &mut Window, cx: &mut C
     let Some(selected) = get_sql_from_editor(&editor, cx) else {
         // Default to 30 seconds if nothing is selected
         let sql = "SET statement_timeout = '30s'";
-        execute_system_query(workspace, sql, window, cx);
+        run_metadata_for_editor(workspace, &editor, sql, set_timeout_action, window, cx);
         return;
     };
     let Some(timeout) = statement_timeout_value(selected.trim()) else {
@@ -3489,7 +3587,7 @@ fn set_timeout_action(workspace: &mut Workspace, window: &mut Window, cx: &mut C
     };
 
     let sql = format!("SET statement_timeout = '{timeout}'");
-    execute_system_query(workspace, &sql, window, cx);
+    run_metadata_for_editor(workspace, &editor, &sql, set_timeout_action, window, cx);
 }
 
 /// A plain number means seconds. Only digits and a PostgreSQL time unit are accepted, because
@@ -3716,22 +3814,17 @@ fn compare_explain_action(
         return;
     }
 
-    let Some(conn_panel) = workspace.panel::<ConnectionPanel>(cx) else {
-        return;
-    };
-    let connection_id = match editor_action_connection(&conn_panel, Some(&editor), window, cx) {
-        Ok(connection_id) => connection_id,
-        Err(message) => {
-            show_result_message(workspace, &message, window, cx);
-            return;
-        }
-    };
-    let Some(session) = conn_panel.read(cx).session(connection_id) else {
-        tracing::warn!("CompareExplain: the resolved connection is not open");
-        return;
-    };
-    let runtime = conn_panel.read(cx).runtime();
-    let environment = connection_environment(&conn_panel, connection_id, cx);
+    let target =
+        match resolve_editor_target(workspace, Some(&editor), compare_explain_action, window, cx) {
+            Ok(target) => target,
+            Err(message) => {
+                show_result_message(workspace, &message, window, cx);
+                return;
+            }
+        };
+    let session = target.session;
+    let runtime = target.runtime;
+    let environment = target.environment;
     let from_non_sql_buffer = !is_sql_editor(editor.read(cx), cx);
 
     let explain1 = format!(
@@ -3851,16 +3944,7 @@ fn explain_query_ai_action(
         format!("Please explain and optimize this PostgreSQL query:\n\n```sql\n{sql}\n```\n\n");
 
     // Add schema context if available
-    let schema_connection =
-        workspace.panel::<ConnectionPanel>(cx).and_then(
-            |conn_panel| match editor_action_connection(&conn_panel, Some(&editor), window, cx) {
-                Ok(connection_id) => Some((conn_panel, connection_id)),
-                Err(reason) => {
-                    tracing::info!("ExplainQueryAi: schema context skipped: {reason}");
-                    None
-                }
-            },
-        );
+    let schema_connection = editor_context_connection(workspace, Some(&editor), cx);
     if let Some((conn_panel, connection_id)) = schema_connection
         && let Some(schema_tree) = conn_panel.read(cx).schema_tree(connection_id)
     {
@@ -4086,21 +4170,21 @@ fn analyze_query_performance_action(
         }
     };
 
-    let Some(conn_panel) = workspace.panel::<ConnectionPanel>(cx) else {
-        return;
-    };
-    let connection_id = match editor_action_connection(&conn_panel, Some(&editor), window, cx) {
-        Ok(connection_id) => connection_id,
+    let target = match resolve_editor_target(
+        workspace,
+        Some(&editor),
+        analyze_query_performance_action,
+        window,
+        cx,
+    ) {
+        Ok(target) => target,
         Err(message) => {
             show_result_message(workspace, &message, window, cx);
             return;
         }
     };
-    let Some(session) = conn_panel.read(cx).session(connection_id) else {
-        tracing::warn!("AnalyzePerformance: the resolved connection is not open");
-        return;
-    };
-    let runtime = conn_panel.read(cx).runtime();
+    let session = target.session;
+    let runtime = target.runtime;
 
     workspace.open_panel::<ResultPanel>(window, cx);
     let Some(result_panel) = workspace.panel::<ResultPanel>(cx) else {
@@ -4235,18 +4319,19 @@ fn generate_data_profile_action(
     };
 
     // Try to get columns from schema
-    let columns = workspace.panel::<ConnectionPanel>(cx).and_then(|cp| {
-        let panel = cp.read(cx);
-        let tree = panel.active_schema_tree()?;
-        for schema in &tree.schemas {
-            for t in schema.tables.iter().chain(schema.views.iter()) {
-                if t.info.name == table || t.info.qualified_name() == table {
-                    return Some(t.columns.clone());
+    let columns =
+        editor_context_connection(workspace, Some(&editor), cx).and_then(|(cp, connection_id)| {
+            let panel = cp.read(cx);
+            let tree = panel.schema_tree(connection_id)?;
+            for schema in &tree.schemas {
+                for t in schema.tables.iter().chain(schema.views.iter()) {
+                    if t.info.name == table || t.info.qualified_name() == table {
+                        return Some(t.columns.clone());
+                    }
                 }
             }
-        }
-        None
-    });
+            None
+        });
 
     let mut sql = format!("-- Data Profile for {table_sql}\n\n");
     sql.push_str(&format!(
@@ -4403,7 +4488,14 @@ fn role_permissions_action(
         GROUP BY table_schema, table_name \
         ORDER BY table_schema, table_name"
     );
-    execute_system_query(workspace, &sql, window, cx);
+    run_metadata_for_editor(
+        workspace,
+        &editor,
+        &sql,
+        role_permissions_action,
+        window,
+        cx,
+    );
 }
 
 /// Insert a CREATE DATABASE template into the active editor.

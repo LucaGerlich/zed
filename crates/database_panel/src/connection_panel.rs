@@ -30,7 +30,10 @@ use crate::ResultPanel;
 use crate::SqlCompletionProvider;
 use crate::connection_picker::ConnectionChoice;
 use crate::connection_registry::ConnectionRegistry;
-use crate::editor_binding::{ActionConnection, EditorKey, resolve_editor_connection};
+use crate::editor_binding::{
+    ActionConnection, ActionTarget, EditorKey, action_target, completion_target,
+    resolve_editor_connection,
+};
 use crate::navigator_key::{Category, NodeKey, Section};
 
 /// A complete string literal for `value`, valid under either setting of
@@ -368,8 +371,19 @@ pub fn register(workspace: &mut Workspace) {
     });
 }
 
-const NOT_CONNECTED_MESSAGE: &str =
+pub(crate) const NOT_CONNECTED_MESSAGE: &str =
     "No connection for this editor. Connect one in the navigator, then pick it in the status bar.";
+
+/// Runs an editor action once the connection it waits for has opened.
+pub(crate) type RerunAction = Box<dyn FnOnce(&mut Workspace, &mut Window, &mut Context<Workspace>)>;
+
+/// An editor action that waits for its closed connection. It runs only if the same editor is
+/// still active when the connection opens.
+struct PendingAction {
+    window: AnyWindowHandle,
+    editor: EditorKey,
+    rerun: RerunAction,
+}
 
 /// One open connection, keyed by its profile id in `ConnectionPanel::connections`.
 struct ActiveConnection {
@@ -430,6 +444,8 @@ pub struct ConnectionPanel {
     editor_bindings: HashMap<EditorKey, ConnectionId>,
     // The editor the workspace is showing, if any
     active_editor: Option<EditorKey>,
+    // Actions waiting for a closed connection; a key here means that connect is in flight
+    pending_actions: HashMap<ConnectionId, PendingAction>,
 }
 
 impl ConnectionPanel {
@@ -534,6 +550,7 @@ impl ConnectionPanel {
             user_written_connection_ids: HashSet::new(),
             editor_bindings: HashMap::new(),
             active_editor: None,
+            pending_actions: HashMap::new(),
         };
         panel.reload_saved_connections(cx);
         panel.load_editor_bindings(cx);
@@ -898,10 +915,17 @@ impl ConnectionPanel {
         match stored {
             Ok(Some((_, password_bytes))) => match String::from_utf8(password_bytes) {
                 Ok(password) if !password.is_empty() => self.connect(profile, password, cx),
-                _ => self.prompt_for_password(&profile, window, cx),
+                _ => {
+                    self.pending_actions.remove(&profile.id);
+                    self.prompt_for_password(&profile, window, cx);
+                }
             },
-            Ok(None) => self.prompt_for_password(&profile, window, cx),
+            Ok(None) => {
+                self.pending_actions.remove(&profile.id);
+                self.prompt_for_password(&profile, window, cx);
+            }
             Err(error) => {
+                self.pending_actions.remove(&profile.id);
                 tracing::error!("failed to read connection password: {error}");
                 self.error_message = Some(format!(
                     "Could not read the password from the keychain: {error}"
@@ -1011,6 +1035,7 @@ impl ConnectionPanel {
                     Err(error) => {
                         tracing::error!("SSH tunnel failed: {error}");
                         this.update(cx, |panel, cx| {
+                            panel.pending_actions.remove(&connection_id);
                             panel.error_message = Some(format!("SSH tunnel failed: {error}"));
                             cx.notify();
                         })
@@ -1029,36 +1054,43 @@ impl ConnectionPanel {
             match result {
                 Ok(Ok(session)) => {
                     let session: Arc<dyn DatabaseSession> = Arc::from(session);
-                    this.update(cx, |panel, cx| {
-                        // Replacing an entry drops its old session, tunnel and tasks.
-                        panel.connections.insert(
-                            connection_id,
-                            ActiveConnection {
-                                profile: connect_profile,
-                                session,
-                                _ssh_tunnel: tunnel,
-                                schema_tree: None,
-                                connected_at: std::time::Instant::now(),
-                                health_check_task: None,
-                                schema_task: None,
-                                schema_error: None,
-                            },
-                        );
-                        tracing::info!("database connection established");
-                        panel.sync_completion_items();
-                        panel
-                            .expanded_nodes
-                            .insert(NodeKey::Connection(connection_id));
-                        cx.emit(PanelEvent::Activate);
-                        cx.notify();
-                        panel.fetch_schema(connection_id, cx);
-                        panel.start_health_check(connection_id, cx);
-                    })
-                    .ok();
+                    let pending = this
+                        .update(cx, |panel, cx| {
+                            // Replacing an entry drops its old session, tunnel and tasks.
+                            panel.connections.insert(
+                                connection_id,
+                                ActiveConnection {
+                                    profile: connect_profile,
+                                    session,
+                                    _ssh_tunnel: tunnel,
+                                    schema_tree: None,
+                                    connected_at: std::time::Instant::now(),
+                                    health_check_task: None,
+                                    schema_task: None,
+                                    schema_error: None,
+                                },
+                            );
+                            tracing::info!("database connection established");
+                            panel.sync_completion_items();
+                            panel
+                                .expanded_nodes
+                                .insert(NodeKey::Connection(connection_id));
+                            cx.emit(PanelEvent::Activate);
+                            cx.notify();
+                            panel.fetch_schema(connection_id, cx);
+                            panel.start_health_check(connection_id, cx);
+                            panel.pending_actions.remove(&connection_id)
+                        })
+                        .ok()
+                        .flatten();
+                    if let Some(pending) = pending {
+                        Self::run_pending_action(this.clone(), pending, cx);
+                    }
                 }
                 Ok(Err(e)) => {
                     tracing::error!("connection failed: {e}");
                     this.update(cx, |panel, cx| {
+                        panel.pending_actions.remove(&connection_id);
                         panel.error_message = Some(format!("Connection failed: {e}"));
                         cx.notify();
                     })
@@ -1067,6 +1099,7 @@ impl ConnectionPanel {
                 Err(e) => {
                     tracing::error!("runtime error: {e}");
                     this.update(cx, |panel, cx| {
+                        panel.pending_actions.remove(&connection_id);
                         panel.error_message = Some(format!("Runtime error: {e}"));
                         cx.notify();
                     })
@@ -1192,12 +1225,15 @@ impl ConnectionPanel {
     /// The connection completions come from: the active editor's resolved connection,
     /// or the navigator's when no editor is active.
     fn completion_connection(&self) -> Option<ConnectionId> {
-        match &self.active_editor {
+        self.connection_for_context(self.active_editor.clone())
+    }
+
+    /// Read-only lookup of the connection whose schema an editor's completions and context
+    /// use. It never connects and never changes a binding.
+    pub fn connection_for_context(&self, editor: Option<EditorKey>) -> Option<ConnectionId> {
+        match editor {
             None => self.connections.active_id(),
-            Some(key) => match self.resolve_for_editor(key) {
-                ActionConnection::Open(connection_id) => Some(connection_id),
-                ActionConnection::Closed(_) | ActionConnection::Unresolved => None,
-            },
+            Some(key) => completion_target(self.resolve_for_editor(&key)),
         }
     }
 
@@ -1207,9 +1243,15 @@ impl ConnectionPanel {
             .iter()
             .map(|profile| profile.id)
             .collect();
+        let unreadable: Vec<ConnectionId> = self
+            .unreadable_connections
+            .iter()
+            .filter_map(|row| row.id)
+            .collect();
         resolve_editor_connection(
             self.editor_bindings.get(key).copied(),
             &saved,
+            &unreadable,
             &self.connections.connected_ids(),
             self.connections.active_id(),
         )
@@ -1242,15 +1284,41 @@ impl ConnectionPanel {
             }
         }
         if let EditorKey::File(path) = &key {
-            let path = path.to_string_lossy();
-            let stored = match connection_id {
-                Some(id) => self.storage.save_editor_binding(&path, &id),
-                None => self.storage.delete_editor_binding(&path),
-            };
-            if let Err(error) = stored {
-                self.report_error(format!("Could not save the editor binding: {error}"), cx);
+            match path.to_str() {
+                Some(path_text) => {
+                    let stored = match connection_id {
+                        Some(id) => self.storage.save_editor_binding(path_text, &id),
+                        None => self.storage.delete_editor_binding(path_text),
+                    };
+                    if let Err(error) = stored {
+                        self.report_error(
+                            format!("Could not save the editor binding: {error}"),
+                            cx,
+                        );
+                    }
+                }
+                None => tracing::warn!(
+                    "editor binding for a non-UTF-8 path is kept for this session only: {}",
+                    path.display()
+                ),
             }
         }
+        self.sync_completion_items();
+        cx.notify();
+    }
+
+    /// Moves the binding of the active editor to its new key, after save-as or a rename.
+    pub fn rekey_active_editor(&mut self, new_key: EditorKey, cx: &mut Context<Self>) {
+        if self.active_editor.as_ref() == Some(&new_key) {
+            return;
+        }
+        if let Some(old_key) = self.active_editor.clone()
+            && let Some(connection_id) = self.bound_connection(&old_key)
+        {
+            self.bind_editor(old_key, None, cx);
+            self.bind_editor(new_key.clone(), Some(connection_id), cx);
+        }
+        self.active_editor = Some(new_key);
         self.sync_completion_items();
         cx.notify();
     }
@@ -1307,6 +1375,7 @@ impl ConnectionPanel {
     pub fn connection_for_action(
         &mut self,
         editor: Option<EditorKey>,
+        rerun: RerunAction,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Result<ConnectionId, String> {
@@ -1316,24 +1385,41 @@ impl ConnectionPanel {
                 .active_id()
                 .ok_or_else(|| NOT_CONNECTED_MESSAGE.to_string());
         };
-        match self.resolve_for_editor(&key) {
-            ActionConnection::Open(connection_id) => {
+        match action_target(self.resolve_for_editor(&key)) {
+            ActionTarget::Run(connection_id) => {
                 if self.bound_connection(&key) != Some(connection_id) {
                     self.bind_editor(key, Some(connection_id), cx);
                 }
                 Ok(connection_id)
             }
-            ActionConnection::Closed(connection_id) => {
-                let name = self
-                    .choice_for(connection_id)
-                    .map(|choice| choice.name)
-                    .unwrap_or_default();
-                self.connect_saved_by_id(connection_id, window, cx);
+            ActionTarget::Connect(connection_id) => {
+                let name = self.connection_name(connection_id);
+                if self.pending_actions.contains_key(&connection_id) {
+                    return Err(format!(
+                        "Connecting to {name} is already in progress. The action runs once it is connected."
+                    ));
+                }
+                self.pending_actions.insert(
+                    connection_id,
+                    PendingAction {
+                        window: window.window_handle(),
+                        editor: key,
+                        rerun,
+                    },
+                );
+                if !self.connect_saved_by_id(connection_id, window, cx) {
+                    self.pending_actions.remove(&connection_id);
+                    return Err(NOT_CONNECTED_MESSAGE.to_string());
+                }
                 Err(format!(
-                    "Connecting to {name}. Run the action again once it is connected."
+                    "Connecting to {name}. The action runs once it is connected."
                 ))
             }
-            ActionConnection::Unresolved => {
+            ActionTarget::Unreadable(connection_id) => Err(format!(
+                "Bound connection '{}' cannot be loaded. Fix or delete it in the navigator.",
+                self.connection_name(connection_id)
+            )),
+            ActionTarget::NoConnection => {
                 if self.bound_connection(&key).is_some() {
                     self.bind_editor(key, None, cx);
                 }
@@ -1342,22 +1428,80 @@ impl ConnectionPanel {
         }
     }
 
+    /// The display name of a saved or unreadable connection row.
+    fn connection_name(&self, connection_id: ConnectionId) -> String {
+        self.saved_connections
+            .iter()
+            .find(|profile| profile.id == connection_id)
+            .map(|profile| profile.name.clone())
+            .or_else(|| {
+                self.unreadable_connections
+                    .iter()
+                    .find(|row| row.id == Some(connection_id))
+                    .map(|row| row.name.clone())
+            })
+            .unwrap_or_else(|| "unknown connection".to_string())
+    }
+
     fn bound_connection(&self, key: &EditorKey) -> Option<ConnectionId> {
         self.editor_bindings.get(key).copied()
     }
 
+    /// Starts connecting a saved profile. Returns false when no such profile is saved.
     fn connect_saved_by_id(
         &mut self,
         connection_id: ConnectionId,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) {
-        if let Some(index) = self
+    ) -> bool {
+        match self
             .saved_connections
             .iter()
             .position(|profile| profile.id == connection_id)
         {
-            self.connect_saved(index, window, cx);
+            Some(index) => {
+                self.connect_saved(index, window, cx);
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Runs an action that waited for its connection, if its editor is still the active one.
+    fn run_pending_action(panel: WeakEntity<Self>, pending: PendingAction, cx: &mut AsyncApp) {
+        let PendingAction {
+            window,
+            editor,
+            rerun,
+        } = pending;
+        let Ok((still_active, workspace)) = panel.read_with(cx, |panel, _| {
+            (
+                panel.active_editor.as_ref() == Some(&editor),
+                panel.workspace.clone(),
+            )
+        }) else {
+            return;
+        };
+        if !still_active {
+            if let Err(error) = panel.update(cx, |panel, cx| {
+                panel.report_error(
+                    "The editor changed while its connection was opening, so the action did not run. Run it again."
+                        .to_string(),
+                    cx,
+                );
+            }) {
+                tracing::error!("could not report a skipped action: {error}");
+            }
+            return;
+        }
+        let result = window.update(cx, |_, window, cx| {
+            workspace.update(cx, |workspace, cx| rerun(workspace, window, cx))
+        });
+        match result {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) | Err(error) => {
+                tracing::error!("could not run the action after connecting: {error}");
+            }
         }
     }
 
