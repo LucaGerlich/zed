@@ -1464,3 +1464,54 @@ fn schema_tree_has_partitions_views_functions_and_sequences() {
             .any(|function| function.name == "touch_updated_at")
     );
 }
+
+#[test]
+fn schema_tree_has_columns_for_materialized_views() {
+    let runtime = test_runtime();
+    if !require_test_db(&runtime) {
+        return;
+    }
+    let session = connect_with(&runtime, &test_profile());
+
+    let tree = runtime
+        .block_on(async { session.load_schema_tree().await })
+        .expect("schema tree should load");
+
+    let daily_revenue = find_table(&tree, "sales", "daily_revenue");
+    assert!(!daily_revenue.columns.is_empty(), "matview has no columns");
+}
+
+#[test]
+fn schema_tree_leaves_out_other_sessions_temporary_objects() {
+    let runtime = test_runtime();
+    if !require_test_db(&runtime) {
+        return;
+    }
+    let owner = connect_with(&runtime, &test_profile());
+    let observer = connect_with(&runtime, &test_profile());
+    runtime.block_on(async {
+        owner
+            .execute("CREATE TEMP TABLE pgblade_temp_probe (id int)")
+            .await
+            .expect("temp table should be created");
+    });
+
+    let tree = runtime
+        .block_on(async { observer.load_schema_tree().await })
+        .expect("schema tree should load");
+
+    assert!(
+        tree.schemas
+            .iter()
+            .all(|entry| !entry.info.name.starts_with("pg_temp")
+                && !entry.info.name.starts_with("pg_toast_temp")),
+        "temporary schema leaked into the tree"
+    );
+    assert!(tree.schemas.iter().all(|entry| {
+        entry
+            .tables
+            .iter()
+            .all(|table| table.info.name != "pgblade_temp_probe")
+    }));
+    drop(owner);
+}

@@ -15,11 +15,29 @@ use crate::error_map::map_query_error;
 /// many schemas, tables or columns the database holds.
 pub const SCHEMA_TREE_QUERY_COUNT: usize = 9;
 
-const SCHEMAS_SQL: &str = "SELECT schema_name::text, \
+/// Excludes system schemas and every session's temporary schemas. `_` is
+/// escaped because LIKE would otherwise match any character.
+macro_rules! user_schema_filter {
+    ($column:literal) => {
+        concat!(
+            $column,
+            " NOT IN ('pg_catalog', 'information_schema', 'pg_toast') AND ",
+            $column,
+            " NOT LIKE 'pg\\_temp\\_%' AND ",
+            $column,
+            " NOT LIKE 'pg\\_toast\\_temp\\_%'"
+        )
+    };
+}
+
+const SCHEMAS_SQL: &str = concat!(
+    "SELECT schema_name::text, \
             CASE WHEN schema_name = current_schema() THEN true ELSE false END as is_default \
      FROM information_schema.schemata \
-     WHERE schema_name NOT IN ('pg_catalog', 'information_schema', 'pg_toast') \
-     ORDER BY schema_name";
+     WHERE ",
+    user_schema_filter!("schema_name::text"),
+    " ORDER BY schema_name"
+);
 
 pub async fn fetch_schemas(client: &Client) -> Result<Vec<SchemaInfo>, QueryError> {
     let rows = client
@@ -45,14 +63,16 @@ fn table_kind(relkind: &str) -> TableKind {
     }
 }
 
-fn constraint_kind(contype: &str) -> ConstraintKind {
+/// `None` for catalog rows that are not table constraints. PostgreSQL 18 stores
+/// NOT NULL as a constraint (`n`), which the navigator shows as column metadata.
+fn constraint_kind(contype: &str) -> Option<ConstraintKind> {
     match contype {
-        "p" => ConstraintKind::PrimaryKey,
-        "f" => ConstraintKind::ForeignKey,
-        "u" => ConstraintKind::Unique,
-        "c" => ConstraintKind::Check,
-        "x" => ConstraintKind::Exclusion,
-        _ => ConstraintKind::Check,
+        "p" => Some(ConstraintKind::PrimaryKey),
+        "f" => Some(ConstraintKind::ForeignKey),
+        "u" => Some(ConstraintKind::Unique),
+        "c" => Some(ConstraintKind::Check),
+        "x" => Some(ConstraintKind::Exclusion),
+        _ => None,
     }
 }
 
@@ -167,15 +187,13 @@ pub async fn fetch_constraints(
 
     Ok(rows
         .iter()
-        .map(|row| {
+        .filter_map(|row| {
             let contype: String = row.get(1);
-            let kind = constraint_kind(&contype);
-            let columns: Vec<String> = row.get(2);
-            ConstraintInfo {
+            Some(ConstraintInfo {
                 name: row.get(0),
-                kind,
-                columns,
-            }
+                kind: constraint_kind(&contype)?,
+                columns: row.get(2),
+            })
         })
         .collect())
 }
@@ -327,46 +345,56 @@ pub async fn fetch_sequences(
 
 type RelationKey = (String, String);
 
-const RELATIONS_SQL: &str = "SELECT n.nspname::text, c.relname::text, c.relkind::text, c.reltuples::bigint \
+const RELATIONS_SQL: &str = concat!(
+    "SELECT n.nspname::text, c.relname::text, c.relkind::text, c.reltuples::bigint \
      FROM pg_class c \
      JOIN pg_namespace n ON n.oid = c.relnamespace \
-     WHERE n.nspname NOT IN ('pg_catalog', 'information_schema', 'pg_toast') \
-         AND c.relkind IN ('r', 'v', 'm', 'p') \
-     ORDER BY n.nspname, c.relkind, c.relname";
+     WHERE ",
+    user_schema_filter!("n.nspname::text"),
+    " AND c.relkind IN ('r', 'v', 'm', 'p') \
+     ORDER BY n.nspname, c.relkind, c.relname"
+);
 
-/// Columns: schema, table, column, data type, is_nullable, default, ordinal position, primary key.
-const COLUMNS_SQL: &str = "WITH primary_key_columns AS ( \
-         SELECT DISTINCT con.conrelid, att.attname::text AS column_name \
-         FROM pg_constraint con \
-         JOIN pg_attribute att ON att.attrelid = con.conrelid AND att.attnum = ANY(con.conkey) \
-         WHERE con.contype = 'p' \
-     ) \
-     SELECT c.table_schema::text, c.table_name::text, c.column_name::text, c.data_type::text, \
-            c.is_nullable::text, c.column_default::text, c.ordinal_position::int, \
-            (pk.column_name IS NOT NULL) AS is_pk \
-     FROM information_schema.columns c \
-     JOIN pg_namespace n ON n.nspname = c.table_schema::text \
-     JOIN pg_class rel ON rel.relnamespace = n.oid AND rel.relname = c.table_name::text \
-     LEFT JOIN primary_key_columns pk \
-         ON pk.conrelid = rel.oid AND pk.column_name = c.column_name::text \
-     WHERE c.table_schema NOT IN ('pg_catalog', 'information_schema', 'pg_toast') \
-     ORDER BY c.table_schema, c.table_name, c.ordinal_position";
+/// Read from pg_attribute rather than information_schema.columns, which leaves
+/// out materialized views. Columns: schema, relation, column, type, nullable,
+/// default, attnum, primary key.
+const COLUMNS_SQL: &str = concat!(
+    "SELECT n.nspname::text, c.relname::text, a.attname::text, \
+            format_type(a.atttypid, a.atttypmod), NOT a.attnotnull, \
+            pg_get_expr(d.adbin, d.adrelid), a.attnum::int, \
+            EXISTS ( \
+                SELECT 1 FROM pg_constraint con \
+                WHERE con.conrelid = c.oid AND con.contype = 'p' AND a.attnum = ANY(con.conkey) \
+            ) \
+     FROM pg_attribute a \
+     JOIN pg_class c ON c.oid = a.attrelid \
+     JOIN pg_namespace n ON n.oid = c.relnamespace \
+     LEFT JOIN pg_attrdef d ON d.adrelid = a.attrelid AND d.adnum = a.attnum \
+     WHERE c.relkind IN ('r', 'v', 'm', 'p', 'f') \
+         AND a.attnum > 0 AND NOT a.attisdropped \
+         AND ",
+    user_schema_filter!("n.nspname::text"),
+    " ORDER BY n.nspname, c.relname, a.attnum"
+);
 
 /// Columns: schema, table, constraint, contype, columns.
-const CONSTRAINTS_SQL: &str = "SELECT n.nspname::text, rel.relname::text, con.conname::text, \
-            con.contype::text, \
+const CONSTRAINTS_SQL: &str = concat!(
+    "SELECT n.nspname::text, rel.relname::text, con.conname::text, con.contype::text, \
             array_agg(att.attname::text ORDER BY u.ord)::text[] \
      FROM pg_constraint con \
      JOIN pg_class rel ON rel.oid = con.conrelid \
      JOIN pg_namespace n ON n.oid = rel.relnamespace \
      CROSS JOIN LATERAL unnest(con.conkey) WITH ORDINALITY AS u(attnum, ord) \
      JOIN pg_attribute att ON att.attrelid = rel.oid AND att.attnum = u.attnum \
-     WHERE n.nspname NOT IN ('pg_catalog', 'information_schema', 'pg_toast') \
-     GROUP BY n.nspname, rel.relname, con.conname, con.contype \
-     ORDER BY n.nspname, rel.relname, con.conname";
+     WHERE ",
+    user_schema_filter!("n.nspname::text"),
+    " GROUP BY n.nspname, rel.relname, con.conname, con.contype \
+     ORDER BY n.nspname, rel.relname, con.conname"
+);
 
 /// Columns: schema, table, constraint, columns, referenced table, referenced columns.
-const FOREIGN_KEYS_SQL: &str = "SELECT n.nspname::text, rel.relname::text, con.conname::text, \
+const FOREIGN_KEYS_SQL: &str = concat!(
+    "SELECT n.nspname::text, rel.relname::text, con.conname::text, \
             array_agg(att.attname::text ORDER BY u.ord)::text[], \
             fref.relname::text, \
             array_agg(fatt.attname::text ORDER BY u.ord)::text[] \
@@ -377,13 +405,15 @@ const FOREIGN_KEYS_SQL: &str = "SELECT n.nspname::text, rel.relname::text, con.c
      CROSS JOIN LATERAL unnest(con.conkey, con.confkey) WITH ORDINALITY AS u(attnum, fattnum, ord) \
      JOIN pg_attribute att ON att.attrelid = rel.oid AND att.attnum = u.attnum \
      JOIN pg_attribute fatt ON fatt.attrelid = fref.oid AND fatt.attnum = u.fattnum \
-     WHERE con.contype = 'f' \
-         AND n.nspname NOT IN ('pg_catalog', 'information_schema', 'pg_toast') \
-     GROUP BY n.nspname, rel.relname, con.conname, fref.relname \
-     ORDER BY n.nspname, rel.relname, con.conname";
+     WHERE con.contype = 'f' AND ",
+    user_schema_filter!("n.nspname::text"),
+    " GROUP BY n.nspname, rel.relname, con.conname, fref.relname \
+     ORDER BY n.nspname, rel.relname, con.conname"
+);
 
 /// Columns: schema, table, index, is_unique, access method, columns.
-const INDEXES_SQL: &str = "SELECT n.nspname::text, t.relname::text, i.relname::text, \
+const INDEXES_SQL: &str = concat!(
+    "SELECT n.nspname::text, t.relname::text, i.relname::text, \
             ix.indisunique, am.amname::text, \
             array_agg(a.attname::text ORDER BY array_position(ix.indkey, a.attnum))::text[] \
      FROM pg_index ix \
@@ -392,32 +422,46 @@ const INDEXES_SQL: &str = "SELECT n.nspname::text, t.relname::text, i.relname::t
      JOIN pg_namespace n ON n.oid = t.relnamespace \
      JOIN pg_am am ON am.oid = i.relam \
      JOIN pg_attribute a ON a.attrelid = t.oid AND a.attnum = ANY(ix.indkey) \
-     WHERE n.nspname NOT IN ('pg_catalog', 'information_schema', 'pg_toast') \
-     GROUP BY n.nspname, t.relname, i.relname, ix.indisunique, am.amname \
-     ORDER BY n.nspname, t.relname, i.relname";
+     WHERE ",
+    user_schema_filter!("n.nspname::text"),
+    " GROUP BY n.nspname, t.relname, i.relname, ix.indisunique, am.amname \
+     ORDER BY n.nspname, t.relname, i.relname"
+);
 
-/// Columns: schema, table, trigger, timing, event.
-const TRIGGERS_SQL: &str = "SELECT trigger_schema::text, event_object_table::text, \
-            trigger_name::text, action_timing::text, event_manipulation::text \
+/// information_schema.triggers has one row per event, so events are joined here.
+/// Columns: schema, table, trigger, timing, events.
+const TRIGGERS_SQL: &str = concat!(
+    "SELECT trigger_schema::text, event_object_table::text, trigger_name::text, \
+            action_timing::text, \
+            string_agg(event_manipulation::text, ' OR ' ORDER BY event_manipulation::text)::text \
      FROM information_schema.triggers \
-     WHERE trigger_schema NOT IN ('pg_catalog', 'information_schema', 'pg_toast') \
-     ORDER BY trigger_schema, event_object_table, trigger_name";
+     WHERE ",
+    user_schema_filter!("trigger_schema::text"),
+    " GROUP BY trigger_schema, event_object_table, trigger_name, action_timing \
+     ORDER BY trigger_schema, event_object_table, trigger_name"
+);
 
 /// Columns: function, schema, arguments, return type, language (see `function_from_row`).
-const FUNCTIONS_SQL: &str = "SELECT p.proname::text, n.nspname::text, \
+const FUNCTIONS_SQL: &str = concat!(
+    "SELECT p.proname::text, n.nspname::text, \
             pg_get_function_arguments(p.oid), pg_get_function_result(p.oid), l.lanname::text \
      FROM pg_proc p \
      JOIN pg_namespace n ON n.oid = p.pronamespace \
      JOIN pg_language l ON l.oid = p.prolang \
-     WHERE n.nspname NOT IN ('pg_catalog', 'information_schema', 'pg_toast') \
-         AND p.prokind IN ('f', 'p') \
-     ORDER BY n.nspname, p.proname";
+     WHERE ",
+    user_schema_filter!("n.nspname::text"),
+    " AND p.prokind IN ('f', 'p') \
+     ORDER BY n.nspname, p.proname"
+);
 
 /// Columns: schema, sequence, data type.
-const SEQUENCES_SQL: &str = "SELECT schemaname::text, sequencename::text, data_type::text \
+const SEQUENCES_SQL: &str = concat!(
+    "SELECT schemaname::text, sequencename::text, data_type::text \
      FROM pg_sequences \
-     WHERE schemaname NOT IN ('pg_catalog', 'information_schema', 'pg_toast') \
-     ORDER BY schemaname, sequencename";
+     WHERE ",
+    user_schema_filter!("schemaname::text"),
+    " ORDER BY schemaname, sequencename"
+);
 
 /// Counts the catalog queries issued through it.
 struct CatalogQueries<'client> {
@@ -488,9 +532,9 @@ pub async fn fetch_schema_tree_counted(client: &Client) -> Result<(SchemaTree, u
     attach(
         &mut tables,
         &table_positions,
-        constraint_rows
-            .iter()
-            .map(|row| (relation_key(row, 0, 1), constraint_from_row(row))),
+        constraint_rows.iter().filter_map(|row| {
+            constraint_from_row(row).map(|constraint| (relation_key(row, 0, 1), constraint))
+        }),
         |table, constraint| table.constraints.push(constraint),
     );
 
@@ -608,27 +652,27 @@ fn table_entry_from_row(row: &Row) -> TableEntry {
     }
 }
 
-/// Columns: schema, table, column, data type, is_nullable, default, ordinal position, primary key.
+/// Columns: schema, relation, column, type, nullable, default, attnum, primary key.
 fn column_from_row(row: &Row) -> ColumnInfo {
-    let nullable: String = row.get(4);
     ColumnInfo {
         name: row.get(2),
         data_type: row.get(3),
-        nullable: nullable == "YES",
+        nullable: row.get(4),
         is_primary_key: row.get(7),
         default_value: row.get(5),
         ordinal_position: row.get(6),
     }
 }
 
-/// Columns: schema, table, constraint, contype, columns.
-fn constraint_from_row(row: &Row) -> ConstraintInfo {
+/// Columns: schema, table, constraint, contype, columns. Rows that are not
+/// table constraints map to `None`.
+fn constraint_from_row(row: &Row) -> Option<ConstraintInfo> {
     let contype: String = row.get(3);
-    ConstraintInfo {
+    Some(ConstraintInfo {
         name: row.get(2),
-        kind: constraint_kind(&contype),
+        kind: constraint_kind(&contype)?,
         columns: row.get(4),
-    }
+    })
 }
 
 /// Columns: schema, table, constraint, columns, referenced table, referenced columns.
@@ -749,6 +793,60 @@ mod tests {
                     .iter()
                     .all(|table| table.constraints.len() == 1)
             );
+        });
+    }
+
+    #[test]
+    fn constraint_kind_skips_not_null_and_other_catalog_rows() {
+        assert_eq!(constraint_kind("p"), Some(ConstraintKind::PrimaryKey));
+        assert_eq!(constraint_kind("c"), Some(ConstraintKind::Check));
+        assert_eq!(constraint_kind("n"), None);
+        assert_eq!(constraint_kind("t"), None);
+    }
+
+    /// One trigger on two events, created in a transaction the test rolls back.
+    const TRIGGER_PROBE_SQL: &str = "BEGIN; \
+         CREATE SCHEMA pgblade_trigger_probe; \
+         CREATE TABLE pgblade_trigger_probe.events (id bigint PRIMARY KEY, value text); \
+         CREATE FUNCTION pgblade_trigger_probe.touch() RETURNS trigger LANGUAGE plpgsql AS $$ \
+             BEGIN RETURN NEW; END $$; \
+         CREATE TRIGGER events_touch AFTER INSERT OR UPDATE ON pgblade_trigger_probe.events \
+             FOR EACH ROW EXECUTE FUNCTION pgblade_trigger_probe.touch();";
+
+    #[test]
+    fn multi_event_trigger_is_one_entry_with_joined_events() {
+        let runtime = Runtime::new().expect("test runtime");
+        let Some(client) = runtime.block_on(connect_test_client()) else {
+            return;
+        };
+
+        runtime.block_on(async {
+            client
+                .batch_execute(TRIGGER_PROBE_SQL)
+                .await
+                .expect("trigger probe should be created");
+            let tree = fetch_schema_tree(&client).await;
+            client
+                .batch_execute("ROLLBACK")
+                .await
+                .expect("probe transaction should roll back");
+
+            let tree = tree.expect("tree should load");
+            let schema = tree
+                .schemas
+                .iter()
+                .find(|entry| entry.info.name == "pgblade_trigger_probe")
+                .expect("probe schema");
+            let events = schema
+                .tables
+                .iter()
+                .find(|table| table.info.name == "events")
+                .expect("events table");
+            assert_eq!(events.triggers.len(), 1);
+            let trigger = &events.triggers[0];
+            assert_eq!(trigger.name, "events_touch");
+            assert_eq!(trigger.timing, "AFTER");
+            assert_eq!(trigger.event, "INSERT OR UPDATE");
         });
     }
 }
