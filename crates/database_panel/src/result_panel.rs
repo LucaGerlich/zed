@@ -395,13 +395,13 @@ impl ResultPanel {
         cx.notify();
     }
 
-    /// Display DDL text in the result panel.
     /// True while a statement runs or the user connection may still hold a cursor this panel
     /// opened. Another statement on the user connection would replace that cursor.
     pub(crate) fn is_busy_or_owns_cursor(&self) -> bool {
         self.operation.is_some() || self.cursor_open
     }
 
+    /// Display DDL text in the result panel.
     pub fn show_ddl(&mut self, ddl: String, cx: &mut Context<Self>) {
         self.reset_view();
         let tab_id = self.allocate_tab_id();
