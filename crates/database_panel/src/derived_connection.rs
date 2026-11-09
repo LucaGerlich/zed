@@ -84,16 +84,20 @@ pub enum LateConnect {
     ProfileRemoved,
 }
 
-/// `profile_saved` is whether the connection is still in the saved list. A saved connection
-/// deleted while its connect was in flight must not reappear, so its result is dropped.
 impl LateConnect {
-    /// Whether an action queued for this connect still runs. A connect that found the
-    /// connection already open runs it against that connection.
-    pub fn runs_queued_action(self) -> bool {
-        matches!(self, Self::Insert | Self::Existing(_))
+    /// The connection a queued action runs on once this connect is settled. `requested` is
+    /// the connection the connect was started for. `None` means the action is dropped.
+    pub fn queued_action_target(self, requested: ConnectionId) -> Option<ConnectionId> {
+        match self {
+            Self::Insert => Some(requested),
+            Self::Existing(existing) => Some(existing),
+            Self::ParentClosed | Self::ProfileRemoved => None,
+        }
     }
 }
 
+/// `profile_saved` is whether the connection is still in the saved list. A saved connection
+/// deleted while its connect was in flight must not reappear, so its result is dropped.
 pub fn late_connect(
     parent: Option<ConnectionId>,
     profile_saved: bool,
@@ -325,11 +329,24 @@ mod tests {
     }
 
     #[test]
-    fn only_a_connect_with_an_open_connection_runs_its_queued_action() {
-        assert!(LateConnect::Insert.runs_queued_action());
-        assert!(LateConnect::Existing(ConnectionId::new()).runs_queued_action());
-        assert!(!LateConnect::ParentClosed.runs_queued_action());
-        assert!(!LateConnect::ProfileRemoved.runs_queued_action());
+    fn queued_action_follows_the_connection_it_resolved_to() {
+        let (requested, existing) = (ConnectionId::new(), ConnectionId::new());
+        assert_eq!(
+            LateConnect::Insert.queued_action_target(requested),
+            Some(requested)
+        );
+        assert_eq!(
+            LateConnect::Existing(existing).queued_action_target(requested),
+            Some(existing)
+        );
+        assert_eq!(
+            LateConnect::ParentClosed.queued_action_target(requested),
+            None
+        );
+        assert_eq!(
+            LateConnect::ProfileRemoved.queued_action_target(requested),
+            None
+        );
     }
 
     #[test]

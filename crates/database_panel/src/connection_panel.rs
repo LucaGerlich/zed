@@ -379,6 +379,9 @@ struct PendingAction {
     window: AnyWindowHandle,
     editor: EditorKey,
     rerun: RerunAction,
+    /// The connection the action runs on. It is bound to the editor before the action reruns,
+    /// so the rerun cannot fall back to whatever connection is selected by then.
+    target: ConnectionId,
 }
 
 /// One open connection, keyed by its profile id in `ConnectionPanel::connections`.
@@ -1420,11 +1423,8 @@ impl ConnectionPanel {
         late: LateConnect,
     ) -> Option<PendingAction> {
         let pending = self.end_connect_attempt(connection_id);
-        if late.runs_queued_action() {
-            pending
-        } else {
-            None
-        }
+        let target = late.queued_action_target(connection_id)?;
+        pending.map(|pending| PendingAction { target, ..pending })
     }
 
     /// Snapshot of the open connections for the derived-connection rules.
@@ -1986,6 +1986,7 @@ impl ConnectionPanel {
                         window: window.window_handle(),
                         editor: key,
                         rerun,
+                        target: connection_id,
                     },
                 );
                 if !self.connect_saved_by_id(connection_id, window, cx) {
@@ -2058,11 +2059,13 @@ impl ConnectionPanel {
             window,
             editor,
             rerun,
+            target,
         } = pending;
-        let Ok((still_active, workspace)) = panel.read_with(cx, |panel, _| {
+        let Ok((still_active, workspace, target_open)) = panel.read_with(cx, |panel, _| {
             (
                 panel.active_editor.as_ref() == Some(&editor),
                 panel.workspace.clone(),
+                panel.session(target).is_some(),
             )
         }) else {
             return;
@@ -2077,6 +2080,26 @@ impl ConnectionPanel {
             }) {
                 tracing::error!("could not report a skipped action: {error}");
             }
+            return;
+        }
+        if !target_open {
+            if let Err(error) = panel.update(cx, |panel, cx| {
+                panel.report_error(
+                    "The connection for this action closed before it could run. Run it again."
+                        .to_string(),
+                    cx,
+                );
+            }) {
+                tracing::error!("could not report a closed connection: {error}");
+            }
+            return;
+        }
+        // The rerun resolves its connection through the editor binding, so bind it first.
+        // A derived target is bound for this session only.
+        if let Err(error) = panel.update(cx, |panel, cx| {
+            panel.bind_editor(editor.clone(), Some(target), cx);
+        }) {
+            tracing::error!("could not bind the editor to the action's connection: {error}");
             return;
         }
         let result = window.update(cx, |_, window, cx| {
