@@ -13,7 +13,7 @@ use pgblade_core::classifier::{TransactionEffect, is_cursor_eligible, transactio
 use pgblade_core::driver::DatabaseSession;
 use pgblade_core::error::QueryError;
 use pgblade_core::result::{CellValue, ExecutionOutcome, ResultSet};
-use pgblade_core::sql_split::leading_keyword;
+use pgblade_core::sql_split::{leading_keyword, split_statements};
 
 use crate::error_map::map_query_error;
 use crate::row_convert::{convert_row, extract_columns};
@@ -31,12 +31,21 @@ type NoParams = Vec<&'static (dyn ToSql + Sync)>;
 /// responsive while the user connection holds a transaction or open cursor.
 pub struct PostgresSession {
     metadata: Client,
-    user: Client,
+    user: Arc<UserConnection>,
     user_cancel_token: CancelToken,
-    user_state: Mutex<UserState>,
-    in_transaction: AtomicBool,
     runtime: Arc<Runtime>,
     server_version: String,
+}
+
+/// The user connection and its cursor state.
+///
+/// Operations on it run inside tasks spawned on the tokio runtime, so a caller
+/// dropping its future cannot interrupt a multi-step protocol sequence
+/// (BEGIN/DECLARE/FETCH/CLOSE/COMMIT) and leave a cursor or transaction orphaned.
+struct UserConnection {
+    user: Client,
+    user_state: Mutex<UserState>,
+    in_transaction: AtomicBool,
 }
 
 #[derive(Default)]
@@ -69,13 +78,69 @@ impl PostgresSession {
         let user_cancel_token = user.cancel_token();
         Self {
             metadata,
-            user,
+            user: Arc::new(UserConnection {
+                user,
+                user_state: Mutex::new(UserState::default()),
+                in_transaction: AtomicBool::new(false),
+            }),
             user_cancel_token,
-            user_state: Mutex::new(UserState::default()),
-            in_transaction: AtomicBool::new(false),
             runtime,
             server_version,
         }
+    }
+
+    async fn run_on_runtime<T, F>(&self, future: F) -> Result<T, QueryError>
+    where
+        T: Send + 'static,
+        F: std::future::Future<Output = Result<T, QueryError>> + Send + 'static,
+    {
+        self.runtime
+            .spawn(future)
+            .await
+            .map_err(|e| QueryError::Other {
+                message: format!("runtime error: {e}"),
+            })?
+    }
+}
+
+impl UserConnection {
+    async fn execute_user(
+        &self,
+        sql: &str,
+        page_size: usize,
+    ) -> Result<ExecutionOutcome, QueryError> {
+        // Rejected before touching the server: a protocol-level rejection inside
+        // the user's transaction would abort it.
+        if split_statements(sql).len() > 1 {
+            return Err(QueryError::Other {
+                message: "multiple statements in one execution are not supported".to_string(),
+            });
+        }
+
+        let mut state = self.user_state.lock().await;
+        self.close_cursor_locked(&mut state, false).await?;
+
+        if is_cursor_eligible(sql) {
+            return self.execute_cursor(&mut state, sql, page_size).await;
+        }
+
+        let result = self.execute_direct(sql).await;
+        self.apply_transaction_effect(transaction_effect(sql), result.is_ok());
+        result
+    }
+
+    async fn fetch_more(&self, page_size: usize) -> Result<ExecutionOutcome, QueryError> {
+        let mut state = self.user_state.lock().await;
+        let result = self.read_page(&mut state, page_size).await;
+        if result.is_err() {
+            self.abort_cursor(&mut state).await;
+        }
+        result
+    }
+
+    async fn close_cursor(&self) -> Result<(), QueryError> {
+        let mut state = self.user_state.lock().await;
+        self.close_cursor_locked(&mut state, true).await
     }
 
     async fn collect_rows(
@@ -194,10 +259,15 @@ impl PostgresSession {
         page_size: usize,
     ) -> Result<ExecutionOutcome, QueryError> {
         let statement = sql.trim_end_matches(|c: char| c.is_whitespace() || c == ';');
-        self.batch(&format!(
-            "DECLARE {CURSOR_NAME} NO SCROLL CURSOR FOR {statement}"
-        ))
-        .await?;
+        // Extended protocol: unlike a simple query it rejects stacked statements
+        // such as `SELECT 1; COMMIT`.
+        self.user
+            .execute(
+                &format!("DECLARE {CURSOR_NAME} NO SCROLL CURSOR FOR {statement}"),
+                &[],
+            )
+            .await
+            .map_err(map_query_error)?;
         if let Some(cursor) = state.cursor.as_mut() {
             cursor.declared = true;
         }
@@ -329,34 +399,26 @@ impl DatabaseSession for PostgresSession {
         sql: &str,
         page_size: usize,
     ) -> Result<ExecutionOutcome, QueryError> {
-        let mut state = self.user_state.lock().await;
-        self.close_cursor_locked(&mut state, false).await?;
-
-        if is_cursor_eligible(sql) {
-            return self.execute_cursor(&mut state, sql, page_size).await;
-        }
-
-        let result = self.execute_direct(sql).await;
-        self.apply_transaction_effect(transaction_effect(sql), result.is_ok());
-        result
+        let user = self.user.clone();
+        let sql = sql.to_string();
+        self.run_on_runtime(async move { user.execute_user(&sql, page_size).await })
+            .await
     }
 
     async fn fetch_more(&self, page_size: usize) -> Result<ExecutionOutcome, QueryError> {
-        let mut state = self.user_state.lock().await;
-        let result = self.read_page(&mut state, page_size).await;
-        if result.is_err() {
-            self.abort_cursor(&mut state).await;
-        }
-        result
+        let user = self.user.clone();
+        self.run_on_runtime(async move { user.fetch_more(page_size).await })
+            .await
     }
 
     async fn close_cursor(&self) -> Result<(), QueryError> {
-        let mut state = self.user_state.lock().await;
-        self.close_cursor_locked(&mut state, true).await
+        let user = self.user.clone();
+        self.run_on_runtime(async move { user.close_cursor().await })
+            .await
     }
 
     fn in_transaction(&self) -> bool {
-        self.in_transaction.load(Ordering::SeqCst)
+        self.user.in_transaction.load(Ordering::SeqCst)
     }
 
     async fn ping(&self) -> Result<(), QueryError> {
@@ -368,7 +430,7 @@ impl DatabaseSession for PostgresSession {
     }
 
     fn is_closed(&self) -> bool {
-        self.metadata.is_closed() || self.user.is_closed()
+        self.metadata.is_closed() || self.user.user.is_closed()
     }
 
     async fn cancel(&self) -> Result<(), QueryError> {

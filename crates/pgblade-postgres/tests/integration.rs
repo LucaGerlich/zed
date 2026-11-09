@@ -881,3 +881,74 @@ fn with_queries_use_cursor_unless_data_modifying() {
             .unwrap();
     });
 }
+
+#[test]
+fn stacked_statements_are_rejected_on_cursor_path() {
+    let runtime = test_runtime();
+    if !require_test_db(&runtime) {
+        return;
+    }
+    let session = connect_with(&runtime, &test_profile());
+    let table = unique_table("t_stack");
+
+    runtime.block_on(async {
+        session
+            .execute_user(&format!("CREATE TABLE {table} (id int)"), 500)
+            .await
+            .unwrap();
+        session.execute_user("BEGIN", 500).await.unwrap();
+        session
+            .execute_user(&format!("INSERT INTO {table} VALUES (5)"), 500)
+            .await
+            .unwrap();
+
+        session
+            .execute_user("SELECT 1; COMMIT", 500)
+            .await
+            .expect_err("stacked statements must be rejected");
+        assert!(session.in_transaction());
+
+        let inside = session
+            .execute_user(&format!("SELECT id FROM {table}"), 500)
+            .await
+            .unwrap();
+        assert_eq!(integers(&rows_of(inside).0), vec![5]);
+
+        session.execute_user("ROLLBACK", 500).await.unwrap();
+        assert!(!session.in_transaction());
+        let after = session
+            .execute_user(&format!("SELECT id FROM {table}"), 500)
+            .await
+            .unwrap();
+        assert!(rows_of(after).0.is_empty());
+        session
+            .execute_user(&format!("DROP TABLE {table}"), 500)
+            .await
+            .unwrap();
+    });
+}
+
+#[test]
+fn dropping_execute_user_future_does_not_orphan_state() {
+    let runtime = test_runtime();
+    if !require_test_db(&runtime) {
+        return;
+    }
+    let session = connect_with(&runtime, &test_profile());
+
+    runtime.block_on(async {
+        session.execute_user("BEGIN", 500).await.unwrap();
+        let timed_out = tokio::time::timeout(
+            std::time::Duration::from_millis(200),
+            session.execute_user("SELECT pg_sleep(2), 1", 500),
+        )
+        .await;
+        assert!(timed_out.is_err(), "outer future should have been dropped");
+
+        let next = session.execute_user("SELECT 1", 500).await.unwrap();
+        assert_eq!(integers(&rows_of(next).0), vec![1]);
+        assert!(session.in_transaction());
+        session.execute_user("ROLLBACK", 500).await.unwrap();
+        assert!(!session.in_transaction());
+    });
+}
