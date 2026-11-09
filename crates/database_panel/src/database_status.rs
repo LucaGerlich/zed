@@ -26,6 +26,38 @@ pub struct DatabaseStatusItem {
     _buffer_subscription: Option<Subscription>,
     // The session's transaction state changes without notifying the UI, so the item re-reads it
     _refresh: Task<()>,
+    last_transaction_state: Option<TransactionState>,
+}
+
+/// The session state the status item displays. Redrawn only when this changes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct TransactionState {
+    connection_id: Option<ConnectionId>,
+    transaction_open: bool,
+    auto_commit: bool,
+    transaction_aborted: bool,
+}
+
+fn transaction_state(panel: &ConnectionPanel) -> TransactionState {
+    let connection_id = panel.active_editor_binding().map(|choice| choice.id);
+    let session = connection_id.and_then(|id| panel.session(id));
+    TransactionState {
+        connection_id,
+        transaction_open: session
+            .as_ref()
+            .is_some_and(|session| session.in_transaction()),
+        auto_commit: connection_id.is_none_or(|id| panel.auto_commit(id)),
+        transaction_aborted: session
+            .as_ref()
+            .is_some_and(|session| session.transaction_aborted()),
+    }
+}
+
+/// Records `next` and reports whether it differs from the last state that was drawn.
+fn refresh_is_redraw(last: &mut Option<TransactionState>, next: TransactionState) -> bool {
+    let changed = *last != Some(next);
+    *last = Some(next);
+    changed
 }
 
 /// How often the status item re-reads the session's transaction state.
@@ -41,7 +73,10 @@ impl DatabaseStatusItem {
         let refresh = cx.spawn(async move |this, cx| {
             loop {
                 cx.background_executor().timer(TRANSACTION_REFRESH).await;
-                if this.update(cx, |_, cx| cx.notify()).is_err() {
+                if this
+                    .update(cx, |this, cx| this.refresh_transaction_state(cx))
+                    .is_err()
+                {
                     break;
                 }
             }
@@ -52,6 +87,17 @@ impl DatabaseStatusItem {
             _observe_connection_panel: subscription,
             _buffer_subscription: None,
             _refresh: refresh,
+            last_transaction_state: None,
+        }
+    }
+
+    fn refresh_transaction_state(&mut self, cx: &mut Context<Self>) {
+        let Some(panel) = self.connection_panel(cx) else {
+            return;
+        };
+        let state = transaction_state(panel.read(cx));
+        if refresh_is_redraw(&mut self.last_transaction_state, state) {
+            cx.notify();
         }
     }
 
@@ -113,6 +159,32 @@ impl DatabaseStatusItem {
         });
     }
 
+    fn bind_active_editor(&mut self, editor: Option<WeakEntity<Editor>>, cx: &mut Context<Self>) {
+        let buffer = editor
+            .and_then(|editor| editor.upgrade())
+            .and_then(|editor| editor.read(cx).buffer().read(cx).as_singleton());
+        let key = buffer.as_ref().map(|buffer| buffer_key(buffer, cx));
+        self._buffer_subscription = buffer.as_ref().map(|buffer| {
+            cx.subscribe(
+                buffer,
+                |this: &mut Self, buffer: Entity<Buffer>, event: &BufferEvent, cx| {
+                    if matches!(event, BufferEvent::FileHandleChanged) {
+                        this.rekey_active_buffer(buffer, cx);
+                    }
+                },
+            )
+        });
+        let Some(panel) = self.connection_panel(cx) else {
+            return;
+        };
+        // Re-subscribe if the panel was not yet available when this item was created
+        // (panels may initialize late).
+        if self._observe_connection_panel.is_none() {
+            self._observe_connection_panel = Some(cx.observe(&panel, |_, _, cx| cx.notify()));
+        }
+        panel.update(cx, |panel, cx| panel.set_active_editor(key, cx));
+    }
+
     /// Called when the active editor's file changes (save-as, rename).
     fn rekey_active_buffer(&mut self, buffer: Entity<Buffer>, cx: &mut Context<Self>) {
         let Some(panel) = self.connection_panel(cx) else {
@@ -129,22 +201,12 @@ impl Render for DatabaseStatusItem {
             return Empty.into_any_element();
         };
         let binding = panel.read(cx).active_editor_binding();
-        let transaction_open = binding.as_ref().is_some_and(|choice| {
-            panel
-                .read(cx)
-                .session(choice.id)
-                .is_some_and(|session| session.in_transaction())
-        });
-        let auto_commit = binding
-            .as_ref()
-            .is_none_or(|choice| panel.read(cx).auto_commit(choice.id));
-        let transaction_aborted = binding.as_ref().is_some_and(|choice| {
-            panel
-                .read(cx)
-                .session(choice.id)
-                .is_some_and(|session| session.transaction_aborted())
-        });
-        let connection_id = binding.as_ref().map(|choice| choice.id);
+        let TransactionState {
+            connection_id,
+            transaction_open,
+            auto_commit,
+            transaction_aborted,
+        } = transaction_state(panel.read(cx));
 
         let (icon_color, text_color, label, tooltip) = match binding {
             Some(choice) => {
@@ -261,31 +323,15 @@ impl StatusItemView for DatabaseStatusItem {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let editor = active_pane_item.and_then(|item| item.act_as::<Editor>(cx));
-        let buffer = editor.and_then(|editor| editor.read(cx).buffer().read(cx).as_singleton());
-        let key = buffer.as_ref().map(|buffer| buffer_key(buffer, cx));
-        self._buffer_subscription = buffer.as_ref().map(|buffer| {
-            cx.subscribe(
-                buffer,
-                |this: &mut Self, buffer: Entity<Buffer>, event: &BufferEvent, cx| {
-                    if matches!(event, BufferEvent::FileHandleChanged) {
-                        this.rekey_active_buffer(buffer, cx);
-                    }
-                },
-            )
-        });
-        // The status bar calls this from inside Workspace::update, where the workspace
-        // cannot be read, so the panel lookup waits until that update has ended.
+        // The status bar calls this from inside Workspace::update, where the workspace and the
+        // item cannot be read, so the item is only held weakly until that update has ended.
+        let weak_item = active_pane_item.map(|item| item.downgrade_item());
         cx.defer_in(window, move |this, _window, cx| {
-            let Some(panel) = this.connection_panel(cx) else {
-                return;
-            };
-            // Re-subscribe if the panel was not yet available when this item was created
-            // (panels may initialize late).
-            if this._observe_connection_panel.is_none() {
-                this._observe_connection_panel = Some(cx.observe(&panel, |_, _, cx| cx.notify()));
-            }
-            panel.update(cx, |panel, cx| panel.set_active_editor(key, cx));
+            let editor = weak_item
+                .and_then(|item| item.upgrade())
+                .and_then(|item| item.act_as::<Editor>(cx))
+                .map(|editor| editor.downgrade());
+            this.bind_active_editor(editor, cx);
         });
         cx.notify();
     }
@@ -323,5 +369,35 @@ mod tests {
             })
             .expect("workspace window");
         cx.run_until_parked();
+    }
+}
+
+#[cfg(test)]
+mod redraw_tests {
+    use super::*;
+
+    fn state(transaction_open: bool, transaction_aborted: bool) -> TransactionState {
+        TransactionState {
+            connection_id: None,
+            transaction_open,
+            auto_commit: true,
+            transaction_aborted,
+        }
+    }
+
+    #[test]
+    fn unchanged_transaction_state_does_not_request_a_redraw() {
+        let mut last = None;
+        assert!(refresh_is_redraw(&mut last, state(false, false)));
+        assert!(!refresh_is_redraw(&mut last, state(false, false)));
+        assert!(!refresh_is_redraw(&mut last, state(false, false)));
+    }
+
+    #[test]
+    fn changed_transaction_state_requests_one_redraw() {
+        let mut last = Some(state(false, false));
+        assert!(refresh_is_redraw(&mut last, state(true, false)));
+        assert!(!refresh_is_redraw(&mut last, state(true, false)));
+        assert!(refresh_is_redraw(&mut last, state(true, true)));
     }
 }
