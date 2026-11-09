@@ -48,6 +48,8 @@ struct UserConnection {
     user: Client,
     user_state: Mutex<UserState>,
     in_transaction: AtomicBool,
+    /// When false, statements accumulate in one transaction until commit or rollback.
+    auto_commit: AtomicBool,
 }
 
 /// Shared by every connection, so a token names one cursor in the whole process: a token from one
@@ -89,6 +91,7 @@ impl PostgresSession {
                 user,
                 user_state: Mutex::new(UserState::default()),
                 in_transaction: AtomicBool::new(false),
+                auto_commit: AtomicBool::new(true),
             }),
             user_cancel_token,
             runtime,
@@ -131,9 +134,53 @@ impl UserConnection {
             return self.execute_cursor(&mut state, sql, page_size).await;
         }
 
+        let effect = transaction_effect(sql);
+        if self.opens_manual_transaction_for(&effect) {
+            self.open_user_transaction().await?;
+        }
         let result = self.execute_direct(sql).await;
-        self.apply_transaction_effect(transaction_effect(sql), result.is_ok());
+        self.apply_transaction_effect(effect, result.is_ok());
         result
+    }
+
+    /// Whether a statement with this effect must first open the user's transaction: manual
+    /// commit mode outside a transaction. Transaction-control statements open or end the
+    /// transaction themselves.
+    fn opens_manual_transaction_for(&self, effect: &TransactionEffect) -> bool {
+        !self.auto_commit.load(Ordering::SeqCst)
+            && !self.in_transaction.load(Ordering::SeqCst)
+            && matches!(effect, TransactionEffect::None)
+    }
+
+    async fn open_user_transaction(&self) -> Result<(), QueryError> {
+        self.batch("BEGIN").await?;
+        self.in_transaction.store(true, Ordering::SeqCst);
+        Ok(())
+    }
+
+    /// Ends the user's transaction with `verb` (COMMIT or ROLLBACK). Closes an open cursor
+    /// first. The transaction flag clears unless the end statement and its ROLLBACK both fail.
+    async fn end_user_transaction(&self, verb: &str) -> Result<(), QueryError> {
+        let mut state = self.user_state.lock().await;
+        self.close_cursor_locked(&mut state, true).await?;
+        if !self.in_transaction.load(Ordering::SeqCst) {
+            return Ok(());
+        }
+        match self.batch(verb).await {
+            Ok(()) => {
+                self.in_transaction.store(false, Ordering::SeqCst);
+                Ok(())
+            }
+            Err(error) => {
+                match self.batch("ROLLBACK").await {
+                    Ok(()) => self.in_transaction.store(false, Ordering::SeqCst),
+                    Err(rollback_error) => {
+                        tracing::warn!(%rollback_error, "failed to roll back after failed {verb}");
+                    }
+                }
+                Err(error)
+            }
+        }
     }
 
     async fn fetch_more(
@@ -256,10 +303,16 @@ impl UserConnection {
         sql: &str,
         page_size: usize,
     ) -> Result<ExecutionOutcome, QueryError> {
-        let owns_transaction = !self.in_transaction.load(Ordering::SeqCst);
-        if owns_transaction {
+        let owns_transaction = if self.in_transaction.load(Ordering::SeqCst) {
+            false
+        } else if self.auto_commit.load(Ordering::SeqCst) {
             self.batch("BEGIN").await?;
-        }
+            true
+        } else {
+            // Manual commit: the cursor runs in the user's transaction, which must outlive it.
+            self.open_user_transaction().await?;
+            false
+        };
         let token = CursorToken::new(NEXT_CURSOR_GENERATION.fetch_add(1, Ordering::Relaxed));
         state.cursor = Some(OpenCursor {
             token,
@@ -377,6 +430,12 @@ impl UserConnection {
         // Never fails: a non-strict close only logs. The server side of the cursor is
         // cleaned up by the rollback paths below.
         self.close_cursor_locked(&mut state, false).await.ok();
+
+        if !self.auto_commit.load(Ordering::SeqCst) && !self.in_transaction.load(Ordering::SeqCst) {
+            self.open_user_transaction()
+                .await
+                .map_err(|error| control_error("BEGIN", ApplyErrorKind::Query(error)))?;
+        }
 
         if self.in_transaction.load(Ordering::SeqCst) {
             self.apply_in_savepoint(statements).await
@@ -597,6 +656,22 @@ impl DatabaseSession for PostgresSession {
 
     fn in_transaction(&self) -> bool {
         self.user.in_transaction.load(Ordering::SeqCst)
+    }
+
+    fn set_auto_commit(&self, enabled: bool) {
+        self.user.auto_commit.store(enabled, Ordering::SeqCst);
+    }
+
+    async fn commit(&self) -> Result<(), QueryError> {
+        let user = self.user.clone();
+        self.run_on_runtime(async move { user.end_user_transaction("COMMIT").await })
+            .await
+    }
+
+    async fn rollback(&self) -> Result<(), QueryError> {
+        let user = self.user.clone();
+        self.run_on_runtime(async move { user.end_user_transaction("ROLLBACK").await })
+            .await
     }
 
     async fn ping(&self) -> Result<(), QueryError> {

@@ -202,6 +202,16 @@ impl DatabaseSession for FakeSession {
         false
     }
 
+    fn set_auto_commit(&self, _enabled: bool) {}
+
+    async fn commit(&self) -> Result<(), QueryError> {
+        Ok(())
+    }
+
+    async fn rollback(&self) -> Result<(), QueryError> {
+        Ok(())
+    }
+
     async fn ping(&self) -> Result<(), QueryError> {
         Ok(())
     }

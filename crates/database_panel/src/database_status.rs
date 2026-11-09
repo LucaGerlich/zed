@@ -1,13 +1,17 @@
 use editor::Editor;
+use std::time::Duration;
+
 use gpui::{
-    App, Context, Empty, Entity, IntoElement, ParentElement, Render, Subscription, WeakEntity,
-    Window,
+    App, Context, Empty, Entity, IntoElement, ParentElement, Render, Subscription, Task,
+    WeakEntity, Window,
 };
 use language::{Buffer, BufferEvent};
 use picker::Picker;
 use ui::{ButtonLike, Color, Icon, IconName, IconSize, Label, LabelSize, Tooltip, prelude::*};
 use workspace::notifications::NotificationId;
 use workspace::{HideStatusItem, StatusItemView, Toast, Workspace, item::ItemHandle};
+
+use pgblade_core::connection::ConnectionId;
 
 use crate::connection_panel::ConnectionPanel;
 use crate::connection_picker::{ConnectionPickerDelegate, environment_color};
@@ -20,7 +24,12 @@ pub struct DatabaseStatusItem {
     _observe_connection_panel: Option<Subscription>,
     // Follows the active editor's buffer so a save-as or rename re-keys its binding
     _buffer_subscription: Option<Subscription>,
+    // The session's transaction state changes without notifying the UI, so the item re-reads it
+    _refresh: Task<()>,
 }
+
+/// How often the status item re-reads the session's transaction state.
+const TRANSACTION_REFRESH: Duration = Duration::from_millis(500);
 
 impl DatabaseStatusItem {
     pub fn new(workspace: &Workspace, cx: &mut Context<Self>) -> Self {
@@ -29,10 +38,39 @@ impl DatabaseStatusItem {
             .panel::<ConnectionPanel>(cx)
             .map(|panel| cx.observe(&panel, |_, _, cx| cx.notify()));
 
+        let refresh = cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(TRANSACTION_REFRESH).await;
+                if this.update(cx, |_, cx| cx.notify()).is_err() {
+                    break;
+                }
+            }
+        });
+
         Self {
             workspace: weak,
             _observe_connection_panel: subscription,
             _buffer_subscription: None,
+            _refresh: refresh,
+        }
+    }
+
+    fn end_transaction(
+        &mut self,
+        connection_id: ConnectionId,
+        commit: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(panel) = self.connection_panel(cx) {
+            panel.update(cx, |panel, cx| {
+                panel.end_transaction(connection_id, commit, cx)
+            });
+        }
+    }
+
+    fn toggle_auto_commit(&mut self, connection_id: ConnectionId, cx: &mut Context<Self>) {
+        if let Some(panel) = self.connection_panel(cx) {
+            panel.update(cx, |panel, cx| panel.toggle_auto_commit(connection_id, cx));
         }
     }
 
@@ -91,6 +129,16 @@ impl Render for DatabaseStatusItem {
             return Empty.into_any_element();
         };
         let binding = panel.read(cx).active_editor_binding();
+        let transaction_open = binding.as_ref().is_some_and(|choice| {
+            panel
+                .read(cx)
+                .session(choice.id)
+                .is_some_and(|session| session.in_transaction())
+        });
+        let auto_commit = binding
+            .as_ref()
+            .is_none_or(|choice| panel.read(cx).auto_commit(choice.id));
+        let connection_id = binding.as_ref().map(|choice| choice.id);
 
         let (icon_color, text_color, label, tooltip) = match binding {
             Some(choice) => {
@@ -120,7 +168,7 @@ impl Render for DatabaseStatusItem {
             ),
         };
 
-        ButtonLike::new("database-status")
+        let status = ButtonLike::new("database-status")
             .child(
                 h_flex()
                     .gap_1()
@@ -132,8 +180,57 @@ impl Render for DatabaseStatusItem {
                     .child(Label::new(label).size(LabelSize::Small).color(text_color)),
             )
             .tooltip(Tooltip::text(tooltip))
-            .on_click(cx.listener(|this, _event, window, cx| this.open_picker(window, cx)))
-            .into_any_element()
+            .on_click(cx.listener(|this, _event, window, cx| this.open_picker(window, cx)));
+
+        let Some(connection_id) = connection_id else {
+            return status.into_any_element();
+        };
+        let mode = if auto_commit {
+            ButtonLike::new("database-auto-commit")
+                .child(Label::new("Auto-commit").size(LabelSize::Small))
+                .tooltip(Tooltip::text(
+                    "Each statement commits on its own. Click to switch to manual commit.",
+                ))
+                .on_click(cx.listener(move |this, _event, _window, cx| {
+                    this.toggle_auto_commit(connection_id, cx)
+                }))
+        } else {
+            ButtonLike::new("database-auto-commit")
+                .child(Label::new("Manual commit").size(LabelSize::Small).color(Color::Warning))
+                .tooltip(Tooltip::text(
+                    "Statements stay in one transaction until committed or rolled back. Click to switch to auto-commit.",
+                ))
+                .on_click(cx.listener(move |this, _event, _window, cx| {
+                    this.toggle_auto_commit(connection_id, cx)
+                }))
+        };
+
+        let mut row = h_flex().gap_1().child(status).child(mode);
+        if transaction_open {
+            row = row
+                .child(
+                    Label::new("\u{25CF} Transaction")
+                        .size(LabelSize::Small)
+                        .color(Color::Warning),
+                )
+                .child(
+                    ButtonLike::new("database-commit")
+                        .child(Label::new("Commit").size(LabelSize::Small))
+                        .tooltip(Tooltip::text("Commit the open transaction"))
+                        .on_click(cx.listener(move |this, _event, _window, cx| {
+                            this.end_transaction(connection_id, true, cx)
+                        })),
+                )
+                .child(
+                    ButtonLike::new("database-rollback")
+                        .child(Label::new("Rollback").size(LabelSize::Small))
+                        .tooltip(Tooltip::text("Roll back the open transaction"))
+                        .on_click(cx.listener(move |this, _event, _window, cx| {
+                            this.end_transaction(connection_id, false, cx)
+                        })),
+                );
+        }
+        row.into_any_element()
     }
 }
 

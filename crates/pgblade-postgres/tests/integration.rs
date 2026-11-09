@@ -2157,3 +2157,219 @@ fn derived_profile_connects_to_another_database_on_the_same_server() {
         CellValue::Text("pgblade_test_2".to_string())
     );
 }
+
+/// DDL runs on an auto-commit connection: inside a manual transaction a rollback would drop it.
+fn create_scratch_table(runtime: &Arc<Runtime>, table: &str) {
+    let session = connect_with(runtime, &test_profile());
+    runtime.block_on(async {
+        session
+            .execute_user(&format!("CREATE TABLE {table} (id int)"), 500)
+            .await
+            .unwrap();
+    });
+}
+
+fn manual_session(runtime: &Arc<Runtime>) -> Arc<dyn DatabaseSession> {
+    let session = connect_with(runtime, &test_profile());
+    session.set_auto_commit(false);
+    session
+}
+
+/// Counts through the session itself, so it sees the rows of the session's open transaction.
+/// Only valid while that transaction is open; a manual session's SELECT does not end it.
+async fn count_in_transaction(session: &dyn DatabaseSession, table: &str) -> usize {
+    let outcome = session
+        .execute_user(&format!("SELECT id FROM {table}"), 500)
+        .await
+        .unwrap();
+    rows_of(outcome).0.len()
+}
+
+/// Counts through a fresh auto-commit connection. Counting on the manual session would open a
+/// transaction that holds a lock on the table and blocks the scratch table's drop.
+fn count_rows(runtime: &Arc<Runtime>, table: &str) -> usize {
+    let session = connect_with(runtime, &test_profile());
+    runtime.block_on(async {
+        let outcome = session
+            .execute_user(&format!("SELECT id FROM {table}"), 500)
+            .await
+            .unwrap();
+        rows_of(outcome).0.len()
+    })
+}
+
+#[test]
+fn manual_mode_rollback_discards_statements_of_the_open_transaction() {
+    let runtime = test_runtime();
+    if !require_test_db(&runtime) {
+        return;
+    }
+    let session = manual_session(&runtime);
+    let table = unique_table("t_manual_rollback");
+    let _scratch = ScratchTable {
+        runtime: runtime.clone(),
+        name: table.clone(),
+    };
+    create_scratch_table(&runtime, &table);
+    runtime.block_on(async {
+        session
+            .execute_user(&format!("INSERT INTO {table} VALUES (1)"), 500)
+            .await
+            .unwrap();
+        session
+            .execute_user(&format!("INSERT INTO {table} VALUES (2)"), 500)
+            .await
+            .unwrap();
+        assert!(session.in_transaction());
+        assert_eq!(count_in_transaction(session.as_ref(), &table).await, 2);
+    });
+
+    runtime.block_on(session.rollback()).unwrap();
+    assert!(!session.in_transaction());
+    assert_eq!(count_rows(&runtime, &table), 0);
+}
+
+#[test]
+fn manual_mode_commit_persists_the_open_transaction() {
+    let runtime = test_runtime();
+    if !require_test_db(&runtime) {
+        return;
+    }
+    let session = manual_session(&runtime);
+    let table = unique_table("t_manual_commit");
+    let _scratch = ScratchTable {
+        runtime: runtime.clone(),
+        name: table.clone(),
+    };
+    create_scratch_table(&runtime, &table);
+    runtime.block_on(async {
+        session
+            .execute_user(&format!("INSERT INTO {table} VALUES (7)"), 500)
+            .await
+            .unwrap();
+    });
+    runtime.block_on(session.commit()).unwrap();
+    assert!(!session.in_transaction());
+
+    assert_eq!(count_rows(&runtime, &table), 1);
+}
+
+#[test]
+fn manual_mode_commit_closes_an_open_cursor_first() {
+    let runtime = test_runtime();
+    if !require_test_db(&runtime) {
+        return;
+    }
+    let session = manual_session(&runtime);
+    let table = unique_table("t_manual_cursor_commit");
+    let _scratch = ScratchTable {
+        runtime: runtime.clone(),
+        name: table.clone(),
+    };
+    create_scratch_table(&runtime, &table);
+    runtime.block_on(async {
+        session
+            .execute_user(&format!("INSERT INTO {table} VALUES (1), (2), (3)"), 500)
+            .await
+            .unwrap();
+        let page = session
+            .execute_user(&format!("SELECT id FROM {table} ORDER BY id"), 1)
+            .await
+            .unwrap();
+        assert!(cursor_token_of(&page).is_some());
+    });
+    runtime.block_on(session.commit()).unwrap();
+    assert!(!session.in_transaction());
+    assert_eq!(count_rows(&runtime, &table), 3);
+}
+
+#[test]
+fn manual_mode_cursor_does_not_commit_the_users_transaction() {
+    let runtime = test_runtime();
+    if !require_test_db(&runtime) {
+        return;
+    }
+    let session = manual_session(&runtime);
+    let table = unique_table("t_manual_cursor_keeps");
+    let _scratch = ScratchTable {
+        runtime: runtime.clone(),
+        name: table.clone(),
+    };
+    create_scratch_table(&runtime, &table);
+    runtime.block_on(async {
+        session
+            .execute_user(&format!("INSERT INTO {table} VALUES (1)"), 500)
+            .await
+            .unwrap();
+        // A select that runs to exhaustion closes its cursor; the transaction must stay open.
+        session
+            .execute_user(&format!("SELECT id FROM {table}"), 500)
+            .await
+            .unwrap();
+        assert!(session.in_transaction());
+    });
+    runtime.block_on(session.rollback()).unwrap();
+    assert_eq!(count_rows(&runtime, &table), 0);
+}
+
+#[test]
+fn manual_mode_typed_commit_and_rollback_update_tracked_state() {
+    let runtime = test_runtime();
+    if !require_test_db(&runtime) {
+        return;
+    }
+    let session = manual_session(&runtime);
+    let table = unique_table("t_manual_typed");
+    let _scratch = ScratchTable {
+        runtime: runtime.clone(),
+        name: table.clone(),
+    };
+    create_scratch_table(&runtime, &table);
+    runtime.block_on(async {
+        session
+            .execute_user(&format!("INSERT INTO {table} VALUES (1)"), 500)
+            .await
+            .unwrap();
+        assert!(session.in_transaction());
+        session.execute_user("COMMIT", 500).await.unwrap();
+        assert!(!session.in_transaction());
+
+        session
+            .execute_user(&format!("INSERT INTO {table} VALUES (2)"), 500)
+            .await
+            .unwrap();
+        assert!(session.in_transaction());
+        session.execute_user("ROLLBACK", 500).await.unwrap();
+        assert!(!session.in_transaction());
+    });
+    assert_eq!(count_rows(&runtime, &table), 1);
+}
+
+#[test]
+fn manual_mode_apply_changes_uses_savepoint_and_keeps_transaction_open() {
+    let runtime = test_runtime();
+    if !require_test_db(&runtime) {
+        return;
+    }
+    let session = manual_session(&runtime);
+    let table = unique_table("t_manual_apply");
+    let _scratch = ScratchTable {
+        runtime: runtime.clone(),
+        name: table.clone(),
+    };
+    create_scratch_table(&runtime, &table);
+    runtime.block_on(async {
+        let affected = session
+            .apply_changes(vec![planned(
+                &format!("INSERT INTO {table} VALUES (5)"),
+                None,
+            )])
+            .await
+            .unwrap();
+        assert_eq!(affected, vec![1]);
+        assert!(session.in_transaction());
+        assert_eq!(count_in_transaction(session.as_ref(), &table).await, 1);
+    });
+    runtime.block_on(session.rollback()).unwrap();
+    assert_eq!(count_rows(&runtime, &table), 0);
+}

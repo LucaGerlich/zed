@@ -48,6 +48,9 @@ actions!(
         FormatSql,
         ViewHistory,
         Disconnect,
+        ToggleAutoCommit,
+        CommitTransaction,
+        RollbackTransaction,
         KillBackend,
         SearchObjects,
         DatabaseInfo,
@@ -210,6 +213,36 @@ pub fn init(cx: &mut App) {
             workspace.register_action(|workspace, _: &Disconnect, window, cx| {
                 if let Some(conn_panel) = workspace.panel::<ConnectionPanel>(cx) {
                     conn_panel.update(cx, |panel, cx| panel.disconnect_selected(window, cx));
+                }
+            });
+
+            workspace.register_action(|workspace, _: &ToggleAutoCommit, _window, cx| {
+                if let Some(conn_panel) = workspace.panel::<ConnectionPanel>(cx) {
+                    conn_panel.update(cx, |panel, cx| {
+                        if let Some(choice) = panel.active_editor_binding() {
+                            panel.toggle_auto_commit(choice.id, cx);
+                        }
+                    });
+                }
+            });
+
+            workspace.register_action(|workspace, _: &CommitTransaction, _window, cx| {
+                if let Some(conn_panel) = workspace.panel::<ConnectionPanel>(cx) {
+                    conn_panel.update(cx, |panel, cx| {
+                        if let Some(choice) = panel.active_editor_binding() {
+                            panel.end_transaction(choice.id, true, cx);
+                        }
+                    });
+                }
+            });
+
+            workspace.register_action(|workspace, _: &RollbackTransaction, _window, cx| {
+                if let Some(conn_panel) = workspace.panel::<ConnectionPanel>(cx) {
+                    conn_panel.update(cx, |panel, cx| {
+                        if let Some(choice) = panel.active_editor_binding() {
+                            panel.end_transaction(choice.id, false, cx);
+                        }
+                    });
                 }
             });
 

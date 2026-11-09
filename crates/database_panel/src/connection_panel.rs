@@ -1,4 +1,3 @@
-use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -45,8 +44,7 @@ use crate::editor_binding::{
 };
 use crate::navigator_key::{Category, NodeKey, Section};
 use crate::table_data_editor::{
-    EditorSource, PendingSaveCountdown, TableDataEditor, TableMeta, TableTarget,
-    open_table_data_editor,
+    EditorSource, TableDataEditor, TableMeta, TableTarget, open_table_data_editor,
 };
 
 /// A complete string literal for `value`, valid under either setting of
@@ -365,15 +363,66 @@ impl PanelServices {
     }
 }
 
-/// Runs the disconnect that a save was holding back, once the last save has applied.
-fn disconnect_when_saved(
-    panel: &WeakEntity<ConnectionPanel>,
-    connection_id: ConnectionId,
-    cx: &mut App,
-) {
-    if let Err(error) = panel.update(cx, |panel, cx| panel.disconnect(connection_id, cx)) {
-        tracing::warn!(%error, "connection panel closed before the saved disconnect ran");
+/// What a close (disconnect or delete) is for. Both first resolve pending edits and an open
+/// transaction on the connection.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CloseIntent {
+    Disconnect,
+    Delete,
+}
+
+/// What still has to be resolved before a connection closes. Pending edits come first: saving
+/// them runs inside the open transaction, so the transaction prompt follows the edit prompt.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ClosePrompt {
+    Clear,
+    PendingEdits,
+    OpenTransaction,
+}
+
+fn next_close_prompt(has_pending_edits: bool, has_open_transaction: bool) -> ClosePrompt {
+    match (has_pending_edits, has_open_transaction) {
+        (true, _) => ClosePrompt::PendingEdits,
+        (false, true) => ClosePrompt::OpenTransaction,
+        (false, false) => ClosePrompt::Clear,
     }
+}
+
+const SAVE_NOT_APPLIED: &str =
+    "The table edits were not saved, so the connection stays open. The table editor shows why.";
+
+/// Saves every editor and waits until each save has applied. A save that fails or is cancelled
+/// drops its callback unsent, which the closed channel reports here.
+async fn save_editors_and_wait(
+    editors: &[Entity<TableDataEditor>],
+    cx: &mut AsyncWindowContext,
+) -> bool {
+    let mut applied = Vec::with_capacity(editors.len());
+    for editor in editors {
+        let (sender, receiver) = futures::channel::oneshot::channel::<()>();
+        let started = editor.update_in(cx, |editor, window, cx| {
+            editor.start_save(
+                window,
+                cx,
+                Box::new(move |_: &mut App| {
+                    if sender.send(()).is_err() {
+                        tracing::warn!("save applied after the close prompt was dismissed");
+                    }
+                }),
+            );
+        });
+        if let Err(error) = started {
+            tracing::warn!(%error, "table editor closed before its save started");
+        }
+        applied.push(receiver);
+    }
+    let mut all_applied = true;
+    for receiver in applied {
+        if receiver.await.is_err() {
+            all_applied = false;
+        }
+    }
+    all_applied
 }
 
 pub fn register(workspace: &mut Workspace) {
@@ -403,6 +452,8 @@ struct PendingAction {
 struct ActiveConnection {
     profile: ConnectionProfile,
     session: Arc<dyn DatabaseSession>,
+    // Mirrors the session's mode; the session is switched whenever this changes
+    auto_commit: bool,
     // Never read: held so the ssh process lives until this connection is dropped
     _ssh_tunnel: Option<SshTunnel>,
     schema_tree: Option<SchemaTree>,
@@ -1368,6 +1419,7 @@ impl ConnectionPanel {
                                 ActiveConnection {
                                     profile: connect_profile,
                                     session,
+                                    auto_commit: true,
                                     _ssh_tunnel: tunnel,
                                     schema_tree: None,
                                     connected_at: std::time::Instant::now(),
@@ -2363,32 +2415,85 @@ impl ConnectionPanel {
         cx.notify();
     }
 
-    /// Disconnects, but first asks what to do with table editors that hold pending changes on
-    /// the connection: save them, discard them, or cancel. A save that does not apply keeps the
-    /// connection open.
+    /// Disconnects after resolving pending table edits and an open transaction on the connection.
     pub fn request_disconnect(
         &mut self,
         connection_id: ConnectionId,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.resolve_before_close(connection_id, CloseIntent::Disconnect, window, cx);
+    }
+
+    /// Runs the close that `intent` names once nothing blocks it. Pending table edits are saved
+    /// or discarded first, then an open transaction is committed or rolled back. A failed save
+    /// or transaction end keeps the connection open and reports why.
+    fn resolve_before_close(
+        &mut self,
+        connection_id: ConnectionId,
+        intent: CloseIntent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let dirty = self.editors_with_pending_changes(connection_id, cx);
+        let session = self.session(connection_id);
+        let transaction_open = session
+            .as_ref()
+            .is_some_and(|session| session.in_transaction());
+        match next_close_prompt(!dirty.is_empty(), transaction_open) {
+            ClosePrompt::Clear => self.finish_close(connection_id, intent, window, cx),
+            ClosePrompt::PendingEdits => {
+                self.prompt_pending_edits(dirty, connection_id, intent, window, cx)
+            }
+            ClosePrompt::OpenTransaction => {
+                let Some(session) = session else {
+                    return;
+                };
+                self.prompt_open_transaction(session, connection_id, intent, window, cx)
+            }
+        }
+    }
+
+    fn editors_with_pending_changes(
+        &self,
+        connection_id: ConnectionId,
+        cx: &App,
+    ) -> Vec<Entity<TableDataEditor>> {
         let Some(workspace) = self.workspace.upgrade() else {
-            self.disconnect(connection_id, cx);
-            return;
+            return Vec::new();
         };
-        let dirty: Vec<Entity<TableDataEditor>> = workspace
+        workspace
             .read(cx)
             .items_of_type::<TableDataEditor>(cx)
             .filter(|editor| editor.read(cx).has_pending_changes_on(connection_id))
-            .collect();
-        if dirty.is_empty() {
-            self.disconnect(connection_id, cx);
-            return;
+            .collect()
+    }
+
+    fn finish_close(
+        &mut self,
+        connection_id: ConnectionId,
+        intent: CloseIntent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match intent {
+            CloseIntent::Disconnect => self.disconnect(connection_id, cx),
+            CloseIntent::Delete => self.confirm_delete(connection_id, window, cx),
         }
+    }
+
+    fn prompt_pending_edits(
+        &mut self,
+        dirty: Vec<Entity<TableDataEditor>>,
+        connection_id: ConnectionId,
+        intent: CloseIntent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let answer = window.prompt(
             PromptLevel::Warning,
             "Table edits are pending on this connection",
-            Some("Save them before disconnecting, discard them, or cancel the disconnect."),
+            Some("Save them, discard them, or cancel."),
             &["Save", "Discard", "Cancel"],
             cx,
         );
@@ -2399,37 +2504,81 @@ impl ConnectionPanel {
             };
             match choice {
                 0 => {
-                    let countdown = Rc::new(RefCell::new(PendingSaveCountdown::new(dirty.len())));
-                    for editor in dirty {
-                        let countdown = Rc::clone(&countdown);
-                        let panel = panel.clone();
-                        let started = editor.update_in(cx, |editor, window, cx| {
-                            editor.start_save(
-                                window,
-                                cx,
-                                Box::new(move |cx: &mut App| {
-                                    if countdown.borrow_mut().finish_one() {
-                                        disconnect_when_saved(&panel, connection_id, cx);
-                                    }
-                                }),
-                            );
-                        });
-                        if let Err(error) = started {
-                            tracing::warn!(%error, "table editor closed before the disconnect saved it");
+                    if !save_editors_and_wait(&dirty, cx).await {
+                        if let Err(error) = panel.update(cx, |panel, cx| {
+                            panel.report_error(SAVE_NOT_APPLIED.to_string(), cx)
+                        }) {
+                            tracing::warn!(%error, "connection panel closed before the save error was shown");
                         }
+                        return;
                     }
                 }
                 1 => {
                     for editor in dirty {
                         editor.update(cx, |editor, cx| editor.discard_pending_changes(cx));
                     }
-                    if let Err(error) = panel.update(cx, |panel, cx| {
-                        panel.disconnect(connection_id, cx);
+                }
+                _ => return,
+            }
+            if let Err(error) = panel.update_in(cx, |panel, window, cx| {
+                panel.resolve_before_close(connection_id, intent, window, cx);
+            }) {
+                tracing::warn!(%error, "connection panel closed before the close resumed");
+            }
+        })
+        .detach();
+    }
+
+    fn prompt_open_transaction(
+        &mut self,
+        session: Arc<dyn DatabaseSession>,
+        connection_id: ConnectionId,
+        intent: CloseIntent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let answer = window.prompt(
+            PromptLevel::Warning,
+            "A transaction is open on this connection",
+            Some("Commit it, roll it back, or cancel."),
+            &["Commit", "Rollback", "Cancel"],
+            cx,
+        );
+        let panel = cx.entity().downgrade();
+        cx.spawn_in(window, async move |_, cx| {
+            let Ok(choice) = answer.await else {
+                return;
+            };
+            let commit = match choice {
+                0 => true,
+                1 => false,
+                _ => return,
+            };
+            let outcome = cx
+                .background_executor()
+                .spawn(async move {
+                    if commit {
+                        session.commit().await
+                    } else {
+                        session.rollback().await
+                    }
+                })
+                .await;
+            match outcome {
+                Ok(()) => {
+                    if let Err(error) = panel.update_in(cx, |panel, window, cx| {
+                        panel.resolve_before_close(connection_id, intent, window, cx);
                     }) {
-                        tracing::warn!(%error, "connection panel closed before the disconnect");
+                        tracing::warn!(%error, "connection panel closed before the close resumed");
                     }
                 }
-                _ => {}
+                Err(error) => {
+                    if let Err(update_error) = panel.update(cx, |panel, cx| {
+                        panel.report_error(format!("Could not end the transaction: {error}"), cx)
+                    }) {
+                        tracing::warn!(%update_error, "connection panel closed before the error was shown");
+                    }
+                }
             }
         })
         .detach();
@@ -2463,14 +2612,27 @@ impl ConnectionPanel {
         Some(format!("{}@{} ({uptime})", profile.database, profile.host))
     }
 
-    /// Asks before deleting. The profile is captured by id, so the answer
-    /// cannot delete a different row if the list changes while the prompt is open.
+    /// Deletes a saved connection after resolving its pending edits and open transaction, then
+    /// asks for confirmation. The profile is captured by id, so the answer cannot delete a
+    /// different row if the list changes while the prompt is open.
     fn delete_connection(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
         let Some(conn) = self.saved_connections.get(index) else {
             return;
         };
         let id = conn.id;
-        let message = format!("Delete connection '{}'?", conn.name);
+        self.resolve_before_close(id, CloseIntent::Delete, window, cx);
+    }
+
+    fn confirm_delete(&mut self, id: ConnectionId, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(name) = self
+            .saved_connections
+            .iter()
+            .find(|conn| conn.id == id)
+            .map(|conn| conn.name.clone())
+        else {
+            return;
+        };
+        let message = format!("Delete connection '{name}'?");
         let answer = window.prompt(
             PromptLevel::Warning,
             &message,
@@ -2578,6 +2740,56 @@ impl ConnectionPanel {
             );
         }
         None
+    }
+
+    /// Whether the connection commits each statement itself (auto-commit) or keeps one
+    /// transaction open until it is committed or rolled back.
+    pub fn auto_commit(&self, connection_id: ConnectionId) -> bool {
+        self.connections
+            .get(connection_id)
+            .is_some_and(|connection| connection.auto_commit)
+    }
+
+    pub fn toggle_auto_commit(&mut self, connection_id: ConnectionId, cx: &mut Context<Self>) {
+        let Some(connection) = self.connections.get_mut(connection_id) else {
+            return;
+        };
+        connection.auto_commit = !connection.auto_commit;
+        connection.session.set_auto_commit(connection.auto_commit);
+        cx.notify();
+    }
+
+    /// Commits or rolls back the open transaction of a connection. A failure is reported
+    /// and leaves the transaction as the session tracks it.
+    pub fn end_transaction(
+        &mut self,
+        connection_id: ConnectionId,
+        commit: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(session) = self.session(connection_id) else {
+            return;
+        };
+        cx.spawn(async move |this, cx| {
+            let outcome = cx
+                .background_executor()
+                .spawn(async move {
+                    if commit {
+                        session.commit().await
+                    } else {
+                        session.rollback().await
+                    }
+                })
+                .await;
+            if let Err(error) = outcome {
+                this.update(cx, |panel, cx| {
+                    panel.report_error(format!("Could not end the transaction: {error}"), cx)
+                })
+                .ok();
+            }
+            this.update(cx, |_, cx| cx.notify()).ok();
+        })
+        .detach();
     }
 
     pub fn disconnect_selected(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -5345,8 +5557,8 @@ impl Panel for ConnectionPanel {
 #[cfg(test)]
 mod tests {
     use super::{
-        LegacyPasswordMigration, legacy_password_migrations, qualified_name_sql,
-        schema_and_table_literals, sql_string_literal,
+        ClosePrompt, LegacyPasswordMigration, legacy_password_migrations, next_close_prompt,
+        qualified_name_sql, schema_and_table_literals, sql_string_literal,
     };
     use pgblade_core::connection::{
         ConnectionId, ConnectionProfile, Environment, SshConfig, SslMode,
@@ -5637,5 +5849,13 @@ mod tests {
     fn invalid_port_field_is_an_error_not_the_default() {
         assert!(parse_port("54x32", 5432).is_err());
         assert!(parse_port("70000", 5432).is_err());
+    }
+
+    #[test]
+    fn close_resolves_pending_edits_before_an_open_transaction() {
+        assert_eq!(next_close_prompt(true, true), ClosePrompt::PendingEdits);
+        assert_eq!(next_close_prompt(true, false), ClosePrompt::PendingEdits);
+        assert_eq!(next_close_prompt(false, true), ClosePrompt::OpenTransaction);
+        assert_eq!(next_close_prompt(false, false), ClosePrompt::Clear);
     }
 }

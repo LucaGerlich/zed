@@ -105,7 +105,8 @@ pub trait DatabaseSession: Send + Sync {
     ///
     /// Outside an explicit user transaction the statements run inside their own
     /// `BEGIN`/`COMMIT`. Inside one, they run inside a savepoint so the user's
-    /// transaction stays open. Any failure, including an UPDATE or DELETE that does
+    /// transaction stays open. In manual commit mode the user's transaction is opened first
+    /// when none is open, and stays open afterwards. Any failure, including an UPDATE or DELETE that does
     /// not affect exactly `expected_rows`, undoes every statement of the batch.
     /// Returns the affected row count of each statement.
     async fn apply_changes(
@@ -126,6 +127,20 @@ pub trait DatabaseSession: Send + Sync {
 
     /// Whether the user connection is inside an explicit transaction.
     fn in_transaction(&self) -> bool;
+
+    /// Switches the user connection between auto-commit (each statement is its own
+    /// transaction, the initial mode) and manual commit (statements accumulate in one
+    /// open transaction until `commit` or `rollback`). Switching does not end an open
+    /// transaction.
+    fn set_auto_commit(&self, enabled: bool);
+
+    /// Commits the open user transaction. Closes an open result cursor first. A no-op
+    /// when no transaction is open.
+    async fn commit(&self) -> Result<(), QueryError>;
+
+    /// Rolls back the open user transaction. Closes an open result cursor first. A no-op
+    /// when no transaction is open.
+    async fn rollback(&self) -> Result<(), QueryError>;
 
     /// Check that the metadata connection responds.
     async fn ping(&self) -> Result<(), QueryError>;
