@@ -306,7 +306,10 @@ mod tests {
     #[test]
     fn late_connect_with_an_open_parent_inserts_or_focuses_existing() {
         let (parent, existing) = (ConnectionId::new(), ConnectionId::new());
-        assert_eq!(late_connect(Some(parent), false, true, None), LateConnect::Insert);
+        assert_eq!(
+            late_connect(Some(parent), false, true, None),
+            LateConnect::Insert
+        );
         assert_eq!(
             late_connect(Some(parent), false, true, Some(existing)),
             LateConnect::Existing(existing)
