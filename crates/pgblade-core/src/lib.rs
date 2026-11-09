@@ -1,5 +1,6 @@
 pub mod classifier;
 pub mod connection;
+pub mod data_edit;
 pub mod driver;
 pub mod error;
 pub mod event;
@@ -8,6 +9,7 @@ pub mod query;
 pub mod result;
 pub mod safety;
 pub mod schema;
+pub mod sql_quote;
 pub mod sql_split;
 pub mod ssh;
 pub mod storage;
