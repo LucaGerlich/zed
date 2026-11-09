@@ -2451,7 +2451,8 @@ impl ConnectionPanel {
                 let Some(session) = session else {
                     return;
                 };
-                self.prompt_open_transaction(session, connection_id, intent, window, cx)
+                let aborted = session.transaction_aborted();
+                self.prompt_open_transaction(session, aborted, connection_id, intent, window, cx)
             }
         }
     }
@@ -2531,29 +2532,38 @@ impl ConnectionPanel {
         .detach();
     }
 
+    /// An aborted transaction cannot commit, so the prompt offers Rollback and Cancel only.
     fn prompt_open_transaction(
         &mut self,
         session: Arc<dyn DatabaseSession>,
+        aborted: bool,
         connection_id: ConnectionId,
         intent: CloseIntent,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let answer = window.prompt(
-            PromptLevel::Warning,
-            "A transaction is open on this connection",
-            Some("Commit it, roll it back, or cancel."),
-            &["Commit", "Rollback", "Cancel"],
-            cx,
-        );
+        let (title, detail, labels): (&str, &str, &[&str]) = if aborted {
+            (
+                "The open transaction failed and cannot commit",
+                "Roll it back, or cancel the close.",
+                &["Rollback", "Cancel"],
+            )
+        } else {
+            (
+                "A transaction is open on this connection",
+                "Commit it, roll it back, or cancel.",
+                &["Commit", "Rollback", "Cancel"],
+            )
+        };
+        let answer = window.prompt(PromptLevel::Warning, title, Some(detail), labels, cx);
         let panel = cx.entity().downgrade();
         cx.spawn_in(window, async move |_, cx| {
             let Ok(choice) = answer.await else {
                 return;
             };
-            let commit = match choice {
-                0 => true,
-                1 => false,
+            let commit = match (aborted, choice) {
+                (false, 0) => true,
+                (false, 1) | (true, 0) => false,
                 _ => return,
             };
             let outcome = cx

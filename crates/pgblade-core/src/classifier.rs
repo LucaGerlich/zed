@@ -229,6 +229,8 @@ pub enum TransactionEffect {
     End,
     /// Leaves the transaction block only when the statement succeeds.
     EndOnSuccess,
+    /// Rolls back to a savepoint: the transaction stays open, and is usable again after it.
+    RollbackToSavepoint,
 }
 
 pub fn transaction_effect(sql: &str) -> TransactionEffect {
@@ -236,6 +238,9 @@ pub fn transaction_effect(sql: &str) -> TransactionEffect {
     let word = |index: usize| words.get(index).map(String::as_str);
     match word(0) {
         Some("BEGIN" | "START") => TransactionEffect::Begin,
+        Some("ROLLBACK") if rollback_targets_savepoint(word(1), word(2)) => {
+            TransactionEffect::RollbackToSavepoint
+        }
         Some("COMMIT" | "END" | "ABORT" | "ROLLBACK") => match word(1) {
             Some("TO" | "PREPARED") => TransactionEffect::None,
             Some("AND") if word(2) != Some("NO") => TransactionEffect::None,
@@ -246,25 +251,98 @@ pub fn transaction_effect(sql: &str) -> TransactionEffect {
     }
 }
 
+/// `ROLLBACK [WORK | TRANSACTION] TO [SAVEPOINT] name`.
+fn rollback_targets_savepoint(second: Option<&str>, third: Option<&str>) -> bool {
+    match second {
+        Some("TO") => true,
+        Some("WORK" | "TRANSACTION") => third == Some("TO"),
+        _ => false,
+    }
+}
+
 /// The command name when Postgres refuses the statement inside a transaction block.
 pub fn non_transactional_command(sql: &str) -> Option<String> {
     let words = leading_words(sql, 5);
     let word = |index: usize| words.get(index).map(String::as_str);
-    let has = |expected: &str| words.iter().any(|candidate| candidate == expected);
     match word(0)? {
         "VACUUM" => Some("VACUUM".to_string()),
         "ALTER" if word(1) == Some("SYSTEM") => Some("ALTER SYSTEM".to_string()),
         verb @ ("CREATE" | "DROP") => match word(1) {
             Some(object @ ("DATABASE" | "TABLESPACE")) => Some(format!("{verb} {object}")),
-            _ if has("INDEX") && has("CONCURRENTLY") => Some(format!("{verb} INDEX CONCURRENTLY")),
+            _ if index_is_concurrent(&words) => Some(format!("{verb} INDEX CONCURRENTLY")),
             _ => None,
         },
-        "REINDEX" => ["CONCURRENTLY", "DATABASE", "SYSTEM"]
-            .into_iter()
-            .find(|option| has(option))
-            .map(|option| format!("REINDEX {option}")),
+        "REINDEX" => reindex_command(&significant_tokens(sql)),
         _ => None,
     }
+}
+
+/// `CREATE [UNIQUE] INDEX CONCURRENTLY` and `DROP INDEX CONCURRENTLY`: CONCURRENTLY directly
+/// follows the INDEX keyword.
+fn index_is_concurrent(words: &[String]) -> bool {
+    words
+        .iter()
+        .take(3)
+        .position(|word| word == "INDEX")
+        .and_then(|index| words.get(index + 1))
+        .is_some_and(|word| word == "CONCURRENTLY")
+}
+
+/// `REINDEX [ ( option, ... ) ] { INDEX | TABLE | SCHEMA | DATABASE | SYSTEM } [ CONCURRENTLY ] name`.
+/// The object kind is the word right after the option list, so a table named `database` is not
+/// a database reindex.
+fn reindex_command(tokens: &[Token]) -> Option<String> {
+    let mut position = 1;
+    let mut concurrently = false;
+    if matches!(tokens.get(position), Some(Token::LParen)) {
+        loop {
+            position += 1;
+            match tokens.get(position)? {
+                Token::RParen => {
+                    position += 1;
+                    break;
+                }
+                token if token_word(token).as_deref() == Some("CONCURRENTLY") => {
+                    concurrently = true;
+                }
+                _ => {}
+            }
+        }
+    }
+    let kind = token_word_at(tokens, position)?;
+    if token_word_at(tokens, position + 1).as_deref() == Some("CONCURRENTLY") {
+        concurrently = true;
+    }
+    match kind.as_str() {
+        "DATABASE" | "SYSTEM" => Some(format!("REINDEX {kind}")),
+        "INDEX" | "TABLE" | "SCHEMA" if concurrently => Some("REINDEX CONCURRENTLY".to_string()),
+        _ => None,
+    }
+}
+
+/// The statement's tokens without whitespace, so punctuation keeps its position.
+fn significant_tokens(sql: &str) -> Vec<Token> {
+    let dialect = PostgreSqlDialect {};
+    Tokenizer::new(&dialect, sql)
+        .tokenize()
+        .map(|tokens| {
+            tokens
+                .into_iter()
+                .filter(|token| !matches!(token, Token::Whitespace(_)))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn token_word(token: &Token) -> Option<String> {
+    match token {
+        Token::Word(word) => Some(word.value.to_ascii_uppercase()),
+        _ => None,
+    }
+}
+
+fn token_word_at(tokens: &[Token], position: usize) -> Option<String> {
+    tokens.get(position).and_then(token_word)
 }
 
 /// Whether the statement can be wrapped in `DECLARE ... CURSOR FOR` so its
@@ -501,8 +579,16 @@ mod tests {
         assert_eq!(transaction_effect("ROLLBACK"), End);
         assert_eq!(transaction_effect("ABORT"), End);
         assert_eq!(transaction_effect("ROLLBACK WORK"), End);
-        assert_eq!(transaction_effect("ROLLBACK TO SAVEPOINT a"), None);
-        assert_eq!(transaction_effect("ROLLBACK TO a"), None);
+        assert_eq!(
+            transaction_effect("ROLLBACK TO SAVEPOINT a"),
+            RollbackToSavepoint
+        );
+        assert_eq!(transaction_effect("ROLLBACK TO a"), RollbackToSavepoint);
+        assert_eq!(
+            transaction_effect("ROLLBACK WORK TO SAVEPOINT a"),
+            RollbackToSavepoint
+        );
+        assert_eq!(transaction_effect("ROLLBACK PREPARED 'x'"), None);
         assert_eq!(transaction_effect("COMMIT PREPARED 'x'"), None);
         assert_eq!(transaction_effect("ROLLBACK PREPARED 'x'"), None);
         assert_eq!(transaction_effect("COMMIT AND CHAIN"), None);
@@ -681,6 +767,29 @@ mod tests {
             non_transactional_command("DROP TABLESPACE ts").as_deref(),
             Some("DROP TABLESPACE")
         );
+    }
+
+    #[test]
+    fn reindex_forms_are_classified_by_their_object_kind_and_options() {
+        assert_eq!(
+            non_transactional_command("REINDEX (CONCURRENTLY) TABLE t").as_deref(),
+            Some("REINDEX CONCURRENTLY")
+        );
+        assert_eq!(
+            non_transactional_command("REINDEX (VERBOSE, CONCURRENTLY) INDEX i").as_deref(),
+            Some("REINDEX CONCURRENTLY")
+        );
+        assert_eq!(
+            non_transactional_command("REINDEX (VERBOSE) DATABASE d").as_deref(),
+            Some("REINDEX DATABASE")
+        );
+        assert_eq!(
+            non_transactional_command("REINDEX SYSTEM").as_deref(),
+            Some("REINDEX SYSTEM")
+        );
+        assert_eq!(non_transactional_command("REINDEX TABLE database"), None);
+        assert_eq!(non_transactional_command("REINDEX TABLE t"), None);
+        assert_eq!(non_transactional_command("REINDEX INDEX i"), None);
     }
 
     #[test]

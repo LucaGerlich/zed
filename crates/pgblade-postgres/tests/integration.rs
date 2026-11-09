@@ -2464,6 +2464,7 @@ fn manual_mode_runs_vacuum_without_a_transaction_and_refuses_it_inside_one() {
             "unexpected message: {refused}"
         );
         assert!(session.in_transaction());
+        assert!(!session.transaction_aborted());
     });
     runtime.block_on(session.rollback()).unwrap();
     assert_eq!(count_rows(&runtime, &table), 0);
@@ -2542,4 +2543,40 @@ fn schema_tree_flags_identity_and_generated_columns() {
     assert!(!plain.identity);
     assert!(!plain.identity_always);
     assert!(!plain.generated);
+}
+
+#[test]
+fn rollback_to_savepoint_clears_the_aborted_state_and_commit_persists() {
+    let runtime = test_runtime();
+    if !require_test_db(&runtime) {
+        return;
+    }
+    let session = manual_session(&runtime);
+    let table = unique_table("t_manual_savepoint");
+    let _scratch = ScratchTable {
+        runtime: runtime.clone(),
+        name: table.clone(),
+    };
+    create_scratch_table(&runtime, &table);
+    runtime.block_on(async {
+        session.execute_user("BEGIN", 500).await.unwrap();
+        session.execute_user("SAVEPOINT s", 500).await.unwrap();
+        assert!(session.execute_user("SELECT 1/0", 500).await.is_err());
+        assert!(session.transaction_aborted());
+
+        session
+            .execute_user("ROLLBACK TO SAVEPOINT s", 500)
+            .await
+            .unwrap();
+        assert!(session.in_transaction());
+        assert!(!session.transaction_aborted());
+
+        session
+            .execute_user(&format!("INSERT INTO {table} VALUES (4)"), 500)
+            .await
+            .unwrap();
+    });
+    runtime.block_on(session.commit()).unwrap();
+    assert!(!session.in_transaction());
+    assert_eq!(count_rows(&runtime, &table), 1);
 }

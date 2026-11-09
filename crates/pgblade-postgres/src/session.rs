@@ -149,13 +149,11 @@ impl UserConnection {
             return Err(failed_transaction_error());
         }
 
-        let result = if is_cursor_eligible(sql) {
+        if is_cursor_eligible(sql) {
             self.execute_cursor(&mut state, sql, page_size).await
         } else {
             self.execute_statement(sql).await
-        };
-        self.note_failure(&result);
-        result
+        }
     }
 
     /// Runs an ordinary statement that does not open a cursor. Statements that cannot run in a
@@ -177,12 +175,14 @@ impl UserConnection {
             self.open_user_transaction().await?;
         }
         let result = self.execute_direct(sql).await;
+        self.note_failure(&result);
         self.apply_transaction_effect(effect, result.is_ok());
         result
     }
 
-    /// Records that a statement failed inside the open transaction. Its server-side state is
-    /// aborted from then on.
+    /// Records that the server failed a statement inside the open transaction, which aborts
+    /// it. Refusals made here, before anything is sent, must not call this: the transaction is
+    /// still usable.
     fn note_failure<T>(&self, result: &Result<T, QueryError>) {
         if result.is_err() && self.in_transaction.load(Ordering::SeqCst) {
             self.transaction_failed.store(true, Ordering::SeqCst);
@@ -643,6 +643,9 @@ impl UserConnection {
             TransactionEffect::Begin if succeeded => self.set_in_transaction(true),
             TransactionEffect::End => self.set_in_transaction(false),
             TransactionEffect::EndOnSuccess if succeeded => self.set_in_transaction(false),
+            TransactionEffect::RollbackToSavepoint if succeeded => {
+                self.transaction_failed.store(false, Ordering::SeqCst)
+            }
             _ => {}
         }
     }
