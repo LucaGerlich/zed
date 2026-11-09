@@ -1212,7 +1212,7 @@ fn where_clause_matches_json_and_bytes_and_notes_skipped_columns() {
         row_predicate(&columns, &row),
         r#"-- note: columns "geo" could not be matched exactly
     "id" = 1
-    AND "payload"::jsonb = '{}'::jsonb
+    AND "payload"::text = '{}'
     AND "blob" = E'\\x01'::bytea"#
     );
 }
@@ -1357,5 +1357,15 @@ fn smart_label_survives_emoji_before_from() {
     assert_eq!(
         ResultPanel::smart_label("select '😀' from 😀t"),
         "SELECT 😀t"
+    );
+}
+
+#[test]
+fn where_clause_matches_json_by_exact_text() {
+    let columns = vec![text_column("payload")];
+    let row = vec![CellValue::Json(r#"{"a": 1, "a": 1}"#.to_string())];
+    assert_eq!(
+        row_predicate(&columns, &row),
+        r#""payload"::text = '{"a": 1, "a": 1}'"#
     );
 }

@@ -18,7 +18,7 @@ use pgblade_core::classifier::classify_sql;
 use pgblade_core::driver::DatabaseSession;
 use pgblade_core::error::QueryError;
 use pgblade_core::query::QueryClassification;
-use pgblade_core::result::{CellValue, ColumnMeta, ExecutionOutcome, ResultSet};
+use pgblade_core::result::{CellValue, ColumnMeta, ExecutionOutcome, METADATA_ROW_CAP, ResultSet};
 use pgblade_core::sql_split::leading_keyword;
 
 /// Rows requested per round trip for the first page and each "Load more".
@@ -2110,7 +2110,7 @@ impl ResultPanel {
         // Left: row count + timing (indicate truncation when has_more)
         let is_metadata = active.is_some_and(|t| t.origin == QueryOrigin::Metadata);
         let left_info = if grid_truncated && is_metadata {
-            format!("showing first 5,000 rows in {duration_ms}ms")
+            format!("showing first {METADATA_ROW_CAP} rows in {duration_ms}ms")
         } else if grid_truncated {
             format!("{total_row_count}+ rows (truncated at {MAX_GRID_ROWS}) in {duration_ms}ms")
         } else if has_more && is_filtered {
@@ -2888,9 +2888,10 @@ fn array_element(cell: &CellValue) -> String {
 }
 
 /// The WHERE condition that identifies `row`. Unsupported columns cannot be compared, so they are
-/// skipped and named in a leading comment. json is compared as jsonb, because the json type has
-/// no equality operator. When no column is left, the condition is FALSE so the statement can
-/// never match every row.
+/// skipped and named in a leading comment. json is compared as its exact text: jsonb equality
+/// would also match rows that differ only in whitespace, key order or duplicate keys, so a Delete
+/// or Update could touch rows the grid does not show. When no column is left, the condition is
+/// FALSE so the statement can never match every row.
 fn row_predicate(columns: &[ColumnMeta], row: &[CellValue]) -> String {
     let mut parts: Vec<String> = Vec::new();
     let mut skipped: Vec<String> = Vec::new();
@@ -2899,8 +2900,8 @@ fn row_predicate(columns: &[ColumnMeta], row: &[CellValue]) -> String {
         match cell {
             CellValue::Unsupported { .. } => skipped.push(name),
             CellValue::Null => parts.push(format!("{name} IS NULL")),
-            CellValue::Json(_) => {
-                parts.push(format!("{name}::jsonb = {}", cell_to_sql_literal(cell)))
+            CellValue::Json(text) => {
+                parts.push(format!("{name}::text = {}", sql_string_literal(text)))
             }
             value => parts.push(format!("{name} = {}", cell_to_sql_literal(value))),
         }

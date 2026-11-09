@@ -2734,6 +2734,9 @@ fn csv_delimiter(text: &str) -> char {
 /// end at CRLF or LF. Unquoted fields are trimmed; quoted fields keep their text as written.
 /// Blank lines are skipped.
 fn parse_csv_records(text: &str, delimiter: char) -> Result<Vec<Vec<CsvCell>>, CsvError> {
+    // Spreadsheet exports often start with a byte order mark that would otherwise end up in the
+    // first column name.
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
     let mut chars = text.chars().peekable();
     let mut records: Vec<Vec<CsvCell>> = Vec::new();
     while chars.peek().is_some() {
@@ -4453,7 +4456,17 @@ fn rls_template_action(
         );
         return;
     };
-    let table_literal = connection_panel::sql_string_literal(table);
+    let Some((schema_literal, table_name_literal)) =
+        connection_panel::schema_and_table_literals(table)
+    else {
+        show_result_message(
+            workspace,
+            "Select a table name on one line to generate SQL",
+            window,
+            cx,
+        );
+        return;
+    };
 
     let sql = format!(
         "-- Row Level Security for {table_sql}\n\n\
@@ -4470,7 +4483,7 @@ fn rls_template_action(
          \tTO readonly_role\n\
          \tUSING (true);\n\n\
          -- View policies\n\
-         SELECT * FROM pg_policies WHERE tablename = {table_literal};\n\n\
+         SELECT * FROM pg_policies WHERE schemaname = {schema_literal} AND tablename = {table_name_literal};\n\n\
          -- Disable RLS\n\
          -- ALTER TABLE {table_sql} DISABLE ROW LEVEL SECURITY;"
     );
@@ -5280,6 +5293,12 @@ mod tests {
                 vec![csv_text("x,1"), csv_text("line\nbreak\"q")],
             ]
         );
+    }
+
+    #[test]
+    fn csv_parser_drops_a_leading_byte_order_mark() {
+        let records = parse_csv_records("\u{feff}id,name\n1,x\n", ',').expect("parse");
+        assert_eq!(records[0], vec![csv_text("id"), csv_text("name")]);
     }
 
     #[test]
