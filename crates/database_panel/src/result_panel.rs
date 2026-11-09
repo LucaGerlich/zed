@@ -25,6 +25,7 @@ const LOAD_ALL_CHUNK_SIZE: usize = 5_000;
 /// The grid holds at most this many rows; "Load all" stops here.
 const MAX_GRID_ROWS: usize = 1_000_000;
 const STATEMENT_PREVIEW_CHARS: usize = 80;
+const OUTPUT_TAB_LABEL: &str = "Output";
 
 actions!(database_result_panel, [ToggleFocus, ToggleDataMasking]);
 
@@ -653,18 +654,32 @@ impl ResultPanel {
     fn finish_script(&mut self, log: ScriptLog, total: usize, cx: &mut Context<Self>) {
         self.end_operation(cx);
         if log.ran_command || total > 1 {
-            let tab_id = self.allocate_tab_id();
-            let output = ResultTab::new(
-                tab_id,
-                "Output".to_string(),
-                ResultState::Output(log.lines.join("\n")),
-            );
-            self.tabs.push(output);
+            self.show_script_output(log.lines.join("\n"));
         }
         if log.schema_changed {
             cx.emit(ResultPanelEvent::SchemaChanged);
         }
         cx.notify();
+    }
+
+    /// Shows the script log in the single Output tab, reusing it when a previous run created it.
+    fn show_script_output(&mut self, output: String) {
+        let state = ResultState::Output(output);
+        match self
+            .tabs
+            .iter()
+            .position(|tab| tab.label == OUTPUT_TAB_LABEL)
+        {
+            Some(index) => {
+                let tab_id = self.tabs[index].id;
+                self.set_tab_state(tab_id, state);
+                self.active_tab = index;
+            }
+            None => {
+                let tab_id = self.allocate_tab_id();
+                self.push_tab(ResultTab::new(tab_id, OUTPUT_TAB_LABEL.to_string(), state));
+            }
+        }
     }
 
     /// Close a tab's cursor on the user connection when that tab owns it.

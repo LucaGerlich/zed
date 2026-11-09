@@ -344,6 +344,62 @@ async fn insert_and_select_open_output_and_result_tabs(cx: &mut TestAppContext) 
 }
 
 #[gpui::test]
+async fn second_script_run_replaces_the_output_tab(cx: &mut TestAppContext) {
+    let runtime = new_runtime();
+    let session = Arc::new(FakeSession::default());
+    let panel = cx.new(ResultPanel::new);
+
+    panel.update(cx, |panel, cx| {
+        panel.run_statements(
+            vec![
+                "INSERT INTO alpha VALUES (1)".to_string(),
+                "SELECT * FROM alpha".to_string(),
+            ],
+            session.clone(),
+            runtime.clone(),
+            None,
+            cx,
+        );
+    });
+    wait_until(cx, &panel, |panel| idle(panel) && panel.tabs.len() == 2);
+
+    panel.update(cx, |panel, cx| {
+        panel.run_statements(
+            vec![
+                "INSERT INTO beta VALUES (2)".to_string(),
+                "INSERT INTO beta VALUES (3)".to_string(),
+            ],
+            session.clone(),
+            runtime.clone(),
+            None,
+            cx,
+        );
+    });
+    wait_until(cx, &panel, |panel| {
+        idle(panel) && output_text(panel).is_some_and(|text| text.contains("beta"))
+    });
+
+    panel.read_with(cx, |panel, _| {
+        let output_tabs: Vec<&super::ResultTab> = panel
+            .tabs
+            .iter()
+            .filter(|tab| tab.label == "Output")
+            .collect();
+        assert_eq!(output_tabs.len(), 1, "expected a single Output tab");
+        let text = output_text(panel).unwrap_or_default();
+        assert!(!text.contains("alpha"), "output kept the first run: {text}");
+        assert_eq!(panel.tabs[panel.active_tab].label, "Output");
+    });
+}
+
+fn output_text(panel: &ResultPanel) -> Option<String> {
+    panel.tabs.iter().find_map(|tab| match &tab.state {
+        ResultState::Output(text) if tab.label == "Output" => Some(text.clone()),
+        _ => None,
+    })
+}
+
+#[gpui::test]
 async fn script_stops_at_failing_statement(cx: &mut TestAppContext) {
     let runtime = new_runtime();
     let session = Arc::new(FakeSession::default());
