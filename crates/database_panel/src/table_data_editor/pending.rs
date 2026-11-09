@@ -234,3 +234,16 @@ pub(super) fn without_saved(
 pub(super) fn key_text(key: &RowKey) -> String {
     format!("{:?}", key.0)
 }
+
+/// The note shown while pending edits target rows the grid does not show.
+pub(super) fn off_page_note(count: usize) -> Option<String> {
+    match count {
+        0 => None,
+        1 => Some(
+            "1 pending change is on a row not currently shown \u{2014} see Preview SQL".to_string(),
+        ),
+        n => Some(format!(
+            "{n} pending changes are on rows not currently shown \u{2014} see Preview SQL"
+        )),
+    }
+}

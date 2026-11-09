@@ -14,6 +14,7 @@ use super::pending::{save_error_message, statement_targets, without_saved};
 use crate::run_with_confirmation;
 
 const DISCONNECTED_SAVE: &str = "Disconnected \u{2014} reconnect before saving";
+const BUSY_SAVE: &str = "A request is still running \u{2014} try again when it finishes";
 const OUTCOME_UNCERTAIN: &str =
     "The save outcome is uncertain \u{2014} refresh to see the current data before saving again";
 
@@ -137,7 +138,12 @@ impl TableDataEditor {
         on_applied: SaveCallback,
         cx: &mut Context<Self>,
     ) {
-        if self.busy || !self.can_load() {
+        if self.busy {
+            self.save_error = Some(BUSY_SAVE.to_string());
+            cx.notify();
+            return;
+        }
+        if !self.can_load() {
             self.save_error = Some(DISCONNECTED_SAVE.to_string());
             cx.notify();
             return;

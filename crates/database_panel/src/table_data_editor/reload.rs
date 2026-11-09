@@ -131,42 +131,6 @@ impl TableDataEditor {
     }
 }
 
-/// Counts the saves a disconnect waits for. The disconnect runs once every save has applied. A
-/// save that never applies leaves the count above zero, so the disconnect never runs.
-pub(crate) struct PendingSaveCountdown {
-    remaining: usize,
-}
-
-impl PendingSaveCountdown {
-    pub(crate) fn new(saves: usize) -> Self {
-        Self { remaining: saves }
-    }
-
-    /// Records one applied save. Returns true when it was the last one.
-    pub(crate) fn finish_one(&mut self) -> bool {
-        self.remaining = self.remaining.saturating_sub(1);
-        self.remaining == 0
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::PendingSaveCountdown;
-
-    #[test]
-    fn the_countdown_reports_done_only_after_every_save() {
-        let mut countdown = PendingSaveCountdown::new(2);
-        assert!(!countdown.finish_one());
-        assert!(countdown.finish_one());
-    }
-
-    #[test]
-    fn a_countdown_with_no_saves_is_done_only_when_asked_once_more() {
-        let mut countdown = PendingSaveCountdown::new(0);
-        assert!(countdown.finish_one());
-    }
-}
-
 #[cfg(test)]
 mod option_tests {
     use super::{ReloadChoice, reload_options};

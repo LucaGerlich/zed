@@ -1239,3 +1239,26 @@ async fn set_default_on_an_untouched_added_cell_records_nothing(cx: &mut TestApp
         );
     });
 }
+
+#[gpui::test]
+async fn edits_on_rows_that_left_the_page_are_counted(cx: &mut TestAppContext) {
+    let session = FakeSession::new(false);
+    let (editor, cx) = loaded_editor(cx, session.clone(), &keyed_tree(), Environment::Local).await;
+    editor.update_in(cx, |editor, window, cx| {
+        editor.select_cell(0, 1, cx);
+        editor.begin_inline_edit(window, cx);
+        type_into_inline_edit(editor, "closed", window, cx);
+        editor.commit_inline_edit(window, cx);
+        assert_eq!(editor.off_page_pending_rows(), 0);
+    });
+    session.queue_rows(vec![
+        vec![CellValue::Integer(2), CellValue::Text("open".to_string())],
+        vec![CellValue::Integer(3), CellValue::Text("open".to_string())],
+    ]);
+    editor.update_in(cx, |editor, _window, cx| editor.apply_inputs(cx));
+    cx.run_until_parked();
+    editor.read_with(cx, |editor, _| {
+        assert_eq!(editor.pending.change_count(), 1);
+        assert_eq!(editor.off_page_pending_rows(), 1);
+    });
+}

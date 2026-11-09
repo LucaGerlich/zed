@@ -94,6 +94,19 @@ impl TableDataEditor {
         }
     }
 
+    /// Pending edits and deletes on table rows that are not on the current page.
+    pub(super) fn off_page_pending_rows(&self) -> usize {
+        let updates = self.pending.updates().map(|(key, _)| key);
+        let deletes = self.pending.deletes().iter();
+        updates
+            .chain(deletes)
+            .filter(|key| {
+                self.resolve_row(&CellTarget::Existing((*key).clone()))
+                    .is_none()
+            })
+            .count()
+    }
+
     pub(super) fn selected_row(&self) -> Option<usize> {
         self.selected
             .as_ref()

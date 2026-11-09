@@ -30,7 +30,7 @@ use crate::result_panel::{
     PAGE_SIZE, close_cursor, cursor_after, format_query_error, run_on_runtime,
 };
 use editing::{CellFocus, InlineEdit, Overlay};
-use pending::new_pending;
+use pending::{new_pending, off_page_note};
 
 mod edit_view;
 mod editing;
@@ -38,8 +38,6 @@ mod overlay;
 mod pending;
 mod reload;
 mod save;
-
-pub(crate) use reload::PendingSaveCountdown;
 
 const NO_PRIMARY_KEY: &str = "No primary key \u{2014} read-only";
 const VIEW_READ_ONLY: &str = "Views are read-only";
@@ -754,6 +752,18 @@ impl Render for TableDataEditor {
                         .child(Label::new(text).size(LabelSize::XSmall).color(color)),
                 )
             })
+            .when_some(
+                off_page_note(self.off_page_pending_rows()),
+                |column, text| {
+                    column.child(
+                        div().px_2().py_1().child(
+                            Label::new(text)
+                                .size(LabelSize::XSmall)
+                                .color(Color::Warning),
+                        ),
+                    )
+                },
+            )
             .when_some(self.render_edit_strip(cx), |column, strip| {
                 column.child(strip)
             })
