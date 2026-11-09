@@ -635,6 +635,12 @@
     },
   },
   {
+    "context": "Editor && mode == full && (extension == sql || extension == psql || extension == pgsql)",
+    "bindings": {
+      "ctrl-enter": "database_panel::ExecuteQuery",
+    },
+  },
+  {
     "context": "Workspace",
     "bindings": {
       "alt-/": "which_key::ShowPendingBindings",
