@@ -1,10 +1,14 @@
+use std::fmt;
+
 use pgblade_core::connection::{ConnectionId, SslMode};
 
 pub const DEFAULT_POSTGRES_PORT: u16 = 5432;
 const PORT_RANGE_MESSAGE: &str = "Port must be a number between 1 and 65535";
+const CREDENTIAL_ENCODING_MESSAGE: &str =
+    "Characters like '/', '@' or '?' in the user name or password must be percent-encoded";
 
 /// Connection components parsed from a postgres:// or postgresql:// URL.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct ConnectionUrl {
     pub host: String,
     pub port: u16,
@@ -39,8 +43,9 @@ pub enum SaveIdentity {
 /// Parses a connection URL. Errors name the field that failed and never echo the input,
 /// so a password inside the URL cannot leak through an error message or log line.
 ///
-/// The first `/` ends the authority, so `?` and `@` inside the password are safe: the
-/// userinfo runs to the last `@` in the authority. A missing `sslmode` defaults to prefer, as in libpq.
+/// The authority ends at the first `/`, `?` or `#`. An `@` after that point is rejected
+/// rather than guessed at, so an unencoded separator in a password cannot send it to the
+/// wrong host. A missing `sslmode` defaults to prefer, as in libpq.
 pub fn parse_connection_url(input: &str) -> Result<ConnectionUrl, String> {
     let trimmed = input.trim();
     let rest = trimmed
@@ -48,23 +53,18 @@ pub fn parse_connection_url(input: &str) -> Result<ConnectionUrl, String> {
         .or_else(|| trimmed.strip_prefix("postgresql://"))
         .ok_or("URL must start with postgres:// or postgresql://")?;
 
-    let (authority, path_and_query) = match rest.find('/') {
-        Some(index) => (&rest[..index], &rest[index + 1..]),
-        None => (rest, ""),
-    };
-    let (userinfo, host_and_query) = authority.rsplit_once('@').unwrap_or(("", authority));
-    let (host_port, authority_query) = host_and_query
-        .split_once('?')
-        .unwrap_or((host_and_query, ""));
-    let (database, path_query) = path_and_query
-        .split_once('?')
-        .unwrap_or((path_and_query, ""));
-    let query = if path_query.is_empty() {
-        authority_query
-    } else {
-        path_query
-    };
+    let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let (authority, remainder) = rest.split_at(authority_end);
+    let remainder = remainder
+        .split_once('#')
+        .map_or(remainder, |(before_fragment, _)| before_fragment);
+    let (path_text, query) = remainder.split_once('?').unwrap_or((remainder, ""));
+    if path_text.contains('@') {
+        return Err(CREDENTIAL_ENCODING_MESSAGE.to_string());
+    }
+    let database = path_text.strip_prefix('/').unwrap_or(path_text);
 
+    let (userinfo, host_port) = authority.rsplit_once('@').unwrap_or(("", authority));
     let (username, password) = userinfo.split_once(':').unwrap_or((userinfo, ""));
     let (host, port) = split_host_and_port(host_port)?;
 
@@ -72,6 +72,9 @@ pub fn parse_connection_url(input: &str) -> Result<ConnectionUrl, String> {
     let mut ssl_root_cert = String::new();
     for pair in query.split('&').filter(|pair| !pair.is_empty()) {
         let (key, value) = pair.split_once('=').unwrap_or((pair, ""));
+        if key.contains('@') {
+            return Err(CREDENTIAL_ENCODING_MESSAGE.to_string());
+        }
         match key {
             "sslmode" => ssl_mode = parse_ssl_mode(&percent_decode(value, "sslmode")?)?,
             "sslrootcert" => ssl_root_cert = percent_decode(value, "sslrootcert")?,
@@ -88,6 +91,21 @@ pub fn parse_connection_url(input: &str) -> Result<ConnectionUrl, String> {
         ssl_mode,
         ssl_root_cert,
     })
+}
+
+impl fmt::Debug for ConnectionUrl {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("ConnectionUrl")
+            .field("host", &self.host)
+            .field("port", &self.port)
+            .field("database", &self.database)
+            .field("username", &self.username)
+            .field("password", &"<redacted>")
+            .field("ssl_mode", &self.ssl_mode)
+            .field("ssl_root_cert", &self.ssl_root_cert)
+            .finish()
+    }
 }
 
 /// Parses a port field. Empty means `default`; anything else must be a number from 1 to 65535.
@@ -122,6 +140,24 @@ pub fn validate_target(fields: &TargetFields<'_>) -> Result<u16, String> {
         return Err("Verify CA requires a root certificate".to_string());
     }
     Ok(port)
+}
+
+/// The password a test connection uses. An empty field on an edit means the keychain copy.
+/// A missing entry is an error: connecting with an empty password would only fail later and less clearly.
+pub fn password_for_test(
+    typed: String,
+    editing: bool,
+    stored: Option<Vec<u8>>,
+) -> Result<String, String> {
+    if !editing || !typed.is_empty() {
+        return Ok(typed);
+    }
+    match stored {
+        Some(bytes) => {
+            String::from_utf8(bytes).map_err(|_| "Stored password is not valid UTF-8".to_string())
+        }
+        None => Err("No stored password — enter it to test".to_string()),
+    }
 }
 
 /// Whether a root certificate path is read for this mode. The form shows its field only for these modes.
@@ -277,18 +313,98 @@ mod tests {
     }
 
     #[test]
-    fn question_mark_in_password_is_not_a_query_separator() {
-        let parsed = parse_connection_url("postgres://u:ab?cd@host/db").unwrap();
-        assert_eq!(parsed.password, "ab?cd");
-        assert_eq!(parsed.host, "host");
-        assert_eq!(parsed.port, 5432);
+    fn question_mark_in_password_is_rejected_without_connecting() {
+        let error = parse_connection_url("postgres://u:ab?cd@host/db").unwrap_err();
+        assert!(!error.contains("cd"));
+        assert!(!error.contains("ab"));
+    }
+
+    #[test]
+    fn slash_in_password_is_rejected_instead_of_changing_the_host() {
+        let error = parse_connection_url("postgres://u:p@ss/word@host/db").unwrap_err();
+        assert_eq!(error, CREDENTIAL_ENCODING_MESSAGE);
+    }
+
+    #[test]
+    fn question_mark_before_slash_ends_the_authority() {
+        let parsed = parse_connection_url("postgres://u@h?sslrootcert=/etc/ca.pem").unwrap();
+        assert_eq!(parsed.host, "h");
+        assert_eq!(parsed.database, "");
+        assert_eq!(parsed.ssl_root_cert, "/etc/ca.pem");
+        let fields = target(&parsed.host, "5432", "", "u", SslMode::Prefer, "");
+        assert_eq!(
+            validate_target(&fields),
+            Err("Database is required".to_string())
+        );
+    }
+
+    #[test]
+    fn at_sign_in_query_value_is_allowed() {
+        let parsed = parse_connection_url("postgres://u@h/db?application_name=a@b").unwrap();
         assert_eq!(parsed.database, "db");
     }
 
     #[test]
+    fn at_sign_in_query_key_is_rejected() {
+        let error = parse_connection_url("postgres://u@h/db?cd@host").unwrap_err();
+        assert_eq!(error, CREDENTIAL_ENCODING_MESSAGE);
+    }
+
+    #[test]
+    fn fragment_is_ignored() {
+        let parsed = parse_connection_url("postgres://u@h/db#frag").unwrap();
+        assert_eq!(parsed.database, "db");
+    }
+
+    #[test]
+    fn debug_output_redacts_password() {
+        let parsed = parse_connection_url("postgres://u:topsecret@h/db").unwrap();
+        let rendered = format!("{parsed:?}");
+        assert!(!rendered.contains("topsecret"));
+        assert!(rendered.contains("<redacted>"));
+    }
+
+    #[test]
+    fn test_uses_typed_password_when_present_or_not_editing() {
+        assert_eq!(
+            password_for_test("typed".into(), true, None),
+            Ok("typed".to_string())
+        );
+        assert_eq!(
+            password_for_test(String::new(), false, None),
+            Ok(String::new())
+        );
+    }
+
+    #[test]
+    fn test_reads_stored_password_for_edit_with_empty_field() {
+        assert_eq!(
+            password_for_test(String::new(), true, Some(b"stored".to_vec())),
+            Ok("stored".to_string())
+        );
+        assert_eq!(
+            password_for_test(String::new(), true, Some(Vec::new())),
+            Ok(String::new())
+        );
+    }
+
+    #[test]
+    fn test_refuses_empty_password_when_keychain_has_no_entry() {
+        assert_eq!(
+            password_for_test(String::new(), true, None),
+            Err("No stored password — enter it to test".to_string())
+        );
+    }
+
+    #[test]
+    fn test_rejects_stored_password_that_is_not_utf8() {
+        assert!(password_for_test(String::new(), true, Some(vec![0xff])).is_err());
+    }
+    #[test]
     fn errors_name_the_field_and_never_echo_input() {
-        let port = parse_connection_url("postgres://u:sekret?x@host:bad/db").unwrap_err();
+        let port = parse_connection_url("postgres://u:sekret@host:bad/db").unwrap_err();
         assert_eq!(port, "Port must be a number between 1 and 65535");
+        assert!(!port.contains("sekret"));
 
         let sslmode = parse_connection_url("postgres://u@h/d?sslmode=allow").unwrap_err();
         assert!(sslmode.starts_with("URL sslmode is not supported"));
@@ -298,7 +414,6 @@ mod tests {
         assert_eq!(encoding, "URL password contains invalid percent-encoding");
         assert!(!encoding.contains("p%zz"));
     }
-
     #[test]
     fn parses_ipv6_host_in_brackets() {
         let parsed = parse_connection_url("postgres://u@[::1]:5433/db").unwrap();

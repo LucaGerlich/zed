@@ -19,7 +19,7 @@ use picker::Picker;
 use tokio::runtime::Runtime;
 use workspace::Workspace;
 
-use crate::connection_form::parse_connection_url;
+use crate::connection_form::{parse_connection_url, stored_root_cert};
 use crate::editor_binding::editor_key;
 use pgblade_core::classifier::classify_sql;
 use pgblade_core::connection::{ConnectionId, ConnectionProfile, Environment, SshConfig};
@@ -3492,7 +3492,7 @@ fn detect_env_database_action(
                     Environment::Development
                 },
                 ssl_mode: parsed.ssl_mode,
-                ssl_root_cert: Some(parsed.ssl_root_cert.clone()).filter(|path| !path.is_empty()),
+                ssl_root_cert: stored_root_cert(parsed.ssl_mode, &parsed.ssl_root_cert),
                 read_only_default: file.contains("production"),
                 ssh: SshConfig::default(),
             };

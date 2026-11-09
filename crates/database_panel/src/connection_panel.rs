@@ -29,8 +29,8 @@ use pgblade_postgres::PostgresDriver;
 use crate::ResultPanel;
 use crate::SqlCompletionProvider;
 use crate::connection_form::{
-    SaveIdentity, TargetFields, parse_connection_url, parse_port, resolve_save_identity,
-    ssl_mode_uses_root_cert, stored_root_cert, validate_target,
+    SaveIdentity, TargetFields, parse_connection_url, parse_port, password_for_test,
+    resolve_save_identity, ssl_mode_uses_root_cert, stored_root_cert, validate_target,
 };
 use crate::connection_picker::ConnectionChoice;
 use crate::connection_registry::ConnectionRegistry;
@@ -969,6 +969,7 @@ impl ConnectionPanel {
         };
 
         // An empty password on an edit means the keychain copy, as it does on save
+        let editing = self.editing_connection_id.is_some();
         let stored_credentials_url = self
             .editing_connection_id
             .filter(|_| password.is_empty())
@@ -996,23 +997,24 @@ impl ConnectionPanel {
         cx.notify();
 
         cx.spawn(async move |this, cx| {
-            let resolved_password = match stored_credentials_url {
-                Some(credentials_url) if password.is_empty() => provider
-                    .read_credentials(&credentials_url, cx)
-                    .await
-                    .and_then(|stored| match stored {
-                        Some((_, bytes)) => String::from_utf8(bytes).map_err(anyhow::Error::from),
-                        None => Ok(String::new()),
-                    }),
-                _ => Ok(password),
-            };
-            let password = match resolved_password {
-                Ok(password) => password,
-                Err(error) => {
-                    this.update(cx, |panel, cx| {
-                        panel.error_message = Some(format!(
+            let resolved = match stored_credentials_url {
+                Some(credentials_url) if password.is_empty() => {
+                    match provider.read_credentials(&credentials_url, cx).await {
+                        Ok(entry) => {
+                            password_for_test(password, editing, entry.map(|(_, bytes)| bytes))
+                        }
+                        Err(error) => Err(format!(
                             "Could not read the password from the keychain: {error}"
-                        ));
+                        )),
+                    }
+                }
+                _ => password_for_test(password, editing, None),
+            };
+            let password = match resolved {
+                Ok(password) => password,
+                Err(message) => {
+                    this.update(cx, |panel, cx| {
+                        panel.error_message = Some(message);
                         cx.notify();
                     })
                     .ok();
