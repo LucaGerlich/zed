@@ -258,17 +258,9 @@ impl StatusItemView for DatabaseStatusItem {
     fn set_active_pane_item(
         &mut self,
         active_pane_item: Option<&dyn ItemHandle>,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        // Re-subscribe to the connection panel if it was not yet available
-        // when this status item was first created (panels may initialize late).
-        if self._observe_connection_panel.is_none()
-            && let Some(panel) = self.connection_panel(cx)
-        {
-            self._observe_connection_panel = Some(cx.observe(&panel, |_, _, cx| cx.notify()));
-        }
-
         let editor = active_pane_item.and_then(|item| item.act_as::<Editor>(cx));
         let buffer = editor.and_then(|editor| editor.read(cx).buffer().read(cx).as_singleton());
         let key = buffer.as_ref().map(|buffer| buffer_key(buffer, cx));
@@ -282,9 +274,54 @@ impl StatusItemView for DatabaseStatusItem {
                 },
             )
         });
-        if let Some(panel) = self.connection_panel(cx) {
+        // The status bar calls this from inside Workspace::update, where the workspace
+        // cannot be read, so the panel lookup waits until that update has ended.
+        cx.defer_in(window, move |this, _window, cx| {
+            let Some(panel) = this.connection_panel(cx) else {
+                return;
+            };
+            // Re-subscribe if the panel was not yet available when this item was created
+            // (panels may initialize late).
+            if this._observe_connection_panel.is_none() {
+                this._observe_connection_panel = Some(cx.observe(&panel, |_, _, cx| cx.notify()));
+            }
             panel.update(cx, |panel, cx| panel.set_active_editor(key, cx));
-        }
+        });
         cx.notify();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use gpui::{AppContext as _, TestAppContext};
+    use project::{FakeFs, Project};
+    use workspace::{AppState, Workspace};
+
+    use super::DatabaseStatusItem;
+
+    fn init_test(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            AppState::test(cx);
+            editor::init(cx);
+        });
+    }
+
+    #[gpui::test]
+    async fn adding_the_status_item_while_the_workspace_is_leased_does_not_panic(
+        cx: &mut TestAppContext,
+    ) {
+        init_test(cx);
+        let fs = FakeFs::new(cx.executor());
+        let project = Project::test(fs, [], cx).await;
+        let window = cx.add_window(|window, cx| Workspace::test_new(project.clone(), window, cx));
+        window
+            .update(cx, |workspace, window, cx| {
+                let item = cx.new(|cx| DatabaseStatusItem::new(workspace, cx));
+                workspace.status_bar().update(cx, |status_bar, cx| {
+                    status_bar.add_right_item(item, window, cx);
+                });
+            })
+            .expect("workspace window");
+        cx.run_until_parked();
     }
 }
