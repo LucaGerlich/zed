@@ -169,3 +169,14 @@ Plan: `docs/pgblade-plans/m2-connections.md`.
 - [x] Connection form: name, read-only, all SSL modes + root cert, URL paste (strict, password never echoed), validation, duplicate/edit/delete with confirmation; `.env` detection only pre-fills the form
 - [x] Other databases on the same server as temporary derived connections (never persisted, inherit environment and credentials)
 - [x] Robust storage loading: row-by-row, unreadable rows isolated, fail-closed SSH config, unknown environment → production
+
+## Phase 10: PgBlade IDE — M3 Data editor (2026-11-09) -- COMPLETED
+Plan: `docs/pgblade-plans/m3-data-editor.md`.
+- [x] Pure edit model (`pgblade-core::data_edit`): pending updates/inserts/deletes with stable row ids, primary-key-keyed UPDATE/DELETE, catalog type names validated, hostile identifiers and values escaped
+- [x] `apply_changes` on the user connection: one transaction (or a savepoint inside the user's transaction), every UPDATE/DELETE must hit exactly one row, rollback on any error or mismatch, cancellation-safe
+- [x] Shared data grid extracted from the result panel (per-cell overrides for highlighting)
+- [x] Table data editor tab (double-click / "Open data" / "Edit data" on a result): server-side WHERE and ORDER BY, cursor paging, one tab per connection and table, cursor closed with the tab
+- [x] Inline editing, Set NULL / DEFAULT / empty string, add and delete rows, revert cell/selection/all, highlighted pending changes with a counter, SQL preview, save through the production confirmation
+- [x] Tables without a primary key open read-only; generated and `GENERATED ALWAYS` identity columns are not editable
+- [x] Unchanged cells are never written; edits stay on their rows across reloads; uncertain save outcomes block further saves until discarded
+- [x] PostgreSQL 12 or newer required (refused at connect time with a clear error)
