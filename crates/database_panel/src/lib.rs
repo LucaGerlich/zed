@@ -1501,7 +1501,7 @@ fn import_csv_action(workspace: &mut Workspace, window: &mut Window, cx: &mut Co
 
     let col_list = headers
         .iter()
-        .map(|h| format!("\"{}\"", h))
+        .map(|h| connection_panel::quoted_identifier(h))
         .collect::<Vec<_>>()
         .join(", ");
 
@@ -1751,8 +1751,8 @@ fn dump_schema_action(workspace: &mut Workspace, window: &mut Window, cx: &mut C
         // Sequences first
         for seq in &schema.sequences {
             ddl.push_str(&format!(
-                "CREATE SEQUENCE IF NOT EXISTS \"{}\".\"{}\";\n\n",
-                schema.info.name, seq.name
+                "CREATE SEQUENCE IF NOT EXISTS {};\n\n",
+                connection_panel::qualified_table_name(&schema.info.name, &seq.name)
             ));
         }
 
@@ -1767,12 +1767,14 @@ fn dump_schema_action(workspace: &mut Workspace, window: &mut Window, cx: &mut C
                 let cols = idx
                     .columns
                     .iter()
-                    .map(|c| format!("\"{}\"", c))
+                    .map(|c| connection_panel::quoted_identifier(c))
                     .collect::<Vec<_>>()
                     .join(", ");
                 ddl.push_str(&format!(
-                    "CREATE {unique}INDEX IF NOT EXISTS \"{}\" ON \"{}\".\"{}\" USING {} ({cols});\n",
-                    idx.name, schema.info.name, table.info.name, idx.index_type
+                    "CREATE {unique}INDEX IF NOT EXISTS {} ON {} USING {} ({cols});\n",
+                    connection_panel::quoted_identifier(&idx.name),
+                    connection_panel::qualified_table_name(&schema.info.name, &table.info.name),
+                    connection_panel::index_method_sql(&idx.index_type)
                 ));
             }
             ddl.push('\n');
@@ -2686,7 +2688,7 @@ fn import_csv_execute_action(
     let headers: Vec<&str> = header_line.split(delimiter).map(|h| h.trim()).collect();
     let col_list = headers
         .iter()
-        .map(|h| format!("\"{}\"", h))
+        .map(|h| connection_panel::quoted_identifier(h))
         .collect::<Vec<_>>()
         .join(", ");
 
@@ -2770,8 +2772,8 @@ fn snippet_select_join_action(
         for table in &schema.tables {
             if !table.foreign_keys.is_empty() {
                 sql.push_str(&format!(
-                    "    \"{}\".\"{}\" t1\n",
-                    schema.info.name, table.info.name
+                    "    {} t1\n",
+                    connection_panel::qualified_table_name(&schema.info.name, &table.info.name)
                 ));
 
                 for fk in &table.foreign_keys {
@@ -2781,9 +2783,12 @@ fn snippet_select_join_action(
                         .first()
                         .map(|s| s.as_str())
                         .unwrap_or("?");
+                    let referenced = connection_panel::quoted_identifier(&fk.referenced_table);
                     sql.push_str(&format!(
-                        "    LEFT JOIN \"{}\" ON t1.\"{}\" = \"{}\".\"{}\"  -- {}\n",
-                        fk.referenced_table, col, fk.referenced_table, ref_col, fk.name
+                        "    LEFT JOIN {referenced} ON t1.{} = {referenced}.{}  -- {}\n",
+                        connection_panel::quoted_identifier(col),
+                        connection_panel::quoted_identifier(ref_col),
+                        fk.name.replace(['\r', '\n'], " ")
                     ));
                 }
                 found = true;
@@ -4485,108 +4490,126 @@ fn generate_crud_action(
     };
     let table = selected.trim().to_string();
 
-    // Try to get columns from schema
-    let columns = workspace.panel::<ConnectionPanel>(cx).and_then(|cp| {
+    let matched = workspace.panel::<ConnectionPanel>(cx).and_then(|cp| {
         let panel = cp.read(cx);
         let tree = panel.schema_tree()?;
         for schema in &tree.schemas {
             for t in schema.tables.iter().chain(schema.views.iter()) {
                 if t.info.name == table || t.info.qualified_name() == table {
-                    return Some(t.columns.clone());
+                    let table_sql =
+                        connection_panel::qualified_table_name(&schema.info.name, &t.info.name);
+                    return Some((table_sql, t.columns.clone()));
                 }
             }
         }
         None
     });
 
-    let mut sql = format!("-- CRUD Operations for {table}\n\n");
+    let sql = match matched {
+        Some((table_sql, columns)) => crud_templates(&table, &table_sql, Some(columns.as_slice())),
+        None => crud_templates(&table, &connection_panel::quoted_identifier(&table), None),
+    };
+    insert_into_editor(workspace, &sql, window, cx);
+}
 
-    if let Some(cols) = &columns {
-        let all_cols = cols
-            .iter()
-            .map(|c| format!("\"{}\"", c.name))
-            .collect::<Vec<_>>()
-            .join(", ");
-        let non_pk_cols: Vec<&pgblade_core::schema::ColumnInfo> =
-            cols.iter().filter(|c| !c.is_primary_key).collect();
-        let pk_cols: Vec<&pgblade_core::schema::ColumnInfo> =
-            cols.iter().filter(|c| c.is_primary_key).collect();
-
-        // SELECT
-        sql.push_str(&format!("-- READ\nSELECT {all_cols}\nFROM {table}\nWHERE "));
-        if let Some(pk) = pk_cols.first() {
-            sql.push_str(&format!("\"{}\" = $1", pk.name));
-        } else {
-            sql.push_str("/* condition */");
-        }
-        sql.push_str(";\n\n");
-
-        // INSERT
-        let insert_cols = non_pk_cols
-            .iter()
-            .map(|c| format!("\"{}\"", c.name))
-            .collect::<Vec<_>>()
-            .join(", ");
-        let placeholders: Vec<String> = (1..=non_pk_cols.len()).map(|i| format!("${i}")).collect();
-        sql.push_str(&format!(
-            "-- CREATE\nINSERT INTO {table} ({insert_cols})\nVALUES ({})\nRETURNING *;\n\n",
-            placeholders.join(", ")
-        ));
-
-        // UPDATE
-        let set_clauses: Vec<String> = non_pk_cols
-            .iter()
-            .enumerate()
-            .map(|(i, c)| format!("\"{}\" = ${}", c.name, i + 1))
-            .collect();
-        sql.push_str(&format!(
-            "-- UPDATE\nUPDATE {table}\nSET {}\nWHERE ",
-            set_clauses.join(", ")
-        ));
-        if let Some(pk) = pk_cols.first() {
-            sql.push_str(&format!("\"{}\" = ${}", pk.name, non_pk_cols.len() + 1));
-        } else {
-            sql.push_str("/* condition */");
-        }
-        sql.push_str("\nRETURNING *;\n\n");
-
-        // DELETE
-        sql.push_str(&format!("-- DELETE\nDELETE FROM {table}\nWHERE "));
-        if let Some(pk) = pk_cols.first() {
-            sql.push_str(&format!("\"{}\" = $1", pk.name));
-        } else {
-            sql.push_str("/* condition */");
-        }
-        sql.push_str("\nRETURNING *;\n\n");
-
-        // UPSERT
-        if let Some(pk) = pk_cols.first() {
-            sql.push_str(&format!(
-                "-- UPSERT\nINSERT INTO {table} ({all_cols})\nVALUES ({})\nON CONFLICT (\"{}\") DO UPDATE SET\n{}\nRETURNING *;\n",
-                (1..=cols.len()).map(|i| format!("${i}")).collect::<Vec<_>>().join(", "),
-                pk.name,
-                non_pk_cols.iter().map(|c| format!("\"{}\" = EXCLUDED.\"{}\"", c.name, c.name)).collect::<Vec<_>>().join(", ")
-            ));
-        }
-    } else {
+/// CRUD statements for one table. `table_label` only appears in a comment, so its line breaks
+/// are flattened. `table_sql` is the already quoted table reference used in the statements.
+fn crud_templates(
+    table_label: &str,
+    table_sql: &str,
+    columns: Option<&[pgblade_core::schema::ColumnInfo]>,
+) -> String {
+    let label = table_label.replace(['\r', '\n'], " ");
+    let mut sql = format!("-- CRUD Operations for {label}\n\n");
+    let Some(cols) = columns else {
         sql.push_str(
             "-- Connect to a database and select a table name to generate schema-aware CRUD\n\n",
         );
         sql.push_str(&format!(
-            "-- READ\nSELECT * FROM {table} WHERE id = $1;\n\n"
+            "-- READ\nSELECT * FROM {table_sql} WHERE id = $1;\n\n"
         ));
         sql.push_str(&format!(
-            "-- CREATE\nINSERT INTO {table} (col1, col2) VALUES ($1, $2) RETURNING *;\n\n"
+            "-- CREATE\nINSERT INTO {table_sql} (col1, col2) VALUES ($1, $2) RETURNING *;\n\n"
         ));
         sql.push_str(&format!(
-            "-- UPDATE\nUPDATE {table} SET col1 = $1 WHERE id = $2 RETURNING *;\n\n"
+            "-- UPDATE\nUPDATE {table_sql} SET col1 = $1 WHERE id = $2 RETURNING *;\n\n"
         ));
         sql.push_str(&format!(
-            "-- DELETE\nDELETE FROM {table} WHERE id = $1 RETURNING *;\n"
+            "-- DELETE\nDELETE FROM {table_sql} WHERE id = $1 RETURNING *;\n"
+        ));
+        return sql;
+    };
+
+    let all_cols = cols
+        .iter()
+        .map(|c| connection_panel::quoted_identifier(&c.name))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let non_pk_cols: Vec<&pgblade_core::schema::ColumnInfo> =
+        cols.iter().filter(|c| !c.is_primary_key).collect();
+    let pk_name = cols
+        .iter()
+        .find(|c| c.is_primary_key)
+        .map(|c| connection_panel::quoted_identifier(&c.name));
+    let where_pk = |parameter: usize| match &pk_name {
+        Some(name) => format!("{name} = ${parameter}"),
+        None => "/* condition */".to_string(),
+    };
+    let read_where = where_pk(1);
+    let update_where = where_pk(non_pk_cols.len() + 1);
+    let insert_cols = non_pk_cols
+        .iter()
+        .map(|c| connection_panel::quoted_identifier(&c.name))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let insert_placeholders = (1..=non_pk_cols.len())
+        .map(|i| format!("${i}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let set_clauses = non_pk_cols
+        .iter()
+        .enumerate()
+        .map(|(index, c)| {
+            format!(
+                "{} = ${}",
+                connection_panel::quoted_identifier(&c.name),
+                index + 1
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(", ");
+
+    sql.push_str(&format!(
+        "-- READ\nSELECT {all_cols}\nFROM {table_sql}\nWHERE {read_where};\n\n"
+    ));
+    sql.push_str(&format!(
+        "-- CREATE\nINSERT INTO {table_sql} ({insert_cols})\nVALUES ({insert_placeholders})\nRETURNING *;\n\n"
+    ));
+    sql.push_str(&format!(
+        "-- UPDATE\nUPDATE {table_sql}\nSET {set_clauses}\nWHERE {update_where}\nRETURNING *;\n\n"
+    ));
+    sql.push_str(&format!(
+        "-- DELETE\nDELETE FROM {table_sql}\nWHERE {read_where}\nRETURNING *;\n\n"
+    ));
+
+    if let Some(pk) = &pk_name {
+        let all_placeholders = (1..=cols.len())
+            .map(|i| format!("${i}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let excluded = non_pk_cols
+            .iter()
+            .map(|c| {
+                let name = connection_panel::quoted_identifier(&c.name);
+                format!("{name} = EXCLUDED.{name}")
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
+        sql.push_str(&format!(
+            "-- UPSERT\nINSERT INTO {table_sql} ({all_cols})\nVALUES ({all_placeholders})\nON CONFLICT ({pk}) DO UPDATE SET\n{excluded}\nRETURNING *;\n"
         ));
     }
-
-    insert_into_editor(workspace, &sql, window, cx);
+    sql
 }
 
 /// Show database event triggers.
@@ -4874,6 +4897,27 @@ mod tests {
         );
         assert_eq!(empty_run_message(false, true), "No SQL statement at cursor");
         assert_eq!(empty_run_message(true, false), "No SQL statement at cursor");
+    }
+
+    #[test]
+    fn crud_templates_quote_table_and_column_names_with_quotes() {
+        let columns = vec![pgblade_core::schema::ColumnInfo {
+            name: "co\"l".to_string(),
+            data_type: "int4".to_string(),
+            nullable: false,
+            is_primary_key: true,
+            default_value: None,
+            ordinal_position: 1,
+        }];
+        let table_sql = connection_panel::qualified_table_name("pub\"lic", "we\"ird");
+        let sql = crud_templates("we\"ird", &table_sql, Some(&columns));
+        assert!(
+            sql.contains("FROM \"pub\"\"lic\".\"we\"\"ird\""),
+            "sql was: {sql}"
+        );
+        assert!(sql.contains("WHERE \"co\"\"l\" = $1"), "sql was: {sql}");
+        assert!(sql.contains("ON CONFLICT (\"co\"\"l\")"), "sql was: {sql}");
+        assert!(!sql.contains("\"co\"l\""), "sql was: {sql}");
     }
 
     #[test]

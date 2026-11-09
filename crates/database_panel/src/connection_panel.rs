@@ -47,12 +47,26 @@ pub(crate) fn escape_sql_identifier(s: &str) -> String {
 }
 
 /// Double-quoted SQL identifier with embedded quotes escaped.
-fn quoted_identifier(name: &str) -> String {
+pub(crate) fn quoted_identifier(name: &str) -> String {
     format!("\"{}\"", escape_sql_identifier(name))
 }
 
+/// Access method names such as btree or gin are emitted bare. Any other value is quoted so it
+/// cannot change the statement.
+pub(crate) fn index_method_sql(method: &str) -> String {
+    let is_plain_keyword = !method.is_empty()
+        && method.chars().all(|character| {
+            character.is_ascii_lowercase() || character.is_ascii_digit() || character == '_'
+        });
+    if is_plain_keyword {
+        method.to_string()
+    } else {
+        quoted_identifier(method)
+    }
+}
+
 /// Schema-qualified, quoted table name for generated SQL.
-fn qualified_table_name(schema: &str, table: &str) -> String {
+pub(crate) fn qualified_table_name(schema: &str, table: &str) -> String {
     format!("{}.{}", quoted_identifier(schema), quoted_identifier(table))
 }
 
@@ -1503,7 +1517,7 @@ impl ConnectionPanel {
                 unique,
                 quoted_identifier(&idx.name),
                 qualified_table_name(&table.info.schema, &table.info.name),
-                idx.index_type,
+                index_method_sql(&idx.index_type),
                 cols
             ));
         }
