@@ -279,14 +279,19 @@ fn parse_optional_text(value: &Value, field: &str) -> Result<Option<String>, Str
     }
 }
 
-/// A missing or empty SSH configuration means SSH is disabled. A non-empty value
-/// that does not parse makes the row unreadable, so no connection silently skips its tunnel.
+/// Every save writes the full SSH configuration as JSON, so a NULL or blank value is never
+/// legitimate and is reported as unreadable rather than as "SSH disabled". That would
+/// silently connect without a tunnel the user configured. The bare `{}` is the column
+/// default for rows created before the column existed; it carries no tunnel settings.
 fn parse_ssh_config(value: &Value) -> Result<SshConfig, String> {
     match value {
-        Value::Null => Ok(SshConfig::default()),
-        Value::Text(json) if json.trim().is_empty() => Ok(SshConfig::default()),
-        Value::Text(json) => serde_json::from_str(json)
-            .map_err(|error| format!("SSH configuration is unreadable: {error}")),
+        Value::Text(json) => match json.trim() {
+            "" => Err("SSH configuration is missing".to_string()),
+            "{}" => Ok(SshConfig::default()),
+            trimmed => serde_json::from_str(trimmed)
+                .map_err(|error| format!("SSH configuration is unreadable: {error}")),
+        },
+        Value::Null => Err("SSH configuration is missing".to_string()),
         _ => Err("SSH configuration is not text".to_string()),
     }
 }
@@ -531,7 +536,7 @@ mod corrupt_row_tests {
         let mut profile_names: Vec<&str> =
             loaded.profiles.iter().map(|p| p.name.as_str()).collect();
         profile_names.sort();
-        assert_eq!(profile_names, ["good", "null-ssh", "unknown-env"]);
+        assert_eq!(profile_names, ["good", "unknown-env"]);
         let mut unreadable_names: Vec<&str> =
             loaded.unreadable.iter().map(|u| u.name.as_str()).collect();
         unreadable_names.sort();
@@ -540,6 +545,7 @@ mod corrupt_row_tests {
             [
                 "bad-ssh",
                 "null-id",
+                "null-ssh",
                 "port-70000",
                 "text-port",
                 "unknown-ssl"
@@ -551,12 +557,37 @@ mod corrupt_row_tests {
             .find(|p| p.name == "unknown-env")
             .unwrap();
         assert_eq!(unknown_env.environment, Environment::Production);
-        let null_ssh = loaded
-            .profiles
-            .iter()
-            .find(|p| p.name == "null-ssh")
+    }
+
+    #[test]
+    fn null_ssh_config_is_unreadable_not_disabled() {
+        let storage = StorageManager::in_memory().unwrap();
+        storage
+            .save_connection(&sample_profile("nullable"))
             .unwrap();
-        assert!(!null_ssh.ssh.enabled);
+        corrupt(&storage, "nullable", "ssh_config = NULL");
+
+        let loaded = storage.load_connections().unwrap();
+
+        assert!(loaded.profiles.is_empty());
+        assert_eq!(loaded.unreadable.len(), 1);
+        assert!(
+            loaded.unreadable[0]
+                .reason
+                .contains("SSH configuration is missing")
+        );
+    }
+
+    #[test]
+    fn empty_json_object_ssh_config_disables_ssh() {
+        let storage = StorageManager::in_memory().unwrap();
+        storage.save_connection(&sample_profile("plain")).unwrap();
+        corrupt(&storage, "plain", "ssh_config = '{}'");
+
+        let loaded = storage.load_connections().unwrap();
+
+        assert_eq!(loaded.profiles.len(), 1);
+        assert!(!loaded.profiles[0].ssh.enabled);
     }
 
     #[test]
