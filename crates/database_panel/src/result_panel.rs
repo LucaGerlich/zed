@@ -162,6 +162,8 @@ pub struct ResultPanel {
     tab_id_counter: u64,
     /// The tab whose rows the open user-connection cursor feeds.
     cursor_owner: Option<u64>,
+    /// The session may hold a cursor this panel opened and has not yet closed.
+    cursor_open: bool,
     operation: Option<ActiveOperation>,
 }
 
@@ -200,6 +202,7 @@ impl ResultPanel {
             data_masking_enabled: false,
             tab_id_counter: 0,
             cursor_owner: None,
+            cursor_open: false,
             operation: None,
         }
     }
@@ -371,6 +374,7 @@ impl ResultPanel {
         ));
         // Executing a statement on the user connection replaces any open cursor.
         self.cursor_owner = None;
+        self.cursor_open = false;
         self.begin_operation(&context, true, "Running EXPLAIN ANALYZE...".to_string());
         cx.notify();
 
@@ -504,7 +508,8 @@ impl ResultPanel {
             return;
         }
         self.cursor_owner = None;
-        if !operation.cancellable {
+        let cursor_open = std::mem::take(&mut self.cursor_open);
+        if !operation.cancellable || !cursor_open {
             return;
         }
         let ActiveOperation {
@@ -536,6 +541,7 @@ impl ResultPanel {
     /// Returns false when cancellation was requested, after recording a Cancelled tab.
     fn begin_statement(&mut self, number: usize, total: usize, cx: &mut Context<Self>) -> bool {
         self.cursor_owner = None;
+        self.cursor_open = false;
         if self
             .operation
             .as_ref()
@@ -580,6 +586,7 @@ impl ResultPanel {
     fn open_rows_tab(&mut self, tab: ResultTab) {
         if tab.has_more {
             self.cursor_owner = Some(tab.id);
+            self.cursor_open = true;
         }
         self.push_tab(tab);
     }
@@ -610,6 +617,7 @@ impl ResultPanel {
         if self.operation.is_some() {
             return;
         }
+        self.cursor_open = false;
         let Some(context) = self
             .tabs
             .iter()
@@ -704,6 +712,7 @@ impl ResultPanel {
     ) {
         // Executing a statement on the user connection replaces any open cursor.
         self.cursor_owner = None;
+        self.cursor_open = false;
         self.set_tab_state(tab_id, ResultState::Loading);
         self.begin_operation(context, true, "Refreshing...".to_string());
         cx.notify();
@@ -732,8 +741,12 @@ impl ResultPanel {
         elapsed_ms: u128,
         cx: &mut Context<Self>,
     ) {
-        self.end_operation(cx);
         self.cursor_owner = None;
+        // A cancelled or successful page leaves the cursor open; anything else has closed it.
+        self.cursor_open = matches!(
+            &outcome,
+            Ok(ExecutionOutcome::Rows { has_more: true, .. }) | Err(QueryError::Cancelled)
+        );
         let state = match outcome {
             Ok(ExecutionOutcome::Rows {
                 columns,
@@ -761,6 +774,7 @@ impl ResultPanel {
             }
             Err(error) => ResultState::Error(format_query_error(&error)),
         };
+        self.end_operation(cx);
         self.set_tab_state(tab_id, state);
         cx.notify();
     }
@@ -806,7 +820,10 @@ impl ResultPanel {
         outcome: Result<ExecutionOutcome, QueryError>,
         cx: &mut Context<Self>,
     ) {
-        self.end_operation(cx);
+        self.cursor_open = matches!(
+            &outcome,
+            Ok(ExecutionOutcome::Rows { has_more: true, .. }) | Err(QueryError::Cancelled)
+        );
         match outcome {
             Ok(ExecutionOutcome::Rows { rows, has_more, .. }) => {
                 let state = append_to_grid(previous, rows);
@@ -835,6 +852,7 @@ impl ResultPanel {
                 self.set_tab_state(tab_id, ResultState::Error(format_query_error(&error)));
             }
         }
+        self.end_operation(cx);
         cx.notify();
     }
 
@@ -883,9 +901,9 @@ impl ResultPanel {
         drained: DrainedRows,
         cx: &mut Context<Self>,
     ) {
-        self.end_operation(cx);
-        // Draining always ends with the cursor closed or aborted.
+        // Draining ends with the cursor closed or aborted, except when cancelled mid-drain.
         self.cursor_owner = None;
+        self.cursor_open = matches!(&drained.error, Some(QueryError::Cancelled));
         let DrainedRows {
             rows,
             has_more,
@@ -905,6 +923,7 @@ impl ResultPanel {
             tab.has_more = has_more;
             tab.grid_truncated = truncated;
         }
+        self.end_operation(cx);
         cx.notify();
     }
 

@@ -17,14 +17,17 @@ use std::sync::Arc;
 use pgblade_core::sql_split::leading_keyword;
 use tokio::runtime::Runtime;
 
-use super::{ResultPanel, ResultPanelEvent, ResultState};
+use super::{PAGE_SIZE, ResultPanel, ResultPanelEvent, ResultState};
+
+const BIG_TABLE_ROWS: usize = 1_200;
 
 /// Scripted session: `SELECT ... big` pages through a cursor, `INSERT`/`CREATE` return commands,
 /// anything else fails with a syntax error.
 #[derive(Default)]
 struct FakeSession {
     executed: Mutex<Vec<String>>,
-    fetch_pages: Mutex<Vec<Vec<Vec<CellValue>>>>,
+    /// Rows already delivered by the open cursor, or None when no cursor is open.
+    cursor: Mutex<Option<usize>>,
     /// Holds the next `execute_user` for this statement until the sender fires.
     execute_gate: Mutex<Option<(String, oneshot::Receiver<()>)>>,
     /// Holds the next `fetch_more` until the sender fires.
@@ -35,10 +38,6 @@ struct FakeSession {
 impl FakeSession {
     fn executed(&self) -> Vec<String> {
         self.executed.lock().expect("executed lock").clone()
-    }
-
-    fn queue_fetch_page(&self, rows: Vec<Vec<CellValue>>) {
-        self.fetch_pages.lock().expect("fetch lock").push(rows);
     }
 
     fn gate_execute(&self, sql: &str, gate: oneshot::Receiver<()>) {
@@ -66,6 +65,13 @@ fn row(value: i64) -> Vec<CellValue> {
     vec![CellValue::Integer(value)]
 }
 
+/// Rows `delivered..` of the big table, at most `page_size`, and whether more follow.
+fn big_table_page(delivered: usize, page_size: usize) -> (Vec<Vec<CellValue>>, bool) {
+    let end = (delivered + page_size).min(BIG_TABLE_ROWS);
+    let rows = (delivered..end).map(|value| row(value as i64)).collect();
+    (rows, end < BIG_TABLE_ROWS)
+}
+
 // Mirrors the trait's error type, which is large by design in pgblade-core.
 #[allow(clippy::result_large_err)]
 fn unsupported<T>() -> Result<T, QueryError> {
@@ -87,7 +93,7 @@ impl DatabaseSession for FakeSession {
     async fn execute_user(
         &self,
         sql: &str,
-        _page_size: usize,
+        page_size: usize,
     ) -> Result<ExecutionOutcome, QueryError> {
         self.executed
             .lock()
@@ -117,12 +123,16 @@ impl DatabaseSession for FakeSession {
                 has_more: false,
                 truncated: false,
             }),
-            "SELECT" if sql.contains("big") => Ok(ExecutionOutcome::Rows {
-                columns: column(),
-                rows: vec![row(1)],
-                has_more: true,
-                truncated: false,
-            }),
+            "SELECT" if sql.contains("big") => {
+                let (rows, has_more) = big_table_page(0, page_size);
+                *self.cursor.lock().expect("cursor lock") = has_more.then_some(rows.len());
+                Ok(ExecutionOutcome::Rows {
+                    columns: column(),
+                    rows,
+                    has_more,
+                    truncated: false,
+                })
+            }
             "SELECT" => Ok(ExecutionOutcome::Rows {
                 columns: column(),
                 rows: vec![row(1)],
@@ -146,26 +156,29 @@ impl DatabaseSession for FakeSession {
         }
     }
 
-    async fn fetch_more(&self, _page_size: usize) -> Result<ExecutionOutcome, QueryError> {
+    async fn fetch_more(&self, page_size: usize) -> Result<ExecutionOutcome, QueryError> {
         let gate = self.fetch_gate.lock().expect("fetch gate lock").take();
         if let Some(receiver) = gate {
             receiver.await.ok();
         }
-        let page = self
-            .fetch_pages
-            .lock()
-            .expect("fetch lock")
-            .pop()
-            .unwrap_or_default();
+        let delivered = self.cursor.lock().expect("cursor lock").take();
+        let Some(delivered) = delivered else {
+            return Err(QueryError::Other {
+                message: "no open result cursor".to_string(),
+            });
+        };
+        let (rows, has_more) = big_table_page(delivered, page_size);
+        *self.cursor.lock().expect("cursor lock") = has_more.then_some(delivered + rows.len());
         Ok(ExecutionOutcome::Rows {
             columns: column(),
-            rows: page,
-            has_more: false,
+            rows,
+            has_more,
             truncated: false,
         })
     }
 
     async fn close_cursor(&self) -> Result<(), QueryError> {
+        *self.cursor.lock().expect("cursor lock") = None;
         self.closes.fetch_add(1, Ordering::SeqCst);
         Ok(())
     }
@@ -365,10 +378,9 @@ async fn script_stops_at_failing_statement(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
-async fn load_more_appends_rows_from_the_open_cursor(cx: &mut TestAppContext) {
+async fn load_more_appends_next_page(cx: &mut TestAppContext) {
     let runtime = new_runtime();
     let session = Arc::new(FakeSession::default());
-    session.queue_fetch_page(vec![row(2)]);
     let panel = cx.new(ResultPanel::new);
 
     panel.update(cx, |panel, cx| {
@@ -388,12 +400,48 @@ async fn load_more_appends_rows_from_the_open_cursor(cx: &mut TestAppContext) {
     wait_until(cx, &panel, idle);
 
     panel.read_with(cx, |panel, _| match &panel.tabs[0].state {
-        ResultState::Success { rows, .. } => assert_eq!(rows.len(), 2),
-        ResultState::Loading => panic!("load more still loading"),
+        ResultState::Success { rows, .. } => assert_eq!(rows.len(), 2 * PAGE_SIZE),
         ResultState::Error(message) => panic!("load more failed: {message}"),
         _ => panic!("expected the result grid after load more"),
     });
-    assert!(panel.read_with(cx, |panel, _| panel.cursor_owner.is_none()));
+    assert!(panel.read_with(cx, |panel, _| panel.cursor_owner.is_some()));
+    assert_eq!(session.closes(), 0);
+}
+
+#[gpui::test]
+async fn load_more_after_refresh_keeps_cursor_open(cx: &mut TestAppContext) {
+    let runtime = new_runtime();
+    let session = Arc::new(FakeSession::default());
+    let panel = cx.new(ResultPanel::new);
+
+    panel.update(cx, |panel, cx| {
+        panel.run_statements(
+            vec!["SELECT * FROM big_table".to_string()],
+            session.clone(),
+            runtime.clone(),
+            None,
+            cx,
+        );
+    });
+    wait_until(cx, &panel, |panel| {
+        idle(panel) && panel.cursor_owner.is_some()
+    });
+
+    panel.update(cx, |panel, cx| panel.refresh_current_tab(cx));
+    wait_until(cx, &panel, |panel| {
+        idle(panel) && panel.cursor_owner.is_some()
+    });
+    let closes_after_refresh = session.closes();
+
+    panel.update(cx, |panel, cx| panel.load_more(cx));
+    wait_until(cx, &panel, idle);
+
+    assert_eq!(session.closes(), closes_after_refresh);
+    panel.read_with(cx, |panel, _| match &panel.tabs[0].state {
+        ResultState::Success { rows, .. } => assert_eq!(rows.len(), 2 * PAGE_SIZE),
+        ResultState::Error(message) => panic!("load more failed: {message}"),
+        _ => panic!("expected the result grid after load more"),
+    });
 }
 
 #[gpui::test]
