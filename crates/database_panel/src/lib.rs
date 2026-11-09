@@ -207,9 +207,9 @@ pub fn init(cx: &mut App) {
             });
 
             // Register the Disconnect action on the workspace
-            workspace.register_action(|workspace, _: &Disconnect, _window, cx| {
+            workspace.register_action(|workspace, _: &Disconnect, window, cx| {
                 if let Some(conn_panel) = workspace.panel::<ConnectionPanel>(cx) {
-                    conn_panel.update(cx, |panel, cx| panel.disconnect_selected(cx));
+                    conn_panel.update(cx, |panel, cx| panel.disconnect_selected(window, cx));
                 }
             });
 

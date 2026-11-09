@@ -1,3 +1,4 @@
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -43,7 +44,10 @@ use crate::editor_binding::{
     repair_stored_bindings, resolve_editor_connection,
 };
 use crate::navigator_key::{Category, NodeKey, Section};
-use crate::table_data_editor::{EditorSource, TableMeta, TableTarget, open_table_data_editor};
+use crate::table_data_editor::{
+    EditorSource, PendingSaveCountdown, TableDataEditor, TableMeta, TableTarget,
+    open_table_data_editor,
+};
 
 /// A complete string literal for `value`, valid under either setting of
 /// standard_conforming_strings. Plain text is single-quoted. Text with a backslash becomes an
@@ -358,6 +362,17 @@ impl PanelServices {
             storage,
             runtime: Arc::new(runtime),
         })
+    }
+}
+
+/// Runs the disconnect that a save was holding back, once the last save has applied.
+fn disconnect_when_saved(
+    panel: &WeakEntity<ConnectionPanel>,
+    connection_id: ConnectionId,
+    cx: &mut App,
+) {
+    if let Err(error) = panel.update(cx, |panel, cx| panel.disconnect(connection_id, cx)) {
+        tracing::warn!(%error, "connection panel closed before the saved disconnect ran");
     }
 }
 
@@ -2348,6 +2363,78 @@ impl ConnectionPanel {
         cx.notify();
     }
 
+    /// Disconnects, but first asks what to do with table editors that hold pending changes on
+    /// the connection: save them, discard them, or cancel. A save that does not apply keeps the
+    /// connection open.
+    pub fn request_disconnect(
+        &mut self,
+        connection_id: ConnectionId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(workspace) = self.workspace.upgrade() else {
+            self.disconnect(connection_id, cx);
+            return;
+        };
+        let dirty: Vec<Entity<TableDataEditor>> = workspace
+            .read(cx)
+            .items_of_type::<TableDataEditor>(cx)
+            .filter(|editor| editor.read(cx).has_pending_changes_on(connection_id))
+            .collect();
+        if dirty.is_empty() {
+            self.disconnect(connection_id, cx);
+            return;
+        }
+        let answer = window.prompt(
+            PromptLevel::Warning,
+            "Table edits are pending on this connection",
+            Some("Save them before disconnecting, discard them, or cancel the disconnect."),
+            &["Save", "Discard", "Cancel"],
+            cx,
+        );
+        let panel = cx.entity().downgrade();
+        cx.spawn_in(window, async move |_, cx| {
+            let Ok(choice) = answer.await else {
+                return;
+            };
+            match choice {
+                0 => {
+                    let countdown = Rc::new(RefCell::new(PendingSaveCountdown::new(dirty.len())));
+                    for editor in dirty {
+                        let countdown = Rc::clone(&countdown);
+                        let panel = panel.clone();
+                        let started = editor.update_in(cx, |editor, window, cx| {
+                            editor.start_save(
+                                window,
+                                cx,
+                                Box::new(move |cx: &mut App| {
+                                    if countdown.borrow_mut().finish_one() {
+                                        disconnect_when_saved(&panel, connection_id, cx);
+                                    }
+                                }),
+                            );
+                        });
+                        if let Err(error) = started {
+                            tracing::warn!(%error, "table editor closed before the disconnect saved it");
+                        }
+                    }
+                }
+                1 => {
+                    for editor in dirty {
+                        editor.update(cx, |editor, cx| editor.discard_pending_changes(cx));
+                    }
+                    if let Err(error) = panel.update(cx, |panel, cx| {
+                        panel.disconnect(connection_id, cx);
+                    }) {
+                        tracing::warn!(%error, "connection panel closed before the disconnect");
+                    }
+                }
+                _ => {}
+            }
+        })
+        .detach();
+    }
+
     /// Drops a connection and every connection derived from it. Derived connections are
     /// session-only, so their editor bindings are forgotten with them.
     fn close_connections(&mut self, connection_id: ConnectionId) {
@@ -2493,9 +2580,9 @@ impl ConnectionPanel {
         None
     }
 
-    pub fn disconnect_selected(&mut self, cx: &mut Context<Self>) {
+    pub fn disconnect_selected(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(connection_id) = self.target_connection(cx) {
-            self.disconnect(connection_id, cx);
+            self.request_disconnect(connection_id, window, cx);
         }
     }
 
@@ -4358,9 +4445,9 @@ impl ConnectionPanel {
                                 .icon_color(Color::Muted)
                                 .style(ButtonStyle::Subtle)
                                 .tooltip(Tooltip::text("Disconnect"))
-                                .on_click(cx.listener(|this, _, _window, cx| {
+                                .on_click(cx.listener(|this, _, window, cx| {
                                     if let Some(connection_id) = this.active_connection_id() {
-                                        this.disconnect(connection_id, cx);
+                                        this.request_disconnect(connection_id, window, cx);
                                     }
                                 })),
                         )
@@ -4497,8 +4584,8 @@ impl ConnectionPanel {
             .icon_color(Color::Muted)
             .style(ButtonStyle::Subtle)
             .tooltip(Tooltip::text("Disconnect"))
-            .on_click(cx.listener(move |this, _, _window, cx| {
-                this.disconnect(connection_id, cx);
+            .on_click(cx.listener(move |this, _, window, cx| {
+                this.request_disconnect(connection_id, window, cx);
             })),
         };
         let connection_row = ListItem::new(SharedString::from(row_id.clone()))
@@ -4572,8 +4659,8 @@ impl ConnectionPanel {
                                 &disconnect_handle,
                                 window,
                                 cx,
-                                |panel, _window, cx| {
-                                    panel.disconnect(connection_id, cx);
+                                |panel, window, cx| {
+                                    panel.request_disconnect(connection_id, window, cx);
                                 },
                             );
                         })

@@ -1,44 +1,46 @@
-//! The save pipeline: confirmation, the transactional apply on the user connection, and what
-//! a finished save leaves behind.
+//! The save pipeline: confirmation, the transactional apply on the user connection, and what a
+//! finished save leaves behind.
 
 use std::sync::Arc;
 
 use gpui::{App, Context, Window};
 use tokio::runtime::Runtime;
 
-use pgblade_core::data_edit::{CellTarget, PlannedStatement, generate_statements};
-use pgblade_core::driver::{ApplyError, DatabaseSession};
+use pgblade_core::data_edit::{CellTarget, PendingChanges, PlannedStatement, generate_statements};
+use pgblade_core::driver::{ApplyError, ApplyErrorKind, DatabaseSession};
 
 use super::TableDataEditor;
-use super::pending::{new_pending, save_error_message, statement_targets};
+use super::pending::{save_error_message, statement_targets, without_saved};
 use crate::run_with_confirmation;
 
 const DISCONNECTED_SAVE: &str = "Disconnected \u{2014} reconnect before saving";
+const OUTCOME_UNCERTAIN: &str =
+    "The save outcome is uncertain \u{2014} refresh to see the current data before saving again";
 
 type SaveCallback = Box<dyn FnOnce(&mut App)>;
 
-/// Runs the apply on the runtime that owns the user connection. A join failure becomes an
-/// `ApplyError`, so the caller keeps the pending changes like any other failed save.
+/// Why a save produced no result. The database rejected the apply, or the task that ran it
+/// stopped before it reported back.
+/// Only the runtime path can stop, so the test build never constructs `Stopped`.
+#[cfg_attr(test, allow(dead_code))]
+pub(super) enum SaveFailure {
+    Apply(ApplyError),
+    Stopped(String),
+}
+
+/// Runs the apply on the runtime that owns the user connection.
 #[cfg(not(test))]
 async fn apply_on_runtime(
     runtime: &Runtime,
     session: Arc<dyn DatabaseSession>,
     statements: Vec<PlannedStatement>,
-) -> Result<Vec<u64>, ApplyError> {
+) -> Result<Vec<u64>, SaveFailure> {
     match runtime
         .spawn(async move { session.apply_changes(statements).await })
         .await
     {
-        Ok(result) => result,
-        Err(join_error) => Err(ApplyError {
-            statement_index: None,
-            statement: String::new(),
-            kind: pgblade_core::driver::ApplyErrorKind::Query(
-                pgblade_core::error::QueryError::Other {
-                    message: format!("runtime error: {join_error}"),
-                },
-            ),
-        }),
+        Ok(result) => result.map_err(SaveFailure::Apply),
+        Err(join_error) => Err(SaveFailure::Stopped(join_error.to_string())),
     }
 }
 
@@ -49,8 +51,11 @@ async fn apply_on_runtime(
     _runtime: &Runtime,
     session: Arc<dyn DatabaseSession>,
     statements: Vec<PlannedStatement>,
-) -> Result<Vec<u64>, ApplyError> {
-    session.apply_changes(statements).await
+) -> Result<Vec<u64>, SaveFailure> {
+    session
+        .apply_changes(statements)
+        .await
+        .map_err(SaveFailure::Apply)
 }
 
 impl TableDataEditor {
@@ -60,7 +65,7 @@ impl TableDataEditor {
 
     /// Confirms and runs the pending changes. `on_applied` runs once they are committed. It is
     /// dropped when the save fails or is cancelled, so a waiter sees that as a failure.
-    pub(super) fn start_save(
+    pub(crate) fn start_save(
         &mut self,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -68,6 +73,11 @@ impl TableDataEditor {
     ) {
         if self.pending.is_empty() {
             on_applied(cx);
+            return;
+        }
+        if self.save_uncertain {
+            self.save_error = Some(OUTCOME_UNCERTAIN.to_string());
+            cx.notify();
             return;
         }
         if !self.can_load() {
@@ -96,6 +106,7 @@ impl TableDataEditor {
             .iter()
             .map(|statement| statement.sql.clone())
             .collect();
+        let saved = self.pending.clone();
         let weak = cx.entity().downgrade();
         run_with_confirmation(
             &texts,
@@ -107,19 +118,22 @@ impl TableDataEditor {
                 // Confirmation can run synchronously while this editor is already being
                 // updated, so the save starts once that update has finished.
                 cx.defer(move |cx| {
-                    weak.update(cx, |editor, cx| {
-                        editor.run_save(statements, targets, on_applied, cx);
-                    })
-                    .ok();
+                    let started = weak.update(cx, |editor, cx| {
+                        editor.run_save(statements, targets, saved, on_applied, cx);
+                    });
+                    if let Err(error) = started {
+                        tracing::warn!(%error, "table editor closed before its save started");
+                    }
                 });
             },
         );
     }
 
-    pub(super) fn run_save(
+    fn run_save(
         &mut self,
         statements: Vec<PlannedStatement>,
         targets: Vec<CellTarget>,
+        saved: PendingChanges,
         on_applied: SaveCallback,
         cx: &mut Context<Self>,
     ) {
@@ -138,40 +152,72 @@ impl TableDataEditor {
         let runtime = Arc::clone(&self.runtime);
         cx.spawn(async move |this, cx| {
             let outcome = apply_on_runtime(&runtime, session, statements).await;
-            this.update(cx, |editor, cx| {
-                editor.finish_save(outcome, &targets, on_applied, cx);
-            })
-            .ok();
+            let finished = this.update(cx, |editor, cx| {
+                editor.finish_save(outcome, &targets, &saved, on_applied, cx);
+            });
+            if let Err(error) = finished {
+                tracing::warn!(%error, "table editor closed before its save finished");
+            }
         })
         .detach();
     }
 
-    pub(super) fn finish_save(
+    fn finish_save(
         &mut self,
-        outcome: Result<Vec<u64>, ApplyError>,
+        outcome: Result<Vec<u64>, SaveFailure>,
         targets: &[CellTarget],
+        saved: &PendingChanges,
         on_applied: SaveCallback,
         cx: &mut Context<Self>,
     ) {
         self.busy = false;
         match outcome {
-            Ok(_) => {
-                self.pending = new_pending(&self.meta);
-                self.inline_edit = None;
-                self.failed_target = None;
-                self.save_error = None;
-                self.edit_message = None;
-                self.apply_inputs(cx);
-                on_applied(cx);
-            }
-            Err(error) => {
+            Ok(_) => self.finish_applied(saved, on_applied, cx),
+            Err(SaveFailure::Apply(error)) => {
+                tracing::warn!(%error, "table data save was not applied");
                 self.failed_target = error
                     .statement_index
                     .and_then(|index| targets.get(index))
                     .cloned();
-                self.save_error = Some(save_error_message(&error));
+                if matches!(error.kind, ApplyErrorKind::RollbackFailed { .. }) {
+                    self.save_uncertain = true;
+                    self.save_error = Some(OUTCOME_UNCERTAIN.to_string());
+                } else {
+                    self.save_error = Some(save_error_message(&error));
+                }
+            }
+            Err(SaveFailure::Stopped(message)) => {
+                tracing::warn!(%message, "table data save task stopped");
+                self.save_uncertain = true;
+                self.save_error = Some(OUTCOME_UNCERTAIN.to_string());
             }
         }
         cx.notify();
+    }
+
+    /// Drops the saved changes from the pending set, keeps any edits made since, and reloads the
+    /// page so it shows what the save wrote.
+    fn finish_applied(
+        &mut self,
+        saved: &PendingChanges,
+        on_applied: SaveCallback,
+        cx: &mut Context<Self>,
+    ) {
+        match without_saved(&self.pending, saved) {
+            Ok(remaining) => self.pending = remaining,
+            Err(error) => {
+                tracing::warn!(%error, "could not drop saved changes from the pending set");
+                self.save_uncertain = true;
+                self.save_error = Some(OUTCOME_UNCERTAIN.to_string());
+                cx.notify();
+                return;
+            }
+        }
+        self.inline_edit = None;
+        self.failed_target = None;
+        self.save_error = None;
+        self.edit_message = None;
+        self.apply_inputs(cx);
+        on_applied(cx);
     }
 }

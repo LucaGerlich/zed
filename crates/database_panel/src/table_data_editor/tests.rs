@@ -996,3 +996,130 @@ async fn load_more_keeps_a_selected_insert_row(cx: &mut TestAppContext) {
         assert_eq!(editor.pending.inserts().count(), 0);
     });
 }
+
+#[gpui::test]
+async fn a_save_reloads_the_page_and_keeps_edits_made_while_its_prompt_was_open(
+    cx: &mut TestAppContext,
+) {
+    let session = FakeSession::new(false);
+    let (editor, cx) =
+        loaded_editor(cx, session.clone(), &keyed_tree(), Environment::Production).await;
+    editor.update_in(cx, |editor, window, cx| {
+        editor.select_cell(0, 1, cx);
+        editor.begin_inline_edit(window, cx);
+        type_into_inline_edit(editor, "closed", window, cx);
+        editor.commit_inline_edit(window, cx);
+        editor.save(window, cx);
+    });
+    cx.run_until_parked();
+    editor.update_in(cx, |editor, window, cx| {
+        editor.select_cell(1, 1, cx);
+        editor.begin_inline_edit(window, cx);
+        type_into_inline_edit(editor, "later", window, cx);
+        editor.commit_inline_edit(window, cx);
+    });
+    cx.simulate_prompt_answer("Execute");
+    cx.run_until_parked();
+
+    assert_eq!(session.applied().len(), 1);
+    assert!(
+        session.executed().len() >= 2,
+        "the page reloads after a save"
+    );
+    editor.read_with(cx, |editor, _| {
+        assert_eq!(editor.pending.change_count(), 1);
+        assert_eq!(
+            editor.pending.updates().next().map(|(key, _)| key.clone()),
+            Some(orders_key(2))
+        );
+    });
+}
+
+#[gpui::test]
+async fn a_rolled_back_failure_blocks_saving_until_a_reload(cx: &mut TestAppContext) {
+    let session = FakeSession::new(false);
+    session.fail_apply_with(ApplyErrorKind::RollbackFailed {
+        cause: Box::new(ApplyErrorKind::RowCountMismatch {
+            expected: 1,
+            actual: 0,
+        }),
+        rollback: QueryError::Other {
+            message: "connection lost".to_string(),
+        },
+    });
+    let (editor, cx) = loaded_editor(cx, session.clone(), &keyed_tree(), Environment::Local).await;
+    editor.update_in(cx, |editor, window, cx| {
+        editor.select_cell(0, 1, cx);
+        editor.begin_inline_edit(window, cx);
+        type_into_inline_edit(editor, "closed", window, cx);
+        editor.commit_inline_edit(window, cx);
+        editor.save(window, cx);
+    });
+    cx.run_until_parked();
+    editor.update_in(cx, |editor, window, cx| {
+        editor.save(window, cx);
+    });
+    cx.run_until_parked();
+
+    assert_eq!(session.applied().len(), 1, "a second save must not run");
+    editor.read_with(cx, |editor, _| {
+        let message = editor.save_error.as_deref().expect("a save error");
+        assert!(message.contains("uncertain"), "{message}");
+        assert_eq!(editor.pending.change_count(), 1);
+    });
+}
+
+#[gpui::test]
+async fn reloading_with_pending_edits_asks_and_discard_drops_them(cx: &mut TestAppContext) {
+    let session = FakeSession::new(false);
+    let (editor, cx) = loaded_editor(cx, session.clone(), &keyed_tree(), Environment::Local).await;
+    editor.update_in(cx, |editor, window, cx| {
+        editor.select_cell(0, 1, cx);
+        editor.begin_inline_edit(window, cx);
+        type_into_inline_edit(editor, "closed", window, cx);
+        editor.commit_inline_edit(window, cx);
+        editor.request_reload(window, cx);
+    });
+    cx.simulate_prompt_answer("Discard");
+    cx.run_until_parked();
+
+    assert_eq!(session.executed().len(), 2, "the page reloads");
+    editor.read_with(cx, |editor, _| assert!(editor.pending.is_empty()));
+}
+
+#[gpui::test]
+async fn cancelling_a_reload_keeps_pending_edits(cx: &mut TestAppContext) {
+    let session = FakeSession::new(false);
+    let (editor, cx) = loaded_editor(cx, session.clone(), &keyed_tree(), Environment::Local).await;
+    editor.update_in(cx, |editor, window, cx| {
+        editor.select_cell(0, 1, cx);
+        editor.begin_inline_edit(window, cx);
+        type_into_inline_edit(editor, "closed", window, cx);
+        editor.commit_inline_edit(window, cx);
+        editor.request_reload(window, cx);
+    });
+    cx.simulate_prompt_answer("Cancel");
+    cx.run_until_parked();
+
+    assert_eq!(
+        session.executed().len(),
+        1,
+        "a cancelled reload does not run"
+    );
+    editor.read_with(cx, |editor, _| assert_eq!(editor.pending.change_count(), 1));
+}
+
+#[gpui::test]
+async fn deleting_a_row_with_cell_edits_says_they_were_dropped(cx: &mut TestAppContext) {
+    let session = FakeSession::new(false);
+    let (editor, cx) = loaded_editor(cx, session.clone(), &keyed_tree(), Environment::Local).await;
+    editor.update_in(cx, |editor, window, cx| {
+        editor.select_cell(0, 1, cx);
+        editor.begin_inline_edit(window, cx);
+        type_into_inline_edit(editor, "closed", window, cx);
+        editor.commit_inline_edit(window, cx);
+        editor.delete_selected_row(cx);
+        let message = editor.edit_message.as_deref().expect("a notice");
+        assert!(message.contains("dropped"), "{message}");
+    });
+}

@@ -9,7 +9,7 @@ use ui::{Button, ButtonStyle, Label, LabelSize};
 use pgblade_core::data_edit::{CellEdit, CellTarget};
 
 use super::editing::Overlay;
-use super::pending::{OverlayView, cell_overrides, primary_key_positions};
+use super::pending::{OverlayView, cell_overrides};
 use super::{TableDataEditor, input_field};
 use crate::data_grid::CellOverrides;
 
@@ -159,15 +159,15 @@ impl TableDataEditor {
     /// Cell overrides that draw the pending changes over the grid rows.
     pub(super) fn grid_overrides(&self) -> Option<CellOverrides> {
         let grid = self.grid.as_ref()?;
-        let positions = primary_key_positions(grid.columns(), &self.meta.primary_key);
-        let overrides = cell_overrides(&OverlayView {
-            pending: &self.pending,
-            rows: grid.rows(),
-            columns: grid.columns(),
-            base_row_count: self.base_row_count,
-            primary_key_positions: &positions,
-            failed: self.failed_target.as_ref(),
-        });
+        let overrides = cell_overrides(
+            &OverlayView {
+                pending: &self.pending,
+                rows: grid.rows(),
+                columns: grid.columns(),
+                failed: self.failed_target.as_ref(),
+            },
+            |target| self.resolve_row(target),
+        );
         let lookup: CellOverrides = Rc::new(move |row_index, column_index| {
             overrides.get(&(row_index, column_index)).cloned()
         });

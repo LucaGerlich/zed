@@ -6,7 +6,8 @@ use std::collections::HashMap;
 use ui::prelude::*;
 
 use pgblade_core::data_edit::{
-    CellEdit, CellTarget, EditableColumn, InsertRowId, PendingChanges, PlannedStatement, RowKey,
+    CellEdit, CellTarget, DataEditError, EditableColumn, InsertRowId, PendingChanges,
+    PlannedStatement, RowKey,
 };
 use pgblade_core::driver::{ApplyError, ApplyErrorKind};
 use pgblade_core::result::{CellValue, ColumnMeta};
@@ -109,73 +110,124 @@ pub(super) struct OverlayView<'a> {
     pub(super) pending: &'a PendingChanges,
     pub(super) rows: &'a [Vec<CellValue>],
     pub(super) columns: &'a [ColumnMeta],
-    /// Rows below this index come from the table. The rest are insert rows, in insert order.
-    pub(super) base_row_count: usize,
-    pub(super) primary_key_positions: &'a [usize],
-    /// The row the last save failed on.
+    /// The target the last save failed on.
     pub(super) failed: Option<&'a CellTarget>,
 }
 
-/// Overrides keyed by (row index, column index), for `CellOverrides`.
-pub(super) fn cell_overrides(view: &OverlayView<'_>) -> HashMap<(usize, usize), CellOverride> {
-    let inserts: Vec<(InsertRowId, &[(String, CellEdit)])> = view.pending.inserts().collect();
+/// Overrides keyed by (row index, column index), for `CellOverrides`. Only the pending entries are
+/// visited, so the work follows the edits rather than the size of the grid.
+pub(super) fn cell_overrides(
+    view: &OverlayView<'_>,
+    row_of: impl Fn(&CellTarget) -> Option<usize>,
+) -> HashMap<(usize, usize), CellOverride> {
+    let column_index: HashMap<&str, usize> = view
+        .columns
+        .iter()
+        .enumerate()
+        .map(|(index, column)| (column.name.as_str(), index))
+        .collect();
     let mut overrides = HashMap::new();
-    for (row_index, row) in view.rows.iter().enumerate() {
-        let target = if row_index < view.base_row_count {
-            let Some(key) = key_for_row(row, view.primary_key_positions) else {
-                continue;
-            };
-            CellTarget::Existing(key)
-        } else {
-            let Some((id, _)) = inserts.get(row_index - view.base_row_count) else {
-                continue;
-            };
-            CellTarget::Inserted(*id)
+    for (key, edits) in view.pending.updates() {
+        let Some(row_index) = row_of(&CellTarget::Existing(key.clone())) else {
+            continue;
         };
-        let deleted =
-            matches!(&target, CellTarget::Existing(key) if view.pending.deletes().contains(key));
-        for (column_index, column) in view.columns.iter().enumerate() {
-            let Some(cell) = row.get(column_index) else {
-                continue;
-            };
-            let edit = view.pending.edit_for(&target, &column.name);
-            let text_override = if deleted {
-                Some(CellOverride {
-                    text: cell_display(cell),
-                    color: Color::Muted,
-                    strikethrough: true,
-                })
-            } else if let Some(edit) = edit {
-                Some(CellOverride {
-                    text: edit_display(edit),
-                    color: Color::Accent,
-                    strikethrough: false,
-                })
-            } else if matches!(target, CellTarget::Inserted(_)) {
-                Some(CellOverride {
-                    text: "DEFAULT".to_string(),
-                    color: Color::Muted,
-                    strikethrough: false,
-                })
-            } else {
-                None
-            };
-            let failed = view.failed == Some(&target);
-            let override_entry = match (text_override, failed) {
-                (Some(entry), _) => Some(entry),
-                (None, true) => Some(CellOverride {
-                    text: cell_display(cell),
-                    color: Color::Error,
-                    strikethrough: false,
-                }),
-                (None, false) => None,
-            };
-            if let Some(entry) = override_entry {
-                overrides.insert((row_index, column_index), entry);
+        for (name, edit) in edits {
+            if let Some(&column) = column_index.get(name.as_str()) {
+                overrides.insert(
+                    (row_index, column),
+                    CellOverride {
+                        text: edit_display(edit),
+                        color: Color::Accent,
+                        strikethrough: false,
+                    },
+                );
             }
         }
     }
+    for key in view.pending.deletes() {
+        let Some(row_index) = row_of(&CellTarget::Existing(key.clone())) else {
+            continue;
+        };
+        let Some(row) = view.rows.get(row_index) else {
+            continue;
+        };
+        for (column, cell) in row.iter().enumerate() {
+            overrides.insert(
+                (row_index, column),
+                CellOverride {
+                    text: cell_display(cell),
+                    color: Color::Muted,
+                    strikethrough: true,
+                },
+            );
+        }
+    }
+    for (id, edits) in view.pending.inserts() {
+        let Some(row_index) = row_of(&CellTarget::Inserted(id)) else {
+            continue;
+        };
+        for (column, meta) in view.columns.iter().enumerate() {
+            let entry = match edits.iter().find(|(name, _)| name == &meta.name) {
+                Some((_, edit)) => CellOverride {
+                    text: edit_display(edit),
+                    color: Color::Accent,
+                    strikethrough: false,
+                },
+                None => CellOverride {
+                    text: "DEFAULT".to_string(),
+                    color: Color::Muted,
+                    strikethrough: false,
+                },
+            };
+            overrides.insert((row_index, column), entry);
+        }
+    }
+    if let Some(failed) = view.failed
+        && let Some(row_index) = row_of(failed)
+        && let Some(row) = view.rows.get(row_index)
+    {
+        for (column, cell) in row.iter().enumerate() {
+            overrides
+                .entry((row_index, column))
+                .or_insert(CellOverride {
+                    text: cell_display(cell),
+                    color: Color::Error,
+                    strikethrough: false,
+                });
+        }
+    }
     overrides
+}
+
+/// The pending changes left once `saved` has been written. An edit counts as saved only while it
+/// still holds the value that was saved, so edits made during the save survive it.
+pub(super) fn without_saved(
+    current: &PendingChanges,
+    saved: &PendingChanges,
+) -> Result<PendingChanges, DataEditError> {
+    let mut remaining = current.clone();
+    for (key, edits) in saved.updates() {
+        let target = CellTarget::Existing(key.clone());
+        for (name, edit) in edits {
+            if remaining.edit_for(&target, name) == Some(edit) {
+                remaining.clear_cell(target.clone(), name)?;
+            }
+        }
+    }
+    for key in saved.deletes() {
+        if remaining.deletes().contains(key) {
+            remaining.unmark_delete(key)?;
+        }
+    }
+    for (id, edits) in saved.inserts() {
+        let unchanged = remaining
+            .inserts()
+            .any(|(current_id, current_edits)| current_id == id && current_edits == edits);
+        if unchanged {
+            remaining.remove_insert_row(id)?;
+        }
+    }
+    Ok(remaining)
 }
 
 /// Identifies a row key in the editor's key index. Debug output keeps value types apart.

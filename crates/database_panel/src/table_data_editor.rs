@@ -36,7 +36,10 @@ mod edit_view;
 mod editing;
 mod overlay;
 mod pending;
+mod reload;
 mod save;
+
+pub(crate) use reload::PendingSaveCountdown;
 
 const NO_PRIMARY_KEY: &str = "No primary key \u{2014} read-only";
 const VIEW_READ_ONLY: &str = "Views are read-only";
@@ -209,6 +212,8 @@ pub struct TableDataEditor {
     save_error: Option<String>,
     /// The row the last save failed on. It is drawn in the error color.
     failed_target: Option<CellTarget>,
+    /// A save may or may not have reached the database. Saving waits for a reload.
+    save_uncertain: bool,
     /// Focused after a cell click, so Enter on the grid starts an edit.
     grid_focus: FocusHandle,
 }
@@ -269,6 +274,7 @@ impl TableDataEditor {
             edit_message: None,
             save_error: None,
             failed_target: None,
+            save_uncertain: false,
             grid_focus: cx.focus_handle(),
         }
     }
@@ -422,6 +428,7 @@ impl TableDataEditor {
                         // Positions in the old rows mean nothing in the new ones.
                         self.active_cell = None;
                         self.inline_edit = None;
+                        self.save_uncertain = false;
                         let sort = self
                             .grid
                             .as_ref()
@@ -493,18 +500,18 @@ impl TableDataEditor {
             .items_center()
             .child(input_field(
                 &self.where_editor,
-                cx.listener(|this, event: &KeyDownEvent, _window, cx| {
+                cx.listener(|this, event: &KeyDownEvent, window, cx| {
                     if event.keystroke.key == "enter" {
-                        this.apply_inputs(cx);
+                        this.request_reload(window, cx);
                     }
                 }),
                 cx,
             ))
             .child(input_field(
                 &self.order_editor,
-                cx.listener(|this, event: &KeyDownEvent, _window, cx| {
+                cx.listener(|this, event: &KeyDownEvent, window, cx| {
                     if event.keystroke.key == "enter" {
-                        this.apply_inputs(cx);
+                        this.request_reload(window, cx);
                     }
                 }),
                 cx,
@@ -514,14 +521,14 @@ impl TableDataEditor {
                     .style(ButtonStyle::Subtle)
                     .label_size(LabelSize::XSmall)
                     .disabled(self.busy || !self.can_load())
-                    .on_click(cx.listener(|this, _, _window, cx| this.apply_inputs(cx))),
+                    .on_click(cx.listener(|this, _, window, cx| this.request_reload(window, cx))),
             )
             .child(
                 Button::new("data-editor-refresh", "Refresh")
                     .style(ButtonStyle::Subtle)
                     .label_size(LabelSize::XSmall)
                     .disabled(self.busy)
-                    .on_click(cx.listener(|this, _, _window, cx| this.refresh(cx))),
+                    .on_click(cx.listener(|this, _, window, cx| this.request_refresh(window, cx))),
             )
     }
 
@@ -584,11 +591,18 @@ impl TableDataEditor {
                     .color(Color::Muted),
             )
             .when(self.has_more, |row| {
+                // Without an open cursor, paging cannot continue until the page is reloaded.
+                let can_page = self.cursor.get().is_some();
+                let label = if can_page {
+                    "Load more"
+                } else {
+                    "Refresh to load more"
+                };
                 row.child(
-                    Button::new("data-editor-load-more", "Load more")
+                    Button::new("data-editor-load-more", label)
                         .style(ButtonStyle::Subtle)
                         .label_size(LabelSize::XSmall)
-                        .disabled(self.busy || !self.can_load())
+                        .disabled(self.busy || !self.can_load() || !can_page)
                         .on_click(cx.listener(|this, _, _window, cx| this.load_next_page(cx))),
                 )
             })
@@ -634,14 +648,16 @@ impl TableDataEditor {
         let on_sort: GridCallback = {
             let weak = weak.clone();
             Rc::new(move |column: usize, _window: &mut Window, cx: &mut App| {
-                weak.update(cx, |editor, cx| editor.sort_column(column, cx))
-                    .ok();
+                if let Err(error) = weak.update(cx, |editor, cx| editor.sort_column(column, cx)) {
+                    tracing::warn!(%error, "table editor closed before a sort");
+                }
             })
         };
         let on_select: GridCallback = Rc::new(
             move |row_index: usize, _window: &mut Window, cx: &mut App| {
-                weak.update(cx, |editor, cx| editor.select_row(row_index, cx))
-                    .ok();
+                if let Err(error) = weak.update(cx, |editor, cx| editor.select_row(row_index, cx)) {
+                    tracing::warn!(%error, "table editor closed before a row selection");
+                }
             },
         );
         let weak_cells = cx.entity().downgrade();
@@ -651,11 +667,12 @@ impl TableDataEditor {
                   double_click: bool,
                   window: &mut Window,
                   cx: &mut App| {
-                weak_cells
-                    .update(cx, |editor, cx| {
-                        editor.cell_clicked(row_index, column, double_click, window, cx);
-                    })
-                    .ok();
+                let clicked = weak_cells.update(cx, |editor, cx| {
+                    editor.cell_clicked(row_index, column, double_click, window, cx);
+                });
+                if let Err(error) = clicked {
+                    tracing::warn!(%error, "table editor closed before a cell click");
+                }
             },
         );
         render_table(
@@ -719,7 +736,8 @@ impl Render for TableDataEditor {
         let message = self
             .save_error
             .clone()
-            .or_else(|| self.edit_message.clone());
+            .map(|text| (text, Color::Error))
+            .or_else(|| self.edit_message.clone().map(|text| (text, Color::Muted)));
         let body = match self.render_overlay(cx) {
             Some(overlay) => overlay,
             None => self.render_body(cx).into_any_element(),
@@ -739,12 +757,12 @@ impl Render for TableDataEditor {
             .when_some(self.render_edit_strip(cx), |column, strip| {
                 column.child(strip)
             })
-            .when_some(message, |column, text| {
+            .when_some(message, |column, (text, color)| {
                 column.child(
                     div()
                         .px_2()
                         .py_1()
-                        .child(Label::new(text).size(LabelSize::XSmall).color(Color::Error)),
+                        .child(Label::new(text).size(LabelSize::XSmall).color(color)),
                 )
             })
             .child(
@@ -797,7 +815,9 @@ impl Item for TableDataEditor {
             window,
             cx,
             Box::new(move |_: &mut App| {
-                sender.send(()).ok();
+                if sender.send(()).is_err() {
+                    tracing::warn!("table editor save finished after its close was cancelled");
+                }
             }),
         );
         cx.spawn(async move |_, _| {
