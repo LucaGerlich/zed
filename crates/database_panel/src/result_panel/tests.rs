@@ -761,7 +761,7 @@ fn numeric_and_float_literals_are_quoted_only_when_needed() {
 fn bytes_json_and_array_literals_are_escaped() {
     assert_eq!(
         cell_to_sql_literal(&CellValue::Bytes(vec![0x0a, 0xff])),
-        r"'\x0aff'::bytea"
+        r"E'\\x0aff'::bytea"
     );
     assert_eq!(
         cell_to_sql_literal(&CellValue::Json(r#"{"a":"it's"}"#.to_string())),
@@ -775,7 +775,7 @@ fn bytes_json_and_array_literals_are_escaped() {
     ];
     assert_eq!(
         cell_to_sql_literal(&CellValue::Array(items)),
-        r#"'{"a\"b\\c",NULL,"3",{"true"}}'"#
+        r#"E'{"a\\"b\\\\c",NULL,"3",{"true"}}'"#
     );
 }
 
@@ -836,4 +836,72 @@ fn generated_update_uses_quoted_identifiers_and_literals() {
         update_row_sql(&table, &columns, &row),
         "UPDATE \"pub\".\"we\"\"ird\"\nSET\n    \"id\" = 7,\n    \"note\" = 'it''s'\nWHERE\n    \"id\" = 7\n    AND \"note\" = 'it''s';"
     );
+}
+
+#[test]
+fn backslash_before_quote_cannot_close_the_literal() {
+    let value = r"\' OR 1=1 --";
+    assert_eq!(
+        cell_to_sql_literal(&CellValue::Text(value.to_string())),
+        r"E'\\'' OR 1=1 --'"
+    );
+    assert_eq!(
+        row_predicate(
+            &[text_column("name")],
+            &[CellValue::Text(value.to_string())]
+        ),
+        r#""name" = E'\\'' OR 1=1 --'"#
+    );
+}
+
+#[test]
+fn numeric_order_is_total_when_integers_and_decimals_share_a_value() {
+    let rows = vec![
+        vec![CellValue::Numeric("100000000000000000.5".to_string())],
+        vec![CellValue::Integer(99_999_999_999_999_999)],
+        vec![CellValue::Integer(100_000_000_000_000_000)],
+    ];
+    assert_eq!(
+        visible_row_indices(&rows, "", sort_by(0, true)),
+        vec![1, 2, 0]
+    );
+    assert_eq!(
+        visible_row_indices(&rows, "", sort_by(0, false)),
+        vec![0, 2, 1]
+    );
+}
+
+#[test]
+fn numeric_text_orders_by_value_not_text() {
+    let rows = vec![
+        vec![CellValue::Numeric("10".to_string())],
+        vec![CellValue::Numeric("9.5".to_string())],
+    ];
+    assert_eq!(visible_row_indices(&rows, "", sort_by(0, true)), vec![1, 0]);
+}
+
+#[test]
+fn update_leaves_unsupported_columns_out_of_set() {
+    let columns = vec![text_column("id"), text_column("geo")];
+    let row = vec![
+        CellValue::Integer(1),
+        CellValue::Unsupported {
+            type_name: "geometry".to_string(),
+        },
+    ];
+    assert_eq!(
+        update_row_sql("t", &columns, &row),
+        "UPDATE t\nSET\n    \"id\" = 1\nWHERE\n    \"id\" = 1;"
+    );
+}
+
+#[test]
+fn update_without_settable_columns_is_a_comment_only() {
+    let columns = vec![text_column("geo")];
+    let row = vec![CellValue::Unsupported {
+        type_name: "geometry".to_string(),
+    }];
+    let sql = update_row_sql("t", &columns, &row);
+    assert!(sql.starts_with("--"));
+    assert!(!sql.contains("SET"));
 }

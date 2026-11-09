@@ -1282,17 +1282,10 @@ impl ResultPanel {
         let mut sql =
             String::from("-- No source table info. Replace 'your_table' and add WHERE clause.\n\n");
         for row in rows {
-            let sets: Vec<String> = columns
-                .iter()
-                .zip(row.iter())
-                .map(|(column, cell)| {
-                    format!(
-                        "    {} = {}",
-                        quote_identifier(&column.name),
-                        cell_to_sql_literal(cell)
-                    )
-                })
-                .collect();
+            let sets = set_clauses(columns, row);
+            if sets.is_empty() {
+                continue;
+            }
             sql.push_str(&format!(
                 "UPDATE your_table SET\n{}\nWHERE /* condition */;\n\n",
                 sets.join(",\n")
@@ -2566,10 +2559,29 @@ fn compare_sort_keys(left: &SortKey, right: &SortKey) -> Ordering {
         (
             SortKey::Integer(_) | SortKey::Decimal { .. },
             SortKey::Integer(_) | SortKey::Decimal { .. },
-        ) => number_value(left)
-            .total_cmp(&number_value(right))
-            .then_with(|| number_text(left).cmp(&number_text(right))),
+        ) => compare_numbers(left, right),
         _ => sort_rank(left).cmp(&sort_rank(right)),
+    }
+}
+
+/// Numbers order by value first. Equal values then order by variant (Integer before Decimal) and
+/// exactly within the variant. An i64 and an f64 can round to the same value, so comparing by
+/// value alone would not be a total order.
+fn compare_numbers(left: &SortKey, right: &SortKey) -> Ordering {
+    number_value(left)
+        .total_cmp(&number_value(right))
+        .then_with(|| number_rank(left).cmp(&number_rank(right)))
+        .then_with(|| match (left, right) {
+            (SortKey::Integer(a), SortKey::Integer(b)) => a.cmp(b),
+            (SortKey::Decimal { text: a, .. }, SortKey::Decimal { text: b, .. }) => a.cmp(b),
+            _ => Ordering::Equal,
+        })
+}
+
+fn number_rank(key: &SortKey) -> u8 {
+    match key {
+        SortKey::Integer(_) => 0,
+        _ => 1,
     }
 }
 
@@ -2590,23 +2602,21 @@ fn number_value(key: &SortKey) -> f64 {
     }
 }
 
-fn number_text(key: &SortKey) -> String {
-    match key {
-        SortKey::Integer(value) => value.to_string(),
-        SortKey::Decimal { text, .. } => text.clone(),
-        _ => String::new(),
-    }
-}
-
 /// A double-quoted identifier. Only embedded double quotes need escaping.
 fn quote_identifier(name: &str) -> String {
     format!("\"{}\"", escape_sql_identifier(name))
 }
 
-/// A single-quoted text literal. Only quotes are escaped: backslashes are literal under
-/// standard_conforming_strings, the server default.
+/// A text literal that means the same text under either setting of standard_conforming_strings.
+/// With backslashes present it becomes an E-string, where `\` must be doubled. Quotes are
+/// doubled in both forms.
 fn quote_text(text: &str) -> String {
-    format!("'{}'", text.replace('\'', "''"))
+    let quoted = text.replace('\'', "''");
+    if text.contains('\\') {
+        format!("E'{}'", quoted.replace('\\', "\\\\"))
+    } else {
+        format!("'{quoted}'")
+    }
 }
 
 /// The literal for a cell in generated SQL. Unsupported types become a bare NULL, never the
@@ -2620,7 +2630,7 @@ fn cell_to_sql_literal(cell: &CellValue) -> String {
         CellValue::Numeric(text) => numeric_literal(text),
         CellValue::Bytes(bytes) => {
             let hex: String = bytes.iter().map(|byte| format!("{byte:02x}")).collect();
-            format!("'\\x{hex}'::bytea")
+            format!(r"E'\\x{hex}'::bytea")
         }
         CellValue::Json(text) => format!("{}::jsonb", quote_text(text)),
         CellValue::Array(items) => quote_text(&array_literal(items)),
@@ -2716,10 +2726,13 @@ fn table_name_sql(source_table: Option<&(String, String)>) -> String {
         .unwrap_or_else(|| "your_table".to_string())
 }
 
-fn update_row_sql(table_name: &str, columns: &[ColumnMeta], row: &[CellValue]) -> String {
-    let sets: Vec<String> = columns
+/// SET clauses for `row`. Unsupported values are left out, so an UPDATE never overwrites a
+/// column whose value the grid cannot represent.
+fn set_clauses(columns: &[ColumnMeta], row: &[CellValue]) -> Vec<String> {
+    columns
         .iter()
         .zip(row)
+        .filter(|(_, cell)| !matches!(cell, CellValue::Unsupported { .. }))
         .map(|(column, cell)| {
             format!(
                 "    {} = {}",
@@ -2727,7 +2740,14 @@ fn update_row_sql(table_name: &str, columns: &[ColumnMeta], row: &[CellValue]) -
                 cell_to_sql_literal(cell)
             )
         })
-        .collect();
+        .collect()
+}
+
+fn update_row_sql(table_name: &str, columns: &[ColumnMeta], row: &[CellValue]) -> String {
+    let sets = set_clauses(columns, row);
+    if sets.is_empty() {
+        return "-- No column can be updated: every value is of an unsupported type.".to_string();
+    }
     format!(
         "UPDATE {table_name}\nSET\n{}\nWHERE\n    {};",
         sets.join(",\n"),
