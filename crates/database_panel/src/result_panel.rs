@@ -1,18 +1,21 @@
-use std::cmp::Ordering;
 use std::future::Future;
+use std::rc::Rc;
 use std::sync::Arc;
 
 use gpui::*;
 use tokio::runtime::Runtime;
 use ui::prelude::*;
 use ui::{
-    Button, ButtonStyle, IconButton, IconName, IconSize, Label, LabelCommon, LabelSize, Table,
+    Button, ButtonStyle, IconButton, IconName, IconSize, Label, LabelCommon, LabelSize,
     TableInteractionState, Tooltip,
 };
 use workspace::Workspace;
 use workspace::dock::{DockPosition, Panel, PanelEvent};
 
 use crate::connection_panel::{escape_sql_identifier, sql_string_literal};
+use crate::data_grid::{
+    DataGrid, GridCallback, SortSpec, TableOptions, render_table, row_at_visible_position,
+};
 use crate::{PERFORMANCE_ITERATIONS, PERFORMANCE_PAGE_SIZE, PerformanceSample, performance_report};
 use pgblade_core::classifier::classify_sql;
 use pgblade_core::driver::DatabaseSession;
@@ -50,9 +53,8 @@ pub fn register(workspace: &mut Workspace) {
 pub(crate) enum ResultState {
     Loading,
     Success {
-        columns: Vec<ColumnMeta>,
-        /// Shared so rendering and "Load more" never copy cell data.
-        rows: Arc<Vec<Vec<CellValue>>>,
+        /// Shared rows and view state. Rendering and "Load more" never copy cell data.
+        grid: DataGrid,
         duration_ms: u128,
     },
     Ddl(String),
@@ -79,22 +81,11 @@ struct QueryContext {
     origin: QueryOrigin,
 }
 
-/// The display order of one tab's rows. Valid only while the sort, filter and rows it was
-/// built from are unchanged; `ResultPanel::set_tab_state` clears it when the rows change.
-#[derive(Clone)]
-struct VisibleRows {
-    sort: Option<SortSpec>,
-    filter: String,
-    indices: Arc<Vec<usize>>,
-}
-
 #[derive(Clone)]
 pub(crate) struct ResultTab {
     pub(crate) id: u64,
     pub(crate) label: String,
     pub(crate) state: ResultState,
-    sort_column: Option<usize>,
-    sort_ascending: bool,
     /// The source table (schema, table_name) for row editing.
     source_table: Option<(String, String)>,
     /// The SQL that produced this tab's results (for refresh).
@@ -110,7 +101,6 @@ pub(crate) struct ResultTab {
     grid_truncated: bool,
     /// When true, this tab is pinned and won't be auto-closed or cleared.
     pinned: bool,
-    visible_rows: Option<VisibleRows>,
 }
 
 impl ResultTab {
@@ -119,8 +109,6 @@ impl ResultTab {
             id,
             label,
             state,
-            sort_column: None,
-            sort_ascending: true,
             source_table: None,
             sql: None,
             session: None,
@@ -129,7 +117,6 @@ impl ResultTab {
             has_more: false,
             grid_truncated: false,
             pinned: false,
-            visible_rows: None,
         }
     }
 
@@ -140,47 +127,6 @@ impl ResultTab {
         self.source_table = context.source_table.clone();
         self.origin = context.origin;
         self
-    }
-
-    fn sort_spec(&self) -> Option<SortSpec> {
-        self.sort_column.map(|column| SortSpec {
-            column,
-            ascending: self.sort_ascending,
-        })
-    }
-
-    fn cached_visible_indices(&self, filter: &str) -> Option<Arc<Vec<usize>>> {
-        let cached = self.visible_rows.as_ref()?;
-        (cached.sort == self.sort_spec() && cached.filter == filter).then(|| cached.indices.clone())
-    }
-
-    /// The visible row indices, reusing the cache when it is still valid.
-    fn visible_indices(&self, filter: &str) -> Option<Arc<Vec<usize>>> {
-        if let Some(indices) = self.cached_visible_indices(filter) {
-            return Some(indices);
-        }
-        let ResultState::Success { rows, .. } = &self.state else {
-            return None;
-        };
-        Some(Arc::new(visible_row_indices(
-            rows,
-            filter,
-            self.sort_spec(),
-        )))
-    }
-
-    /// Like `visible_indices`, but stores the result on the tab for the next call.
-    fn refresh_visible_indices(&mut self, filter: &str) -> Option<Arc<Vec<usize>>> {
-        if let Some(indices) = self.cached_visible_indices(filter) {
-            return Some(indices);
-        }
-        let indices = self.visible_indices(filter)?;
-        self.visible_rows = Some(VisibleRows {
-            sort: self.sort_spec(),
-            filter: filter.to_string(),
-            indices: indices.clone(),
-        });
-        Some(indices)
     }
 
     fn query_context(&self) -> Option<QueryContext> {
@@ -212,8 +158,6 @@ pub struct ResultPanel {
     active_tab: usize,
     /// The most rows a tab may hold. Tests lower it to exercise truncation.
     grid_row_cap: usize,
-    /// Currently selected row index (for inline editing).
-    selected_row: Option<usize>,
     /// Table interaction state for the ui::Table component.
     table_interaction: Entity<TableInteractionState>,
     /// Filter text for live row filtering.
@@ -258,7 +202,6 @@ impl ResultPanel {
             tabs: Vec::new(),
             active_tab: 0,
             grid_row_cap: MAX_GRID_ROWS,
-            selected_row: None,
             table_interaction,
             filter_text: String::new(),
             data_masking_enabled: false,
@@ -355,7 +298,7 @@ impl ResultPanel {
             ResultTab::new(tab_id, label, ResultState::Loading).with_query(sql.clone(), &context);
         self.push_tab(tab);
         cx.notify();
-        self.start_metadata_fetch(tab_id, sql, &context, cx);
+        self.start_metadata_fetch(tab_id, sql, None, &context, cx);
     }
 
     /// Request cancellation of the running user-connection statement, if any.
@@ -389,8 +332,7 @@ impl ResultPanel {
         self.reset_view();
         let tab_id = self.allocate_tab_id();
         let state = ResultState::Success {
-            columns,
-            rows: Arc::new(rows),
+            grid: DataGrid::new(columns, rows),
             duration_ms: 0,
         };
         self.push_tab(ResultTab::new(tab_id, "Results".to_string(), state));
@@ -630,13 +572,41 @@ impl ResultPanel {
     }
 
     fn push_tab(&mut self, tab: ResultTab) {
+        self.clear_active_selection();
         self.tabs.push(tab);
         self.active_tab = self.tabs.len() - 1;
     }
 
     fn reset_view(&mut self) {
-        self.selected_row = None;
+        self.clear_active_selection();
         self.filter_text.clear();
+    }
+
+    /// Selection belongs to the active grid, so it is dropped whenever the active tab changes.
+    fn clear_active_selection(&mut self) {
+        if let Some(grid) = self.active_grid_mut() {
+            grid.clear_selection();
+        }
+    }
+
+    /// Makes `index` the active tab, dropping the selection of the tab being left.
+    fn activate_tab(&mut self, index: usize) {
+        self.clear_active_selection();
+        self.active_tab = index;
+    }
+
+    fn active_grid(&self) -> Option<&DataGrid> {
+        match &self.tabs.get(self.active_tab)?.state {
+            ResultState::Success { grid, .. } => Some(grid),
+            _ => None,
+        }
+    }
+
+    fn active_grid_mut(&mut self) -> Option<&mut DataGrid> {
+        match &mut self.tabs.get_mut(self.active_tab)?.state {
+            ResultState::Success { grid, .. } => Some(grid),
+            _ => None,
+        }
     }
 
     fn tab_mut(&mut self, tab_id: u64) -> Option<&mut ResultTab> {
@@ -646,7 +616,6 @@ impl ResultPanel {
     fn set_tab_state(&mut self, tab_id: u64, state: ResultState) {
         if let Some(tab) = self.tab_mut(tab_id) {
             tab.state = state;
-            tab.visible_rows = None;
         }
     }
 
@@ -785,7 +754,7 @@ impl ResultPanel {
             Some(index) => {
                 let tab_id = self.tabs[index].id;
                 self.set_tab_state(tab_id, state);
-                self.active_tab = index;
+                self.activate_tab(index);
             }
             None => {
                 let tab_id = self.allocate_tab_id();
@@ -825,6 +794,7 @@ impl ResultPanel {
         &mut self,
         tab_id: u64,
         sql: String,
+        sort: Option<SortSpec>,
         context: &QueryContext,
         cx: &mut Context<Self>,
     ) {
@@ -839,7 +809,7 @@ impl ResultPanel {
             let result = run_on_runtime(&runtime, async move { session.execute(&sql).await }).await;
             let elapsed = started.elapsed().as_millis();
             this.update(cx, |panel, cx| {
-                panel.finish_metadata_fetch(tab_id, result, elapsed, cx);
+                panel.finish_metadata_fetch(tab_id, sort, result, elapsed, cx);
             })
             .ok();
         })
@@ -849,6 +819,7 @@ impl ResultPanel {
     fn finish_metadata_fetch(
         &mut self,
         tab_id: u64,
+        sort: Option<SortSpec>,
         result: Result<ResultSet, QueryError>,
         elapsed_ms: u128,
         cx: &mut Context<Self>,
@@ -860,8 +831,7 @@ impl ResultPanel {
         }
         let state = match result {
             Ok(result_set) => ResultState::Success {
-                columns: result_set.columns,
-                rows: Arc::new(result_set.rows),
+                grid: DataGrid::new(result_set.columns, result_set.rows).with_sort(sort),
                 duration_ms: elapsed_ms,
             },
             Err(error) => ResultState::Error(format_query_error(&error)),
@@ -886,9 +856,13 @@ impl ResultPanel {
             return;
         };
         let tab_id = tab.id;
+        let sort = match &tab.state {
+            ResultState::Success { grid, .. } => grid.sort_spec(),
+            _ => None,
+        };
         self.filter_text.clear();
         match context.origin {
-            QueryOrigin::Metadata => self.start_metadata_fetch(tab_id, sql, &context, cx),
+            QueryOrigin::Metadata => self.start_metadata_fetch(tab_id, sql, sort, &context, cx),
             QueryOrigin::User => self.start_user_refresh(tab_id, sql, &context, cx),
         }
     }
@@ -960,12 +934,9 @@ impl ResultPanel {
                 if let Some(tab) = self.tab_mut(tab_id) {
                     tab.has_more = has_more;
                     tab.grid_truncated = truncated;
-                    tab.sort_column = None;
-                    tab.sort_ascending = true;
                 }
                 ResultState::Success {
-                    columns,
-                    rows: Arc::new(rows),
+                    grid: DataGrid::new(columns, rows),
                     duration_ms: elapsed_ms,
                 }
             }
@@ -1084,8 +1055,7 @@ impl ResultPanel {
         };
         let tab_id = tab.id;
         let ResultState::Success {
-            columns,
-            rows,
+            mut grid,
             duration_ms,
         } = tab.state.clone()
         else {
@@ -1093,7 +1063,7 @@ impl ResultPanel {
         };
         self.set_tab_state(tab_id, ResultState::Loading);
         // The tab no longer holds the rows, so this moves them out instead of copying.
-        let rows = Arc::unwrap_or_clone(rows);
+        let rows = grid.take_rows();
         self.begin_operation(&context, true, "Loading all rows...".to_string());
         cx.notify();
 
@@ -1103,7 +1073,7 @@ impl ResultPanel {
         cx.spawn(async move |this, cx| {
             let drained = drain_cursor(session, runtime, rows, row_cap).await;
             this.update(cx, |panel, cx| {
-                panel.finish_load_all(tab_id, columns, duration_ms, drained, cx);
+                panel.finish_load_all(tab_id, grid, duration_ms, drained, cx);
             })
             .ok();
         })
@@ -1113,7 +1083,7 @@ impl ResultPanel {
     fn finish_load_all(
         &mut self,
         tab_id: u64,
-        columns: Vec<ColumnMeta>,
+        mut grid: DataGrid,
         duration_ms: u128,
         drained: DrainedRows,
         cx: &mut Context<Self>,
@@ -1128,11 +1098,10 @@ impl ResultPanel {
             error,
         } = drained;
         let state = match error {
-            Some(QueryError::Cancelled) | None => ResultState::Success {
-                columns,
-                rows: Arc::new(rows),
-                duration_ms,
-            },
+            Some(QueryError::Cancelled) | None => {
+                grid.replace_rows(rows);
+                ResultState::Success { grid, duration_ms }
+            }
             Some(error) => ResultState::Error(format_query_error(&error)),
         };
         self.set_tab_state(tab_id, state);
@@ -1154,8 +1123,8 @@ impl ResultPanel {
         }
         let tab_id = tab.id;
         self.release_cursor_of(tab_id, cx);
+        self.clear_active_selection();
         self.tabs.remove(index);
-        self.selected_row = None;
         self.filter_text.clear();
         if self.active_tab >= self.tabs.len() {
             self.active_tab = self.tabs.len().saturating_sub(1);
@@ -1174,8 +1143,8 @@ impl ResultPanel {
         for tab_id in closing {
             self.release_cursor_of(tab_id, cx);
         }
+        self.clear_active_selection();
         self.tabs.retain(|tab| tab.pinned);
-        self.selected_row = None;
         self.filter_text.clear();
         if self.active_tab >= self.tabs.len() {
             self.active_tab = self.tabs.len().saturating_sub(1);
@@ -1191,32 +1160,39 @@ impl ResultPanel {
 
     /// Select a row by index for inline editing.
     fn select_row(&mut self, row_idx: usize, cx: &mut Context<Self>) {
-        if self.selected_row == Some(row_idx) {
-            self.selected_row = None;
-        } else {
-            self.selected_row = Some(row_idx);
+        if let Some(grid) = self.active_grid_mut() {
+            grid.toggle_selection(row_idx);
+        }
+        cx.notify();
+    }
+
+    fn sort_active_column(&mut self, column: usize, cx: &mut Context<Self>) {
+        if let Some(grid) = self.active_grid_mut() {
+            grid.toggle_sort(column);
         }
         cx.notify();
     }
 
     /// Generate an UPDATE statement for the selected row and open it in a new DDL tab.
     fn edit_selected_row(&mut self, cx: &mut Context<Self>) {
-        let Some(position) = self.selected_row else {
+        let Some(position) = self.active_grid().and_then(DataGrid::selected) else {
             return;
         };
         let Some(origin) = self.tabs.get(self.active_tab) else {
             return;
         };
-        let ResultState::Success { columns, rows, .. } = &origin.state else {
+        let ResultState::Success { grid, .. } = &origin.state else {
             return;
         };
-        let Some(visible) = origin.visible_indices(&self.filter_text) else {
+        let visible = grid.visible_indices(&self.filter_text);
+        let Some(row) = row_at_visible_position(grid.rows(), &visible, position) else {
             return;
         };
-        let Some(row) = row_at_visible_position(rows, &visible, position) else {
-            return;
-        };
-        let sql = update_row_sql(&table_name_sql(origin.source_table.as_ref()), columns, row);
+        let sql = update_row_sql(
+            &table_name_sql(origin.source_table.as_ref()),
+            grid.columns(),
+            row,
+        );
         let text = format!(
             "-- Edit the values below and execute with Cmd+Enter\n\
              -- Original row #{}\n\
@@ -1230,22 +1206,24 @@ impl ResultPanel {
 
     /// Generate a DELETE statement for the selected row and open it in a new DDL tab.
     fn delete_selected_row(&mut self, cx: &mut Context<Self>) {
-        let Some(position) = self.selected_row else {
+        let Some(position) = self.active_grid().and_then(DataGrid::selected) else {
             return;
         };
         let Some(origin) = self.tabs.get(self.active_tab) else {
             return;
         };
-        let ResultState::Success { columns, rows, .. } = &origin.state else {
+        let ResultState::Success { grid, .. } = &origin.state else {
             return;
         };
-        let Some(visible) = origin.visible_indices(&self.filter_text) else {
+        let visible = grid.visible_indices(&self.filter_text);
+        let Some(row) = row_at_visible_position(grid.rows(), &visible, position) else {
             return;
         };
-        let Some(row) = row_at_visible_position(rows, &visible, position) else {
-            return;
-        };
-        let sql = delete_row_sql(&table_name_sql(origin.source_table.as_ref()), columns, row);
+        let sql = delete_row_sql(
+            &table_name_sql(origin.source_table.as_ref()),
+            grid.columns(),
+            row,
+        );
         let text = format!(
             "-- Review the DELETE below and execute with Cmd+Enter\n\
              -- Original row #{}\n\
@@ -1275,20 +1253,17 @@ impl ResultPanel {
 
     /// The active tab's visible row indices, cached on the tab and refreshed when stale.
     fn refresh_active_visible_rows(&mut self) -> Arc<Vec<usize>> {
-        self.tabs
-            .get_mut(self.active_tab)
-            .and_then(|tab| tab.refresh_visible_indices(&self.filter_text))
-            .unwrap_or_default()
+        let filter_text = &self.filter_text;
+        match self.tabs.get_mut(self.active_tab).map(|tab| &mut tab.state) {
+            Some(ResultState::Success { grid, .. }) => grid.refresh_visible_indices(filter_text),
+            _ => Arc::default(),
+        }
     }
 
     /// Columns and the visible (filtered and sorted) rows of the active grid, for copy and export.
     fn active_visible_grid(&self) -> Option<(&[ColumnMeta], Vec<&Vec<CellValue>>)> {
-        let tab = self.tabs.get(self.active_tab)?;
-        let ResultState::Success { columns, rows, .. } = &tab.state else {
-            return None;
-        };
-        let visible = tab.visible_indices(&self.filter_text)?;
-        Some((columns.as_slice(), visible_row_refs(rows, &visible)))
+        let grid = self.active_grid()?;
+        Some((grid.columns(), grid.visible_rows(&self.filter_text)))
     }
 
     /// Build CSV content from columns and rows.
@@ -1541,8 +1516,7 @@ impl ResultPanel {
                         s.border_b_2().border_color(cx.theme().colors().text_accent)
                     })
                     .on_click(cx.listener(move |this, _, _window, cx| {
-                        this.active_tab = idx;
-                        this.selected_row = None;
+                        this.activate_tab(idx);
                         cx.notify();
                     }))
                     .child(
@@ -1943,159 +1917,49 @@ impl ResultPanel {
 
     fn render_results(
         &self,
-        columns: &[ColumnMeta],
-        rows: &Arc<Vec<Vec<CellValue>>>,
+        grid: &DataGrid,
         visible: Arc<Vec<usize>>,
         duration_ms: u128,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let col_count = columns.len() + 1; // +1 for row number column
-
-        // Build header cells
-        let mut header_cells: Vec<AnyElement> = vec![
-            Label::new("#")
-                .size(LabelSize::XSmall)
-                .color(Color::Disabled)
-                .into_any_element(),
-        ];
-
-        let active_sort_column = self.tabs.get(self.active_tab).and_then(|t| t.sort_column);
-        let active_sort_ascending = self
-            .tabs
-            .get(self.active_tab)
-            .map(|t| t.sort_ascending)
-            .unwrap_or(true);
-
-        for (i, col) in columns.iter().enumerate() {
-            let col_idx = i;
-            let is_sorted = active_sort_column == Some(i);
-            let sort_indicator = if is_sorted {
-                if active_sort_ascending { " ^" } else { " v" }
-            } else {
-                ""
-            };
-
-            header_cells.push(
-                div()
-                    .id(SharedString::from(format!("col-h-{i}")))
-                    .cursor_pointer()
-                    .on_click(cx.listener(move |this, _, _window, cx| {
-                        if let Some(tab) = this.tabs.get_mut(this.active_tab) {
-                            if tab.sort_column == Some(col_idx) {
-                                tab.sort_ascending = !tab.sort_ascending;
-                            } else {
-                                tab.sort_column = Some(col_idx);
-                                tab.sort_ascending = true;
-                            }
-                            cx.notify();
-                        }
-                    }))
-                    .child(
-                        Label::new(format!("{}{sort_indicator}", col.name))
-                            .size(LabelSize::XSmall)
-                            .weight(FontWeight::SEMIBOLD),
-                    )
-                    .into_any_element(),
-            );
-        }
-
-        let row_count = visible.len();
-        let total_row_count = rows.len();
-        let selected_row = self.selected_row;
+        let visible_count = visible.len();
         let this = cx.entity().downgrade();
-
-        let selection_bg = cx.theme().colors().element_selected;
-
-        let masking_enabled = self.data_masking_enabled;
-
-        let table = Table::new(col_count)
-            .header(header_cells)
-            .striped()
-            .uniform_list("result-data", row_count, {
-                let columns = columns.to_vec();
-                let rows = Arc::clone(rows);
-                let visible = Arc::clone(&visible);
-                move |range, _window, _cx| {
-                    visible
-                        .get(range.clone())
-                        .unwrap_or_default()
-                        .iter()
-                        .filter_map(|&row_index| rows.get(row_index))
-                        .enumerate()
-                        .map(|(local_idx, row)| {
-                            let _idx = range.start + local_idx;
-                            let mut cells: Vec<AnyElement> = vec![
-                                Label::new((range.start + local_idx + 1).to_string())
-                                    .size(LabelSize::XSmall)
-                                    .color(Color::Disabled)
-                                    .into_any_element(),
-                            ];
-
-                            for (col_i, cell) in row.iter().enumerate() {
-                                let col_name =
-                                    columns.get(col_i).map(|c| c.name.as_str()).unwrap_or("");
-                                let (text, color) = match cell {
-                                    CellValue::Null => ("NULL".to_string(), Color::Disabled),
-                                    _ => {
-                                        let raw = cell.display();
-                                        let display = if raw.chars().count() > 500 {
-                                            let truncated: String = raw.chars().take(500).collect();
-                                            format!("{truncated}...")
-                                        } else {
-                                            raw
-                                        };
-                                        let display =
-                                            mask_cell_display(&display, col_name, masking_enabled);
-                                        let col_type = columns
-                                            .get(col_i)
-                                            .map(|c| c.type_name.as_str())
-                                            .unwrap_or("");
-                                        let color = match col_type {
-                                            "int4" | "int8" | "float4" | "float8" | "numeric" => {
-                                                Color::Accent
-                                            }
-                                            "bool" => Color::Warning,
-                                            _ => Color::Default,
-                                        };
-                                        (display, color)
-                                    }
-                                };
-                                cells.push(
-                                    Label::new(text)
-                                        .size(LabelSize::XSmall)
-                                        .color(color)
-                                        .into_any_element(),
-                                );
-                            }
-                            cells
-                        })
-                        .collect()
-                }
+        let on_sort: GridCallback = {
+            let this = this.clone();
+            Rc::new(move |column: usize, _window: &mut Window, cx: &mut App| {
+                this.update(cx, |panel, cx| panel.sort_active_column(column, cx))
+                    .ok();
             })
-            .interactable(&self.table_interaction)
-            .map_row({
-                let this = this.clone();
-                move |(idx, row_div), _window, _cx| {
-                    let this = this.clone();
-                    let is_selected = selected_row == Some(idx);
-                    row_div
-                        .when(is_selected, |d| d.bg(selection_bg))
-                        .cursor_pointer()
-                        .on_click(move |_, _, cx| {
-                            this.update(cx, |panel, cx| {
-                                panel.select_row(idx, cx);
-                            })
-                            .ok();
-                        })
-                        .into_any_element()
-                }
+        };
+        let on_select: GridCallback =
+            Rc::new(move |position: usize, _window: &mut Window, cx: &mut App| {
+                this.update(cx, |panel, cx| panel.select_row(position, cx))
+                    .ok();
             });
+        let table = render_table(
+            grid,
+            visible,
+            TableOptions {
+                interaction: self.table_interaction.clone(),
+                masking_enabled: self.data_masking_enabled,
+                overrides: None,
+                on_sort,
+                on_select,
+            },
+            cx,
+        );
 
         v_flex()
             .size_full()
             .child(self.render_filter_bar(cx))
             .child(table)
-            .child(self.render_footer(total_row_count, row_count, duration_ms, cx))
+            .child(self.render_footer(
+                grid.row_count(),
+                visible_count,
+                duration_ms,
+                grid.selected(),
+                cx,
+            ))
     }
 
     fn render_footer(
@@ -2103,10 +1967,11 @@ impl ResultPanel {
         total_row_count: usize,
         visible_row_count: usize,
         duration_ms: u128,
+        selected: Option<usize>,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let row_word = if total_row_count == 1 { "row" } else { "rows" };
-        let has_selected = self.selected_row.is_some();
+        let has_selected = selected.is_some();
         let active = self.tabs.get(self.active_tab);
         let has_more = active.is_some_and(|t| t.has_more);
         let grid_truncated = active.is_some_and(|t| t.grid_truncated);
@@ -2135,8 +2000,7 @@ impl ResultPanel {
         // Center: tab indicator
         let center_info = format!("Tab {} / {}", self.active_tab + 1, self.tabs.len());
         // Selected row info
-        let selected_info = self
-            .selected_row
+        let selected_info = selected
             .map(|r| format!("Row {}", r + 1))
             .unwrap_or_default();
 
@@ -2358,8 +2222,7 @@ async fn run_script(this: WeakEntity<ResultPanel>, cx: &mut AsyncApp, script: Sc
                 log.record_success(statement);
                 let label = ResultPanel::smart_label(statement);
                 let state = ResultState::Success {
-                    columns,
-                    rows: Arc::new(rows),
+                    grid: DataGrid::new(columns, rows),
                     duration_ms: elapsed,
                 };
                 let context = script.context.clone();
@@ -2552,20 +2415,14 @@ fn append_to_grid(
 ) -> (ResultState, bool) {
     match previous {
         ResultState::Success {
-            columns,
-            rows: mut grid_rows,
+            mut grid,
             duration_ms,
         } => {
-            let room = row_cap.saturating_sub(grid_rows.len());
+            let room = row_cap.saturating_sub(grid.row_count());
             let cut_short = apply_row_cap(&mut rows, room, has_more);
-            // The caller cleared the tab's own handle, so make_mut appends in place.
-            Arc::make_mut(&mut grid_rows).extend(rows);
-            let state = ResultState::Success {
-                columns,
-                rows: grid_rows,
-                duration_ms,
-            };
-            (state, cut_short)
+            // The caller cleared the tab's own handle, so the append happens in place.
+            grid.append_rows(rows);
+            (ResultState::Success { grid, duration_ms }, cut_short)
         }
         other => (other, false),
     }
@@ -2615,201 +2472,6 @@ fn format_query_error(error: &QueryError) -> String {
             .map(|position| format!("Position: {position}")),
     );
     lines.join("\n")
-}
-
-/// Mask a cell's display value when data masking is enabled.
-/// Fully masks sensitive columns (passwords, tokens, etc.) and partially masks PII columns.
-fn mask_cell_display(value: &str, column_name: &str, masking_enabled: bool) -> String {
-    if !masking_enabled {
-        return value.to_string();
-    }
-
-    let name_lower = column_name.to_lowercase();
-
-    let is_sensitive = [
-        "password",
-        "passwd",
-        "pwd",
-        "secret",
-        "token",
-        "api_key",
-        "apikey",
-        "access_key",
-        "private_key",
-        "credit_card",
-        "card_number",
-        "cvv",
-        "ssn",
-        "social_security",
-    ]
-    .iter()
-    .any(|p| name_lower.contains(p));
-
-    let is_pii = ["email", "phone", "mobile", "address", "birth", "dob"]
-        .iter()
-        .any(|p| name_lower.contains(p));
-
-    if is_sensitive {
-        "****".to_string()
-    } else if is_pii && value.len() > 4 {
-        let end = value
-            .char_indices()
-            .nth(2)
-            .map(|(i, _)| i)
-            .unwrap_or(value.len());
-        format!("{}***", &value[..end])
-    } else {
-        value.to_string()
-    }
-}
-
-/// Which column the grid is ordered by, and in which direction.
-#[derive(Clone, Copy, PartialEq, Eq)]
-struct SortSpec {
-    column: usize,
-    ascending: bool,
-}
-
-/// Row indices in display order: the rows matching `filter` (case-insensitive substring of any
-/// cell), sorted by `sort`. Ties keep their original order in both directions.
-fn visible_row_indices(
-    rows: &[Vec<CellValue>],
-    filter: &str,
-    sort: Option<SortSpec>,
-) -> Vec<usize> {
-    let needle = filter.to_lowercase();
-    let matching: Vec<(usize, &Vec<CellValue>)> = rows
-        .iter()
-        .enumerate()
-        .filter(|(_, row)| needle.is_empty() || row_matches(row, &needle))
-        .collect();
-    let Some(SortSpec { column, ascending }) = sort else {
-        return matching.into_iter().map(|(index, _)| index).collect();
-    };
-
-    // Keys are built once per row, so the comparator does no parsing or allocation.
-    let mut keyed: Vec<(SortKey, usize)> = matching
-        .into_iter()
-        .map(|(index, row)| (sort_key(row.get(column)), index))
-        .collect();
-    keyed.sort_by(|(left, _), (right, _)| {
-        let ordering = compare_sort_keys(left, right);
-        if ascending {
-            ordering
-        } else {
-            ordering.reverse()
-        }
-    });
-    keyed.into_iter().map(|(_, index)| index).collect()
-}
-
-/// The row at `position` in the visible order, or None when out of range.
-fn row_at_visible_position<'a>(
-    rows: &'a [Vec<CellValue>],
-    visible: &[usize],
-    position: usize,
-) -> Option<&'a Vec<CellValue>> {
-    visible.get(position).and_then(|&index| rows.get(index))
-}
-
-fn visible_row_refs<'a>(rows: &'a [Vec<CellValue>], visible: &[usize]) -> Vec<&'a Vec<CellValue>> {
-    visible
-        .iter()
-        .filter_map(|&index| rows.get(index))
-        .collect()
-}
-
-fn row_matches(row: &[CellValue], needle: &str) -> bool {
-    row.iter()
-        .any(|cell| cell.display().to_lowercase().contains(needle))
-}
-
-/// A cell reduced to what the grid sorts by.
-enum SortKey {
-    Boolean(bool),
-    Integer(i64),
-    /// Float and Numeric values. `text` breaks ties between equal numbers.
-    Decimal {
-        value: f64,
-        text: String,
-    },
-    Text(String),
-    /// Ranks after every other key, so NULLs come last ascending and first descending.
-    Null,
-}
-
-fn sort_key(cell: Option<&CellValue>) -> SortKey {
-    match cell {
-        None | Some(CellValue::Null) => SortKey::Null,
-        Some(CellValue::Boolean(value)) => SortKey::Boolean(*value),
-        Some(CellValue::Integer(value)) => SortKey::Integer(*value),
-        Some(CellValue::Float(value)) => SortKey::Decimal {
-            value: *value,
-            text: value.to_string(),
-        },
-        Some(CellValue::Numeric(text)) => match text.parse::<f64>() {
-            Ok(value) => SortKey::Decimal {
-                value,
-                text: text.clone(),
-            },
-            Err(_) => SortKey::Text(text.clone()),
-        },
-        Some(other) => SortKey::Text(other.display()),
-    }
-}
-
-fn compare_sort_keys(left: &SortKey, right: &SortKey) -> Ordering {
-    match (left, right) {
-        (SortKey::Null, SortKey::Null) => Ordering::Equal,
-        (SortKey::Null, _) => Ordering::Greater,
-        (_, SortKey::Null) => Ordering::Less,
-        (SortKey::Boolean(a), SortKey::Boolean(b)) => a.cmp(b),
-        (SortKey::Integer(a), SortKey::Integer(b)) => a.cmp(b),
-        (SortKey::Text(a), SortKey::Text(b)) => a.cmp(b),
-        (
-            SortKey::Integer(_) | SortKey::Decimal { .. },
-            SortKey::Integer(_) | SortKey::Decimal { .. },
-        ) => compare_numbers(left, right),
-        _ => sort_rank(left).cmp(&sort_rank(right)),
-    }
-}
-
-/// Numbers order by value first. Equal values then order by variant (Integer before Decimal) and
-/// exactly within the variant. An i64 and an f64 can round to the same value, so comparing by
-/// value alone would not be a total order.
-fn compare_numbers(left: &SortKey, right: &SortKey) -> Ordering {
-    number_value(left)
-        .total_cmp(&number_value(right))
-        .then_with(|| number_rank(left).cmp(&number_rank(right)))
-        .then_with(|| match (left, right) {
-            (SortKey::Integer(a), SortKey::Integer(b)) => a.cmp(b),
-            (SortKey::Decimal { text: a, .. }, SortKey::Decimal { text: b, .. }) => a.cmp(b),
-            _ => Ordering::Equal,
-        })
-}
-
-fn number_rank(key: &SortKey) -> u8 {
-    match key {
-        SortKey::Integer(_) => 0,
-        _ => 1,
-    }
-}
-
-fn sort_rank(key: &SortKey) -> u8 {
-    match key {
-        SortKey::Boolean(_) => 0,
-        SortKey::Integer(_) | SortKey::Decimal { .. } => 1,
-        SortKey::Text(_) => 2,
-        SortKey::Null => 3,
-    }
-}
-
-fn number_value(key: &SortKey) -> f64 {
-    match key {
-        SortKey::Integer(value) => *value as f64,
-        SortKey::Decimal { value, .. } => *value,
-        _ => f64::NAN,
-    }
 }
 
 /// A double-quoted identifier. Only embedded double quotes need escaping.
@@ -3011,7 +2673,7 @@ impl Render for ResultPanel {
                 // Backspace: remove last char from filter
                 if event.keystroke.key == "backspace" {
                     this.filter_text.pop();
-                    this.selected_row = None;
+                    this.clear_active_selection();
                     cx.notify();
                     return;
                 }
@@ -3021,7 +2683,7 @@ impl Render for ResultPanel {
                     && !event.keystroke.modifiers.control
                 {
                     this.filter_text.push_str(ch);
-                    this.selected_row = None;
+                    this.clear_active_selection();
                     cx.notify();
                 }
             }));
@@ -3050,12 +2712,8 @@ impl Render for ResultPanel {
             ResultState::Ddl(ddl) => self.render_ddl(&ddl, cx).into_any_element(),
             ResultState::Output(output) => self.render_ddl(&output, cx).into_any_element(),
             ResultState::Explain(plan) => self.render_explain(&plan, cx).into_any_element(),
-            ResultState::Success {
-                columns,
-                rows,
-                duration_ms,
-            } => self
-                .render_results(&columns, &rows, visible, duration_ms, cx)
+            ResultState::Success { grid, duration_ms } => self
+                .render_results(&grid, visible, duration_ms, cx)
                 .into_any_element(),
         };
 

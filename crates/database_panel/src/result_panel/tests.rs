@@ -20,8 +20,8 @@ use tokio::runtime::Runtime;
 
 use super::{PAGE_SIZE, ResultPanel, ResultPanelEvent, ResultState};
 use super::{
-    SortSpec, apply_row_cap, cell_to_sql_literal, delete_row_sql, row_at_visible_position,
-    row_predicate, table_name_sql, update_row_sql, visible_row_indices,
+    apply_row_cap, cell_to_sql_literal, delete_row_sql, row_predicate, table_name_sql,
+    update_row_sql,
 };
 
 const BIG_TABLE_ROWS: usize = 1_200;
@@ -489,7 +489,7 @@ async fn load_more_appends_next_page(cx: &mut TestAppContext) {
     wait_until(cx, &panel, idle);
 
     panel.read_with(cx, |panel, _| match &panel.tabs[0].state {
-        ResultState::Success { rows, .. } => assert_eq!(rows.len(), 2 * PAGE_SIZE),
+        ResultState::Success { grid, .. } => assert_eq!(grid.row_count(), 2 * PAGE_SIZE),
         ResultState::Error(message) => panic!("load more failed: {message}"),
         _ => panic!("expected the result grid after load more"),
     });
@@ -528,7 +528,7 @@ async fn load_more_stops_at_row_cap_and_closes_cursor(cx: &mut TestAppContext) {
         assert!(tab.grid_truncated);
         assert!(panel.cursor_owner.is_none());
         match &tab.state {
-            ResultState::Success { rows, .. } => assert_eq!(rows.len(), 700),
+            ResultState::Success { grid, .. } => assert_eq!(grid.row_count(), 700),
             _ => panic!("expected the truncated result grid"),
         }
     });
@@ -566,7 +566,7 @@ async fn load_all_stops_at_row_cap_when_the_server_is_exhausted(cx: &mut TestApp
         let tab = &panel.tabs[0];
         assert!(!tab.has_more);
         match &tab.state {
-            ResultState::Success { rows, .. } => assert_eq!(rows.len(), 600),
+            ResultState::Success { grid, .. } => assert_eq!(grid.row_count(), 600),
             _ => panic!("expected the truncated result grid"),
         }
     });
@@ -779,7 +779,7 @@ async fn load_more_after_refresh_keeps_cursor_open(cx: &mut TestAppContext) {
 
     assert_eq!(session.closes(), closes_after_refresh);
     panel.read_with(cx, |panel, _| match &panel.tabs[0].state {
-        ResultState::Success { rows, .. } => assert_eq!(rows.len(), 2 * PAGE_SIZE),
+        ResultState::Success { grid, .. } => assert_eq!(grid.row_count(), 2 * PAGE_SIZE),
         ResultState::Error(message) => panic!("load more failed: {message}"),
         _ => panic!("expected the result grid after load more"),
     });
@@ -1055,96 +1055,6 @@ fn text_column(name: &str) -> ColumnMeta {
     }
 }
 
-fn sort_by(column: usize, ascending: bool) -> Option<SortSpec> {
-    Some(SortSpec { column, ascending })
-}
-
-#[test]
-fn numeric_sort_compares_values_with_nulls_last_ascending() {
-    let rows = vec![
-        vec![CellValue::Integer(10)],
-        vec![CellValue::Null],
-        vec![CellValue::Integer(9)],
-        vec![CellValue::Integer(100)],
-    ];
-    assert_eq!(
-        visible_row_indices(&rows, "", sort_by(0, true)),
-        vec![2, 0, 3, 1]
-    );
-}
-
-#[test]
-fn descending_sort_puts_nulls_first() {
-    let rows = vec![
-        vec![CellValue::Integer(10)],
-        vec![CellValue::Null],
-        vec![CellValue::Integer(9)],
-        vec![CellValue::Integer(100)],
-    ];
-    assert_eq!(
-        visible_row_indices(&rows, "", sort_by(0, false)),
-        vec![1, 3, 0, 2]
-    );
-}
-
-#[test]
-fn numeric_ties_fall_back_to_text_and_keep_original_order() {
-    let rows = vec![
-        vec![CellValue::Numeric("1.0".to_string())],
-        vec![CellValue::Numeric("1".to_string())],
-        vec![CellValue::Numeric("0.5".to_string())],
-    ];
-    assert_eq!(
-        visible_row_indices(&rows, "", sort_by(0, true)),
-        vec![2, 1, 0]
-    );
-}
-
-#[test]
-fn boolean_sort_puts_false_before_true() {
-    let rows = vec![
-        vec![CellValue::Boolean(true)],
-        vec![CellValue::Boolean(false)],
-        vec![CellValue::Null],
-    ];
-    assert_eq!(
-        visible_row_indices(&rows, "", sort_by(0, true)),
-        vec![1, 0, 2]
-    );
-    assert_eq!(
-        visible_row_indices(&rows, "", sort_by(0, false)),
-        vec![2, 0, 1]
-    );
-}
-
-#[test]
-fn filter_is_case_insensitive_and_combines_with_sort() {
-    let rows = vec![
-        vec![CellValue::Text("Beta".to_string()), CellValue::Integer(3)],
-        vec![CellValue::Text("alpha".to_string()), CellValue::Integer(1)],
-        vec![CellValue::Text("gamma".to_string()), CellValue::Integer(2)],
-        vec![CellValue::Text("BETA-2".to_string()), CellValue::Integer(5)],
-    ];
-    assert_eq!(visible_row_indices(&rows, "ALPHA", None), vec![1]);
-    assert_eq!(
-        visible_row_indices(&rows, "beta", sort_by(1, false)),
-        vec![3, 0]
-    );
-}
-
-#[test]
-fn edit_row_picks_the_underlying_row_after_sorting() {
-    let rows = vec![
-        vec![CellValue::Integer(1), CellValue::Text("a".to_string())],
-        vec![CellValue::Integer(3), CellValue::Text("b".to_string())],
-        vec![CellValue::Integer(2), CellValue::Text("c".to_string())],
-    ];
-    let visible = visible_row_indices(&rows, "", sort_by(0, false));
-    let row = row_at_visible_position(&rows, &visible, 0).expect("first visible row");
-    assert!(matches!(row.first(), Some(CellValue::Integer(3))));
-    assert!(row_at_visible_position(&rows, &visible, 3).is_none());
-}
-
 #[test]
 fn text_with_quotes_and_comment_markers_is_one_safe_literal() {
     let value = "it's */ -- still text";
@@ -1312,32 +1222,6 @@ fn backslash_before_quote_cannot_close_the_literal() {
         ),
         r#""name" = E'\\'' OR 1=1 --'"#
     );
-}
-
-#[test]
-fn numeric_order_is_total_when_integers_and_decimals_share_a_value() {
-    let rows = vec![
-        vec![CellValue::Numeric("100000000000000000.5".to_string())],
-        vec![CellValue::Integer(99_999_999_999_999_999)],
-        vec![CellValue::Integer(100_000_000_000_000_000)],
-    ];
-    assert_eq!(
-        visible_row_indices(&rows, "", sort_by(0, true)),
-        vec![1, 2, 0]
-    );
-    assert_eq!(
-        visible_row_indices(&rows, "", sort_by(0, false)),
-        vec![0, 2, 1]
-    );
-}
-
-#[test]
-fn numeric_text_orders_by_value_not_text() {
-    let rows = vec![
-        vec![CellValue::Numeric("10".to_string())],
-        vec![CellValue::Numeric("9.5".to_string())],
-    ];
-    assert_eq!(visible_row_indices(&rows, "", sort_by(0, true)), vec![1, 0]);
 }
 
 #[test]

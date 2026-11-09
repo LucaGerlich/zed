@@ -2,6 +2,7 @@ mod connection_form;
 mod connection_panel;
 mod connection_picker;
 mod connection_registry;
+mod data_grid;
 mod database_status;
 mod derived_connection;
 mod editor_binding;

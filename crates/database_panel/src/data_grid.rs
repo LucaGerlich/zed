@@ -1,0 +1,517 @@
+//! The result grid: rows shared behind an `Arc`, with a typed sort, a text filter, a cache of
+//! the visible row order, a selection, and the table that draws them. The result panel and the
+//! table data editor both render through this module.
+
+use std::cmp::Ordering;
+use std::rc::Rc;
+use std::sync::Arc;
+
+use gpui::{AnyElement, App, Entity, FontWeight, SharedString, Window, div};
+use ui::prelude::*;
+use ui::{Label, LabelCommon, LabelSize, Table, TableInteractionState};
+
+use pgblade_core::result::{CellValue, ColumnMeta};
+
+/// Longer cell text is cut to this many characters before it is drawn.
+const MAX_CELL_DISPLAY_CHARS: usize = 500;
+
+/// A cell drawn with replacement text and colour, such as a pending edit.
+// Built by the table data editor's pending-change highlighting (M3 Task 5).
+#[allow(dead_code)]
+#[derive(Clone)]
+pub(crate) struct CellOverride {
+    pub(crate) text: String,
+    pub(crate) color: Color,
+}
+
+/// Returns the override for a cell, given its row index in `DataGrid::rows` and its column index.
+pub(crate) type CellOverrides = Rc<dyn Fn(usize, usize) -> Option<CellOverride>>;
+
+/// Invoked from a header or row click with the column index or the visible row position.
+pub(crate) type GridCallback = Rc<dyn Fn(usize, &mut Window, &mut App)>;
+
+/// Rows shared behind an `Arc`, plus the view state over them. Cloning shares the rows.
+#[derive(Clone)]
+pub(crate) struct DataGrid {
+    columns: Vec<ColumnMeta>,
+    rows: Arc<Vec<Vec<CellValue>>>,
+    sort: Option<SortSpec>,
+    /// Position in the visible (filtered and sorted) order.
+    selected: Option<usize>,
+    visible: Option<VisibleRows>,
+}
+
+/// The visible row order for one sort and filter. Valid until the rows change.
+#[derive(Clone)]
+struct VisibleRows {
+    sort: Option<SortSpec>,
+    filter: String,
+    indices: Arc<Vec<usize>>,
+}
+
+impl DataGrid {
+    pub(crate) fn new(columns: Vec<ColumnMeta>, rows: Vec<Vec<CellValue>>) -> Self {
+        Self {
+            columns,
+            rows: Arc::new(rows),
+            sort: None,
+            selected: None,
+            visible: None,
+        }
+    }
+
+    /// Keeps a sort across a re-fetch that replaces the grid.
+    pub(crate) fn with_sort(mut self, sort: Option<SortSpec>) -> Self {
+        self.sort = sort;
+        self
+    }
+
+    pub(crate) fn columns(&self) -> &[ColumnMeta] {
+        &self.columns
+    }
+
+    pub(crate) fn rows(&self) -> &[Vec<CellValue>] {
+        &self.rows
+    }
+
+    pub(crate) fn rows_handle(&self) -> Arc<Vec<Vec<CellValue>>> {
+        Arc::clone(&self.rows)
+    }
+
+    pub(crate) fn row_count(&self) -> usize {
+        self.rows.len()
+    }
+
+    pub(crate) fn sort_spec(&self) -> Option<SortSpec> {
+        self.sort
+    }
+
+    pub(crate) fn selected(&self) -> Option<usize> {
+        self.selected
+    }
+
+    /// Sorts by `column`, or flips the direction when it already is the sort column.
+    pub(crate) fn toggle_sort(&mut self, column: usize) {
+        self.sort = Some(match self.sort {
+            Some(current) if current.column == column => SortSpec {
+                column,
+                ascending: !current.ascending,
+            },
+            _ => SortSpec {
+                column,
+                ascending: true,
+            },
+        });
+    }
+
+    /// Selects `position`, or clears the selection when it is already selected.
+    pub(crate) fn toggle_selection(&mut self, position: usize) {
+        self.selected = if self.selected == Some(position) {
+            None
+        } else {
+            Some(position)
+        };
+    }
+
+    pub(crate) fn clear_selection(&mut self) {
+        self.selected = None;
+    }
+
+    /// Replaces the rows and keeps the sort and selection.
+    pub(crate) fn replace_rows(&mut self, rows: Vec<Vec<CellValue>>) {
+        self.rows = Arc::new(rows);
+        self.visible = None;
+    }
+
+    /// Appends a fetched page. Appends in place when this grid holds the only handle to its rows.
+    pub(crate) fn append_rows(&mut self, rows: Vec<Vec<CellValue>>) {
+        Arc::make_mut(&mut self.rows).extend(rows);
+        self.visible = None;
+    }
+
+    /// Moves the rows out, without copying when this grid holds the only handle. The grid keeps
+    /// its columns, sort and selection but no rows.
+    pub(crate) fn take_rows(&mut self) -> Vec<Vec<CellValue>> {
+        self.visible = None;
+        Arc::unwrap_or_clone(std::mem::take(&mut self.rows))
+    }
+
+    /// Indices into `rows` in visible order for `filter`, reusing the cache when it is valid.
+    pub(crate) fn visible_indices(&self, filter: &str) -> Arc<Vec<usize>> {
+        self.cached_visible_indices(filter)
+            .unwrap_or_else(|| Arc::new(visible_row_indices(&self.rows, filter, self.sort)))
+    }
+
+    /// Like `visible_indices`, but stores a fresh result for the next call.
+    pub(crate) fn refresh_visible_indices(&mut self, filter: &str) -> Arc<Vec<usize>> {
+        if let Some(indices) = self.cached_visible_indices(filter) {
+            return indices;
+        }
+        let indices = Arc::new(visible_row_indices(&self.rows, filter, self.sort));
+        self.visible = Some(VisibleRows {
+            sort: self.sort,
+            filter: filter.to_string(),
+            indices: Arc::clone(&indices),
+        });
+        indices
+    }
+
+    fn cached_visible_indices(&self, filter: &str) -> Option<Arc<Vec<usize>>> {
+        let cached = self.visible.as_ref()?;
+        (cached.sort == self.sort && cached.filter == filter).then(|| Arc::clone(&cached.indices))
+    }
+
+    /// The visible rows in display order, for copy and export.
+    pub(crate) fn visible_rows(&self, filter: &str) -> Vec<&Vec<CellValue>> {
+        visible_row_refs(&self.rows, &self.visible_indices(filter))
+    }
+}
+
+/// The text and colour a cell is drawn with. NULL is dimmed, long text is cut, and masking
+/// applies to the column's name.
+pub(crate) fn cell_view(
+    cell: &CellValue,
+    column: Option<&ColumnMeta>,
+    masking_enabled: bool,
+) -> (String, Color) {
+    if matches!(cell, CellValue::Null) {
+        return ("NULL".to_string(), Color::Disabled);
+    }
+    let display = truncate_display(cell.display());
+    let column_name = column.map_or("", |column| column.name.as_str());
+    let display = mask_cell_display(&display, column_name, masking_enabled);
+    let type_name = column.map_or("", |column| column.type_name.as_str());
+    (display, type_color(type_name))
+}
+
+fn truncate_display(raw: String) -> String {
+    if raw.chars().count() > MAX_CELL_DISPLAY_CHARS {
+        let truncated: String = raw.chars().take(MAX_CELL_DISPLAY_CHARS).collect();
+        format!("{truncated}...")
+    } else {
+        raw
+    }
+}
+
+fn type_color(type_name: &str) -> Color {
+    match type_name {
+        "int4" | "int8" | "float4" | "float8" | "numeric" => Color::Accent,
+        "bool" => Color::Warning,
+        _ => Color::Default,
+    }
+}
+
+/// What `render_table` needs beyond the grid itself.
+pub(crate) struct TableOptions {
+    pub(crate) interaction: Entity<TableInteractionState>,
+    pub(crate) masking_enabled: bool,
+    pub(crate) overrides: Option<CellOverrides>,
+    pub(crate) on_sort: GridCallback,
+    pub(crate) on_select: GridCallback,
+}
+
+/// Draws the header and the visible rows of `grid`. `visible` must be the grid's visible indices
+/// for the current filter.
+pub(crate) fn render_table(
+    grid: &DataGrid,
+    visible: Arc<Vec<usize>>,
+    options: TableOptions,
+    cx: &App,
+) -> impl IntoElement + use<> {
+    let TableOptions {
+        interaction,
+        masking_enabled,
+        overrides,
+        on_sort,
+        on_select,
+    } = options;
+    let columns = grid.columns();
+    let sort = grid.sort_spec();
+    let selected = grid.selected();
+    let selection_bg = cx.theme().colors().element_selected;
+
+    let mut header_cells: Vec<AnyElement> = vec![
+        Label::new("#")
+            .size(LabelSize::XSmall)
+            .color(Color::Disabled)
+            .into_any_element(),
+    ];
+    for (column_index, column) in columns.iter().enumerate() {
+        let sort_indicator = match sort {
+            Some(spec) if spec.column == column_index => {
+                if spec.ascending {
+                    " ^"
+                } else {
+                    " v"
+                }
+            }
+            _ => "",
+        };
+        let on_sort = Rc::clone(&on_sort);
+        header_cells.push(
+            div()
+                .id(SharedString::from(format!("col-h-{column_index}")))
+                .cursor_pointer()
+                .on_click(move |_, window, cx| on_sort(column_index, window, cx))
+                .child(
+                    Label::new(format!("{}{sort_indicator}", column.name))
+                        .size(LabelSize::XSmall)
+                        .weight(FontWeight::SEMIBOLD),
+                )
+                .into_any_element(),
+        );
+    }
+
+    let row_count = visible.len();
+    let col_count = columns.len() + 1; // +1 for row number column
+
+    Table::new(col_count)
+        .header(header_cells)
+        .striped()
+        .uniform_list("result-data", row_count, {
+            let columns = columns.to_vec();
+            let rows = grid.rows_handle();
+            move |range, _window, _cx| {
+                visible
+                    .get(range.clone())
+                    .unwrap_or_default()
+                    .iter()
+                    .filter_map(|&row_index| rows.get(row_index).map(|row| (row_index, row)))
+                    .enumerate()
+                    .map(|(local_index, (row_index, row))| {
+                        let mut cells: Vec<AnyElement> = vec![
+                            Label::new((range.start + local_index + 1).to_string())
+                                .size(LabelSize::XSmall)
+                                .color(Color::Disabled)
+                                .into_any_element(),
+                        ];
+                        for (column_index, cell) in row.iter().enumerate() {
+                            let (text, color) = overrides
+                                .as_ref()
+                                .and_then(|overrides| overrides(row_index, column_index))
+                                .map_or_else(
+                                    || cell_view(cell, columns.get(column_index), masking_enabled),
+                                    |view| (view.text, view.color),
+                                );
+                            cells.push(
+                                Label::new(text)
+                                    .size(LabelSize::XSmall)
+                                    .color(color)
+                                    .into_any_element(),
+                            );
+                        }
+                        cells
+                    })
+                    .collect()
+            }
+        })
+        .interactable(&interaction)
+        .map_row({
+            move |(index, row_div), _window, _cx| {
+                let on_select = Rc::clone(&on_select);
+                row_div
+                    .when(selected == Some(index), |row| row.bg(selection_bg))
+                    .cursor_pointer()
+                    .on_click(move |_, window, cx| on_select(index, window, cx))
+                    .into_any_element()
+            }
+        })
+}
+
+/// Mask a cell's display value when data masking is enabled.
+/// Fully masks sensitive columns (passwords, tokens, etc.) and partially masks PII columns.
+fn mask_cell_display(value: &str, column_name: &str, masking_enabled: bool) -> String {
+    if !masking_enabled {
+        return value.to_string();
+    }
+
+    let name_lower = column_name.to_lowercase();
+
+    let is_sensitive = [
+        "password",
+        "passwd",
+        "pwd",
+        "secret",
+        "token",
+        "api_key",
+        "apikey",
+        "access_key",
+        "private_key",
+        "credit_card",
+        "card_number",
+        "cvv",
+        "ssn",
+        "social_security",
+    ]
+    .iter()
+    .any(|p| name_lower.contains(p));
+
+    let is_pii = ["email", "phone", "mobile", "address", "birth", "dob"]
+        .iter()
+        .any(|p| name_lower.contains(p));
+
+    if is_sensitive {
+        "****".to_string()
+    } else if is_pii && value.len() > 4 {
+        let end = value
+            .char_indices()
+            .nth(2)
+            .map(|(i, _)| i)
+            .unwrap_or(value.len());
+        format!("{}***", &value[..end])
+    } else {
+        value.to_string()
+    }
+}
+
+/// Which column the grid is ordered by, and in which direction.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct SortSpec {
+    pub(crate) column: usize,
+    pub(crate) ascending: bool,
+}
+
+/// Row indices in display order: the rows matching `filter` (case-insensitive substring of any
+/// cell), sorted by `sort`. Ties keep their original order in both directions.
+fn visible_row_indices(
+    rows: &[Vec<CellValue>],
+    filter: &str,
+    sort: Option<SortSpec>,
+) -> Vec<usize> {
+    let needle = filter.to_lowercase();
+    let matching: Vec<(usize, &Vec<CellValue>)> = rows
+        .iter()
+        .enumerate()
+        .filter(|(_, row)| needle.is_empty() || row_matches(row, &needle))
+        .collect();
+    let Some(SortSpec { column, ascending }) = sort else {
+        return matching.into_iter().map(|(index, _)| index).collect();
+    };
+
+    // Keys are built once per row, so the comparator does no parsing or allocation.
+    let mut keyed: Vec<(SortKey, usize)> = matching
+        .into_iter()
+        .map(|(index, row)| (sort_key(row.get(column)), index))
+        .collect();
+    keyed.sort_by(|(left, _), (right, _)| {
+        let ordering = compare_sort_keys(left, right);
+        if ascending {
+            ordering
+        } else {
+            ordering.reverse()
+        }
+    });
+    keyed.into_iter().map(|(_, index)| index).collect()
+}
+
+/// The row at `position` in the visible order, or None when out of range.
+pub(crate) fn row_at_visible_position<'a>(
+    rows: &'a [Vec<CellValue>],
+    visible: &[usize],
+    position: usize,
+) -> Option<&'a Vec<CellValue>> {
+    visible.get(position).and_then(|&index| rows.get(index))
+}
+
+fn visible_row_refs<'a>(rows: &'a [Vec<CellValue>], visible: &[usize]) -> Vec<&'a Vec<CellValue>> {
+    visible
+        .iter()
+        .filter_map(|&index| rows.get(index))
+        .collect()
+}
+
+fn row_matches(row: &[CellValue], needle: &str) -> bool {
+    row.iter()
+        .any(|cell| cell.display().to_lowercase().contains(needle))
+}
+
+/// A cell reduced to what the grid sorts by.
+enum SortKey {
+    Boolean(bool),
+    Integer(i64),
+    /// Float and Numeric values. `text` breaks ties between equal numbers.
+    Decimal {
+        value: f64,
+        text: String,
+    },
+    Text(String),
+    /// Ranks after every other key, so NULLs come last ascending and first descending.
+    Null,
+}
+
+fn sort_key(cell: Option<&CellValue>) -> SortKey {
+    match cell {
+        None | Some(CellValue::Null) => SortKey::Null,
+        Some(CellValue::Boolean(value)) => SortKey::Boolean(*value),
+        Some(CellValue::Integer(value)) => SortKey::Integer(*value),
+        Some(CellValue::Float(value)) => SortKey::Decimal {
+            value: *value,
+            text: value.to_string(),
+        },
+        Some(CellValue::Numeric(text)) => match text.parse::<f64>() {
+            Ok(value) => SortKey::Decimal {
+                value,
+                text: text.clone(),
+            },
+            Err(_) => SortKey::Text(text.clone()),
+        },
+        Some(other) => SortKey::Text(other.display()),
+    }
+}
+
+fn compare_sort_keys(left: &SortKey, right: &SortKey) -> Ordering {
+    match (left, right) {
+        (SortKey::Null, SortKey::Null) => Ordering::Equal,
+        (SortKey::Null, _) => Ordering::Greater,
+        (_, SortKey::Null) => Ordering::Less,
+        (SortKey::Boolean(a), SortKey::Boolean(b)) => a.cmp(b),
+        (SortKey::Integer(a), SortKey::Integer(b)) => a.cmp(b),
+        (SortKey::Text(a), SortKey::Text(b)) => a.cmp(b),
+        (
+            SortKey::Integer(_) | SortKey::Decimal { .. },
+            SortKey::Integer(_) | SortKey::Decimal { .. },
+        ) => compare_numbers(left, right),
+        _ => sort_rank(left).cmp(&sort_rank(right)),
+    }
+}
+
+/// Numbers order by value first. Equal values then order by variant (Integer before Decimal) and
+/// exactly within the variant. An i64 and an f64 can round to the same value, so comparing by
+/// value alone would not be a total order.
+fn compare_numbers(left: &SortKey, right: &SortKey) -> Ordering {
+    number_value(left)
+        .total_cmp(&number_value(right))
+        .then_with(|| number_rank(left).cmp(&number_rank(right)))
+        .then_with(|| match (left, right) {
+            (SortKey::Integer(a), SortKey::Integer(b)) => a.cmp(b),
+            (SortKey::Decimal { text: a, .. }, SortKey::Decimal { text: b, .. }) => a.cmp(b),
+            _ => Ordering::Equal,
+        })
+}
+
+fn number_rank(key: &SortKey) -> u8 {
+    match key {
+        SortKey::Integer(_) => 0,
+        _ => 1,
+    }
+}
+
+fn sort_rank(key: &SortKey) -> u8 {
+    match key {
+        SortKey::Boolean(_) => 0,
+        SortKey::Integer(_) | SortKey::Decimal { .. } => 1,
+        SortKey::Text(_) => 2,
+        SortKey::Null => 3,
+    }
+}
+
+fn number_value(key: &SortKey) -> f64 {
+    match key {
+        SortKey::Integer(value) => *value as f64,
+        SortKey::Decimal { value, .. } => *value,
+        _ => f64::NAN,
+    }
+}
+
+#[cfg(test)]
+mod tests;
