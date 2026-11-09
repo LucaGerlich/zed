@@ -141,6 +141,8 @@ struct ActiveOperation {
     runtime: Arc<Runtime>,
     /// Only user-connection work can be cancelled through `DatabaseSession::cancel`.
     cancellable: bool,
+    /// Set by `cancel_active`; a script checks it before starting each statement.
+    cancel_requested: bool,
     status: String,
 }
 
@@ -293,12 +295,13 @@ impl ResultPanel {
 
     /// Request cancellation of the running user-connection statement, if any.
     pub fn cancel_active(&mut self, cx: &mut Context<Self>) {
-        let Some(operation) = self.operation.as_ref() else {
+        let Some(operation) = self.operation.as_mut() else {
             return;
         };
         if !operation.cancellable {
             return;
         }
+        operation.cancel_requested = true;
         let session = operation.session.clone();
         let runtime = operation.runtime.clone();
         cx.spawn(async move |_this, _cx| {
@@ -349,6 +352,16 @@ impl ResultPanel {
         runtime: Arc<Runtime>,
         cx: &mut Context<Self>,
     ) {
+        if self.operation.is_some() {
+            self.reject_busy(cx);
+            return;
+        }
+        let context = QueryContext {
+            session,
+            runtime,
+            source_table: None,
+            origin: QueryOrigin::User,
+        };
         self.reset_view();
         let tab_id = self.allocate_tab_id();
         self.push_tab(ResultTab::new(
@@ -356,31 +369,48 @@ impl ResultPanel {
             "Explain".to_string(),
             ResultState::Loading,
         ));
+        // Executing a statement on the user connection replaces any open cursor.
+        self.cursor_owner = None;
+        self.begin_operation(&context, true, "Running EXPLAIN ANALYZE...".to_string());
         cx.notify();
 
+        let session = context.session.clone();
+        let runtime = context.runtime.clone();
         cx.spawn(async move |this, cx| {
-            let result = run_on_runtime(&runtime, async move { session.execute(&sql).await }).await;
-
-            this.update(cx, |panel, cx| {
-                let state = match result {
-                    Ok(result_set) => {
-                        // The JSON plan is in the first column of the first row
-                        let plan_text = result_set
-                            .rows
-                            .first()
-                            .and_then(|row| row.first())
-                            .map(|cell| cell.display())
-                            .unwrap_or_else(|| "No plan available".to_string());
-                        ResultState::Explain(format_explain_plan(&plan_text))
-                    }
-                    Err(error) => ResultState::Error(format_query_error(&error)),
-                };
-                panel.set_tab_state(tab_id, state);
-                cx.notify();
+            let outcome = run_on_runtime(&runtime, async move {
+                session.execute_user(&sql, PAGE_SIZE).await
             })
-            .ok();
+            .await;
+            this.update(cx, |panel, cx| panel.finish_explain(tab_id, outcome, cx))
+                .ok();
         })
         .detach();
+    }
+
+    fn finish_explain(
+        &mut self,
+        tab_id: u64,
+        outcome: Result<ExecutionOutcome, QueryError>,
+        cx: &mut Context<Self>,
+    ) {
+        let state = match outcome {
+            Ok(ExecutionOutcome::Rows { rows, .. }) => {
+                // The JSON plan is in the first column of the first row
+                let plan_text = rows
+                    .first()
+                    .and_then(|row| row.first())
+                    .map(|cell| cell.display())
+                    .unwrap_or_else(|| "No plan available".to_string());
+                ResultState::Explain(format_explain_plan(&plan_text))
+            }
+            Ok(ExecutionOutcome::Command { .. }) => {
+                ResultState::Error("EXPLAIN returned no plan.".to_string())
+            }
+            Err(error) => ResultState::Error(format_query_error(&error)),
+        };
+        self.end_operation(cx);
+        self.set_tab_state(tab_id, state);
+        cx.notify();
     }
 
     /// Generate a concise, meaningful tab label from a SQL statement.
@@ -457,11 +487,41 @@ impl ResultPanel {
         self.tabs.iter().find(|tab| tab.id == owner)
     }
 
+    fn tab_exists(&self, tab_id: u64) -> bool {
+        self.tabs.iter().any(|tab| tab.id == tab_id)
+    }
+
+    /// Ends the running operation. When no live tab owns the user cursor, the cursor is
+    /// closed so no driver transaction is left open. Closing an idle cursor is a no-op.
+    fn end_operation(&mut self, cx: &mut Context<Self>) {
+        let Some(operation) = self.operation.take() else {
+            return;
+        };
+        let owner_alive = self
+            .cursor_owner
+            .is_some_and(|tab_id| self.tab_exists(tab_id));
+        if owner_alive {
+            return;
+        }
+        self.cursor_owner = None;
+        if !operation.cancellable {
+            return;
+        }
+        let ActiveOperation {
+            session, runtime, ..
+        } = operation;
+        cx.spawn(async move |_this, _cx| {
+            close_cursor(session, &runtime).await;
+        })
+        .detach();
+    }
+
     fn begin_operation(&mut self, context: &QueryContext, cancellable: bool, status: String) {
         self.operation = Some(ActiveOperation {
             session: context.session.clone(),
             runtime: context.runtime.clone(),
             cancellable,
+            cancel_requested: false,
             status,
         });
     }
@@ -473,10 +533,25 @@ impl ResultPanel {
     }
 
     /// Called before each script statement: the statement's execute closes any previous cursor.
-    fn begin_statement(&mut self, number: usize, total: usize, cx: &mut Context<Self>) {
+    /// Returns false when cancellation was requested, after recording a Cancelled tab.
+    fn begin_statement(&mut self, number: usize, total: usize, cx: &mut Context<Self>) -> bool {
         self.cursor_owner = None;
+        if self
+            .operation
+            .as_ref()
+            .is_some_and(|op| op.cancel_requested)
+        {
+            self.open_error_tab(
+                "Cancelled",
+                format!("Script cancelled before statement {number} of {total}. Later statements did not run."),
+                None,
+                cx,
+            );
+            return false;
+        }
         self.set_operation_status(format!("Running statement {number} of {total}"));
         cx.notify();
+        true
     }
 
     fn reject_busy(&mut self, cx: &mut Context<Self>) {
@@ -510,7 +585,7 @@ impl ResultPanel {
     }
 
     fn finish_script(&mut self, log: ScriptLog, total: usize, cx: &mut Context<Self>) {
-        self.operation = None;
+        self.end_operation(cx);
         if log.ran_command || total > 1 {
             let tab_id = self.allocate_tab_id();
             let output = ResultTab::new(
@@ -584,7 +659,7 @@ impl ResultPanel {
         elapsed_ms: u128,
         cx: &mut Context<Self>,
     ) {
-        self.operation = None;
+        self.end_operation(cx);
         let state = match result {
             Ok(result_set) => ResultState::Success {
                 columns: result_set.columns,
@@ -627,6 +702,8 @@ impl ResultPanel {
         context: &QueryContext,
         cx: &mut Context<Self>,
     ) {
+        // Executing a statement on the user connection replaces any open cursor.
+        self.cursor_owner = None;
         self.set_tab_state(tab_id, ResultState::Loading);
         self.begin_operation(context, true, "Refreshing...".to_string());
         cx.notify();
@@ -655,7 +732,7 @@ impl ResultPanel {
         elapsed_ms: u128,
         cx: &mut Context<Self>,
     ) {
-        self.operation = None;
+        self.end_operation(cx);
         self.cursor_owner = None;
         let state = match outcome {
             Ok(ExecutionOutcome::Rows {
@@ -664,7 +741,7 @@ impl ResultPanel {
                 has_more,
                 truncated,
             }) => {
-                if has_more {
+                if has_more && self.tab_exists(tab_id) {
                     self.cursor_owner = Some(tab_id);
                 }
                 if let Some(tab) = self.tab_mut(tab_id) {
@@ -729,7 +806,7 @@ impl ResultPanel {
         outcome: Result<ExecutionOutcome, QueryError>,
         cx: &mut Context<Self>,
     ) {
-        self.operation = None;
+        self.end_operation(cx);
         match outcome {
             Ok(ExecutionOutcome::Rows { rows, has_more, .. }) => {
                 let state = append_to_grid(previous, rows);
@@ -737,7 +814,7 @@ impl ResultPanel {
                 if let Some(tab) = self.tab_mut(tab_id) {
                     tab.has_more = has_more;
                 }
-                self.cursor_owner = has_more.then_some(tab_id);
+                self.cursor_owner = (has_more && self.tab_exists(tab_id)).then_some(tab_id);
             }
             Err(QueryError::Cancelled) => {
                 // The cursor's position is unknown after a cancel, so the tab offers a re-run instead.
@@ -806,7 +883,7 @@ impl ResultPanel {
         drained: DrainedRows,
         cx: &mut Context<Self>,
     ) {
-        self.operation = None;
+        self.end_operation(cx);
         // Draining always ends with the cursor closed or aborted.
         self.cursor_owner = None;
         let DrainedRows {
@@ -2156,8 +2233,12 @@ async fn run_script(this: WeakEntity<ResultPanel>, cx: &mut AsyncApp, script: Sc
     let mut log = ScriptLog::default();
     for (index, statement) in script.statements.iter().enumerate() {
         let number = index + 1;
-        this.update(cx, |panel, cx| panel.begin_statement(number, total, cx))
-            .ok();
+        let may_continue = this
+            .update(cx, |panel, cx| panel.begin_statement(number, total, cx))
+            .unwrap_or(false);
+        if !may_continue {
+            break;
+        }
 
         let started = std::time::Instant::now();
         let session = script.context.session.clone();

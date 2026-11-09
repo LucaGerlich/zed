@@ -2,6 +2,7 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use async_trait::async_trait;
+use futures::channel::oneshot;
 use gpui::{AppContext as _, Entity, TestAppContext};
 use pgblade_core::driver::DatabaseSession;
 use pgblade_core::error::{PostgresErrorDetails, QueryError};
@@ -24,6 +25,11 @@ use super::{ResultPanel, ResultPanelEvent, ResultState};
 struct FakeSession {
     executed: Mutex<Vec<String>>,
     fetch_pages: Mutex<Vec<Vec<Vec<CellValue>>>>,
+    /// Holds the next `execute_user` for this statement until the sender fires.
+    execute_gate: Mutex<Option<(String, oneshot::Receiver<()>)>>,
+    /// Holds the next `fetch_more` until the sender fires.
+    fetch_gate: Mutex<Option<oneshot::Receiver<()>>>,
+    closes: AtomicUsize,
 }
 
 impl FakeSession {
@@ -33,6 +39,18 @@ impl FakeSession {
 
     fn queue_fetch_page(&self, rows: Vec<Vec<CellValue>>) {
         self.fetch_pages.lock().expect("fetch lock").push(rows);
+    }
+
+    fn gate_execute(&self, sql: &str, gate: oneshot::Receiver<()>) {
+        *self.execute_gate.lock().expect("execute gate lock") = Some((sql.to_string(), gate));
+    }
+
+    fn gate_fetch(&self, gate: oneshot::Receiver<()>) {
+        *self.fetch_gate.lock().expect("fetch gate lock") = Some(gate);
+    }
+
+    fn closes(&self) -> usize {
+        self.closes.load(Ordering::SeqCst)
     }
 }
 
@@ -75,7 +93,30 @@ impl DatabaseSession for FakeSession {
             .lock()
             .expect("executed lock")
             .push(sql.to_string());
+        let gate = {
+            let mut gate = self.execute_gate.lock().expect("execute gate lock");
+            match gate.take() {
+                Some((gated_sql, receiver)) if gated_sql == sql => Some(receiver),
+                other => {
+                    *gate = other;
+                    None
+                }
+            }
+        };
+        if let Some(receiver) = gate {
+            receiver.await.ok();
+        }
         match leading_keyword(sql).unwrap_or_default().as_str() {
+            "EXPLAIN" => Ok(ExecutionOutcome::Rows {
+                columns: vec![ColumnMeta {
+                    name: "QUERY PLAN".to_string(),
+                    type_name: "text".to_string(),
+                    nullable: true,
+                }],
+                rows: vec![vec![CellValue::Text("[]".to_string())]],
+                has_more: false,
+                truncated: false,
+            }),
             "SELECT" if sql.contains("big") => Ok(ExecutionOutcome::Rows {
                 columns: column(),
                 rows: vec![row(1)],
@@ -106,6 +147,10 @@ impl DatabaseSession for FakeSession {
     }
 
     async fn fetch_more(&self, _page_size: usize) -> Result<ExecutionOutcome, QueryError> {
+        let gate = self.fetch_gate.lock().expect("fetch gate lock").take();
+        if let Some(receiver) = gate {
+            receiver.await.ok();
+        }
         let page = self
             .fetch_pages
             .lock()
@@ -121,6 +166,7 @@ impl DatabaseSession for FakeSession {
     }
 
     async fn close_cursor(&self) -> Result<(), QueryError> {
+        self.closes.fetch_add(1, Ordering::SeqCst);
         Ok(())
     }
 
@@ -378,4 +424,107 @@ async fn schema_change_emits_event_once_after_create(cx: &mut TestAppContext) {
     });
     wait_until(cx, &panel, idle);
     wait_until(cx, &panel, |_| events.load(Ordering::SeqCst) == 1);
+}
+
+#[gpui::test]
+async fn cancel_stops_script_before_next_statement(cx: &mut TestAppContext) {
+    let runtime = new_runtime();
+    let session = Arc::new(FakeSession::default());
+    let (release, gate) = oneshot::channel();
+    session.gate_execute("SELECT * FROM alpha", gate);
+    let panel = cx.new(ResultPanel::new);
+    let statements = vec![
+        "SELECT * FROM alpha".to_string(),
+        "SELECT * FROM beta".to_string(),
+        "SELECT * FROM gamma".to_string(),
+    ];
+
+    panel.update(cx, |panel, cx| {
+        panel.run_statements(statements, session.clone(), runtime.clone(), None, cx);
+    });
+    cx.run_until_parked();
+    // Cancel is requested while statement 1 is still running.
+    panel.update(cx, |panel, cx| panel.cancel_active(cx));
+    release.send(()).ok();
+    wait_until(cx, &panel, idle);
+
+    assert_eq!(session.executed(), vec!["SELECT * FROM alpha".to_string()]);
+    panel.read_with(cx, |panel, _| {
+        assert!(panel.tabs.iter().any(|tab| {
+            matches!(&tab.state, ResultState::Error(message) if message.contains("cancelled"))
+        }));
+    });
+}
+
+#[gpui::test]
+async fn closing_owner_tab_closes_open_cursor(cx: &mut TestAppContext) {
+    let runtime = new_runtime();
+    let session = Arc::new(FakeSession::default());
+    let panel = cx.new(ResultPanel::new);
+
+    panel.update(cx, |panel, cx| {
+        panel.run_statements(
+            vec!["SELECT * FROM big_table".to_string()],
+            session.clone(),
+            runtime.clone(),
+            None,
+            cx,
+        );
+    });
+    wait_until(cx, &panel, |panel| {
+        idle(panel) && panel.cursor_owner.is_some()
+    });
+
+    panel.update(cx, |panel, cx| panel.close_tab(0, cx));
+    wait_until(cx, &panel, |_| session.closes() == 1);
+}
+
+#[gpui::test]
+async fn closing_owner_tab_during_load_more_closes_cursor(cx: &mut TestAppContext) {
+    let runtime = new_runtime();
+    let session = Arc::new(FakeSession::default());
+    let panel = cx.new(ResultPanel::new);
+
+    panel.update(cx, |panel, cx| {
+        panel.run_statements(
+            vec!["SELECT * FROM big_table".to_string()],
+            session.clone(),
+            runtime.clone(),
+            None,
+            cx,
+        );
+    });
+    wait_until(cx, &panel, |panel| {
+        idle(panel) && panel.cursor_owner.is_some()
+    });
+
+    let (release, gate) = oneshot::channel();
+    session.gate_fetch(gate);
+    panel.update(cx, |panel, cx| panel.load_more(cx));
+    cx.run_until_parked();
+    // The owning tab goes away while its page is still being fetched.
+    panel.update(cx, |panel, cx| panel.close_tab(0, cx));
+    release.send(()).ok();
+    wait_until(cx, &panel, idle);
+
+    assert_eq!(session.closes(), 1);
+    panel.read_with(cx, |panel, _| assert!(panel.cursor_owner.is_none()));
+}
+
+#[gpui::test]
+async fn explain_runs_on_user_connection(cx: &mut TestAppContext) {
+    let runtime = new_runtime();
+    let session = Arc::new(FakeSession::default());
+    let panel = cx.new(ResultPanel::new);
+    let explain = "EXPLAIN (ANALYZE, FORMAT JSON) SELECT 1".to_string();
+
+    panel.update(cx, |panel, cx| {
+        panel.execute_explain(explain.clone(), session.clone(), runtime.clone(), cx);
+    });
+    wait_until(cx, &panel, |panel| idle(panel) && panel.tabs.len() == 1);
+
+    assert_eq!(session.executed(), vec![explain]);
+    panel.read_with(cx, |panel, _| {
+        assert!(matches!(panel.tabs[0].state, ResultState::Explain(_)));
+    });
 }

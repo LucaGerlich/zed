@@ -4662,6 +4662,7 @@ dependencies = [
  "chrono",
  "dirs",
  "editor",
+ "futures 0.3.34",
  "gpui",
  "language",
  "pgblade-core",

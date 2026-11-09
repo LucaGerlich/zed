@@ -28,4 +28,5 @@ workspace.workspace = true
 
 [dev-dependencies]
 async-trait.workspace = true
+futures.workspace = true
 gpui = { workspace = true, features = ["test-support"] }
