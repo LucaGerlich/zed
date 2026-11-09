@@ -521,6 +521,7 @@ impl ConnectionPanel {
             username,
             environment: self.form_environment,
             ssl_mode: self.form_ssl_mode,
+            ssl_root_cert: None,
             read_only_default: self.form_environment.is_production(),
             ssh,
         };
@@ -566,6 +567,7 @@ impl ConnectionPanel {
             username,
             environment: self.form_environment,
             ssl_mode: self.form_ssl_mode,
+            ssl_root_cert: None,
             read_only_default: false,
             ssh: SshConfig::default(),
         };

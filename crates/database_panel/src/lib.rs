@@ -3151,6 +3151,7 @@ fn detect_env_database_action(
                 } else {
                     SslMode::Disable
                 },
+                ssl_root_cert: None,
                 read_only_default: file.contains("production"),
                 ssh: SshConfig::default(),
             };

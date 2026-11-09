@@ -108,6 +108,17 @@ impl StorageManager {
             [],
         );
 
+        // Migration: ssl_root_cert column (guarded because SQLite has no ADD COLUMN IF NOT EXISTS)
+        let has_ssl_root_cert: i64 = self.conn.query_row(
+            "SELECT COUNT(*) FROM pragma_table_info('connections') WHERE name = 'ssl_root_cert'",
+            [],
+            |row| row.get(0),
+        )?;
+        if has_ssl_root_cert == 0 {
+            self.conn
+                .execute("ALTER TABLE connections ADD COLUMN ssl_root_cert TEXT", [])?;
+        }
+
         // Migration: bookmarks table
         let _ = self.conn.execute_batch(
             "CREATE TABLE IF NOT EXISTS bookmarks (

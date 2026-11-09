@@ -76,12 +76,19 @@ impl Environment {
     }
 }
 
-/// SSL connection mode.
+/// SSL connection mode, mirroring libpq's `sslmode` levels.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum SslMode {
+    /// Never use TLS.
     Disable,
+    /// Use TLS when the server offers it, without verifying the certificate.
     Prefer,
+    /// Require TLS. The certificate is only verified when a root certificate is configured.
     Require,
+    /// Require TLS and verify the certificate chain, but not the host name.
+    VerifyCa,
+    /// Require TLS and verify both the certificate chain and the host name.
+    VerifyFull,
 }
 
 /// How credentials are managed for this connection.
@@ -104,6 +111,9 @@ pub struct ConnectionProfile {
     pub username: String,
     pub environment: Environment,
     pub ssl_mode: SslMode,
+    /// Path to a PEM CA certificate used to verify the server certificate.
+    #[serde(default)]
+    pub ssl_root_cert: Option<String>,
     /// Whether this profile defaults to read-only mode when connected.
     pub read_only_default: bool,
     /// SSH tunnel configuration for reaching remote databases.

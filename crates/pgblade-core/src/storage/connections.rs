@@ -42,8 +42,8 @@ impl StorageManager {
         let ssh_json = serde_json::to_string(&profile.ssh).unwrap_or_else(|_| "{}".to_string());
         self.conn.execute(
             "INSERT OR REPLACE INTO connections
-                (id, name, host, port, database_name, username, environment, ssl_mode, read_only_default, ssh_config, created_at, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+                (id, name, host, port, database_name, username, environment, ssl_mode, ssl_root_cert, read_only_default, ssh_config, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
             params![
                 profile.id.0.to_string(),
                 profile.name,
@@ -53,6 +53,7 @@ impl StorageManager {
                 profile.username,
                 format!("{:?}", profile.environment),
                 format!("{:?}", profile.ssl_mode),
+                profile.ssl_root_cert,
                 profile.read_only_default as i64,
                 ssh_json,
                 now,
@@ -65,7 +66,7 @@ impl StorageManager {
     /// Loads all saved connection profiles ordered by name.
     pub fn load_connections(&self) -> Result<Vec<ConnectionProfile>, StorageError> {
         let mut stmt = self.conn.prepare(
-            "SELECT id, name, host, port, database_name, username, environment, ssl_mode, read_only_default, ssh_config
+            "SELECT id, name, host, port, database_name, username, environment, ssl_mode, read_only_default, ssh_config, ssl_root_cert
              FROM connections
              ORDER BY name",
         )?;
@@ -82,6 +83,7 @@ impl StorageManager {
                 let ssl_str: String = row.get(7)?;
                 let read_only: i64 = row.get(8)?;
                 let ssh_json: String = row.get::<_, String>(9).unwrap_or_else(|_| "{}".to_string());
+                let ssl_root_cert: Option<String> = row.get(10)?;
 
                 let ssh: SshConfig = serde_json::from_str(&ssh_json).unwrap_or_default();
 
@@ -96,6 +98,7 @@ impl StorageManager {
                     username,
                     environment: parse_environment(&env_str),
                     ssl_mode: parse_ssl_mode(&ssl_str),
+                    ssl_root_cert,
                     read_only_default: read_only != 0,
                     ssh,
                 })
@@ -137,6 +140,8 @@ fn parse_ssl_mode(s: &str) -> SslMode {
         "Disable" => SslMode::Disable,
         "Prefer" => SslMode::Prefer,
         "Require" => SslMode::Require,
+        "VerifyCa" => SslMode::VerifyCa,
+        "VerifyFull" => SslMode::VerifyFull,
         _ => SslMode::Prefer,
     }
 }
@@ -155,6 +160,7 @@ mod tests {
             username: "postgres".to_string(),
             environment: Environment::Development,
             ssl_mode: SslMode::Prefer,
+            ssl_root_cert: None,
             read_only_default: false,
             ssh: SshConfig::default(),
         }
@@ -207,7 +213,26 @@ mod tests {
     fn parses_ssl_mode_variants() {
         assert_eq!(parse_ssl_mode("Disable"), SslMode::Disable);
         assert_eq!(parse_ssl_mode("Require"), SslMode::Require);
+        assert_eq!(parse_ssl_mode("VerifyCa"), SslMode::VerifyCa);
+        assert_eq!(parse_ssl_mode("VerifyFull"), SslMode::VerifyFull);
         assert_eq!(parse_ssl_mode("unknown"), SslMode::Prefer);
+    }
+
+    #[test]
+    fn round_trips_ssl_root_cert_and_verify_modes() {
+        let storage = StorageManager::in_memory().unwrap();
+        let mut profile = test_profile();
+        profile.ssl_mode = SslMode::VerifyFull;
+        profile.ssl_root_cert = Some("/etc/ssl/pgblade-ca.pem".to_string());
+
+        storage.save_connection(&profile).unwrap();
+        let loaded = storage.load_connections().unwrap();
+
+        assert_eq!(loaded[0].ssl_mode, SslMode::VerifyFull);
+        assert_eq!(
+            loaded[0].ssl_root_cert.as_deref(),
+            Some("/etc/ssl/pgblade-ca.pem")
+        );
     }
 
     #[test]

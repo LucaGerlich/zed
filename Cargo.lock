@@ -13421,7 +13421,9 @@ version = "0.1.0"
 dependencies = [
  "async-trait",
  "futures 0.3.34",
+ "native-tls",
  "pgblade-core",
+ "postgres-native-tls",
  "serde_json",
  "thiserror 2.0.17",
  "tokio",
@@ -13848,6 +13850,18 @@ dependencies = [
  "embedded-io 0.4.0",
  "embedded-io 0.6.1",
  "serde",
+]
+
+[[package]]
+name = "postgres-native-tls"
+version = "0.5.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "fef4de47bb81477e0c3deaf153a1b10ae176484713ff1640969f4cb96b653ebc"
+dependencies = [
+ "native-tls",
+ "tokio",
+ "tokio-native-tls",
+ "tokio-postgres",
 ]
 
 [[package]]

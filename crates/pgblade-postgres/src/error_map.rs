@@ -55,8 +55,9 @@ pub fn map_connection_error(
         };
     }
 
-    // Fall back to string-matching on the raw error message.
-    let msg = e.to_string();
+    // Fall back to string-matching on the raw error message. TLS failures only name
+    // the cause in the source chain ("error performing TLS handshake" wraps the reason).
+    let msg = error_chain_message(&e);
     let lower = msg.to_lowercase();
 
     if lower.contains("could not translate host name")
@@ -88,4 +89,15 @@ pub fn map_connection_error(
     } else {
         ConnectionError::Other { message: msg }
     }
+}
+
+fn error_chain_message(error: &tokio_postgres::Error) -> String {
+    let mut message = error.to_string();
+    let mut source = std::error::Error::source(error);
+    while let Some(cause) = source {
+        message.push_str(": ");
+        message.push_str(&cause.to_string());
+        source = cause.source();
+    }
+    message
 }
