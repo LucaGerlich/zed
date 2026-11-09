@@ -1499,6 +1499,66 @@ fn find_table<'tree>(
 }
 
 #[test]
+fn schema_tree_shows_expression_index_by_its_expression() {
+    let runtime = test_runtime();
+    if !require_test_db(&runtime) {
+        return;
+    }
+    let session = connect_with(&runtime, &test_profile());
+    let table = unique_table("t_expr_idx");
+    let index = format!("{table}_lower_email");
+    run_admin_sql(
+        &runtime,
+        &format!("CREATE TABLE public.{table} (email text, note text)"),
+    );
+    run_admin_sql(
+        &runtime,
+        &format!("CREATE INDEX {index} ON public.{table} (lower(email), note)"),
+    );
+
+    let tree = runtime
+        .block_on(async { session.load_schema_tree().await })
+        .expect("schema tree should load");
+    run_admin_sql(&runtime, &format!("DROP TABLE public.{table}"));
+
+    let entry = find_table(&tree, "public", &table);
+    let shown = entry
+        .indexes
+        .iter()
+        .find(|candidate| candidate.name == index)
+        .expect("expression index should be listed");
+    assert_eq!(
+        shown.columns,
+        vec!["lower(email)".to_string(), "note".to_string()]
+    );
+}
+
+#[test]
+fn schema_load_leaves_metadata_connection_outside_its_snapshot() {
+    let runtime = test_runtime();
+    if !require_test_db(&runtime) {
+        return;
+    }
+    let session = connect_with(&runtime, &test_profile());
+
+    runtime.block_on(async {
+        session
+            .load_schema_tree()
+            .await
+            .expect("schema tree should load");
+        let after = session
+            .execute("SHOW transaction_isolation")
+            .await
+            .expect("metadata query should run");
+        assert_ne!(
+            after.rows[0][0],
+            CellValue::Text("repeatable read".to_string()),
+            "the snapshot transaction must end with the load"
+        );
+    });
+}
+
+#[test]
 fn schema_tree_has_users_columns_keys_and_indexes() {
     let runtime = test_runtime();
     if !require_test_db(&runtime) {

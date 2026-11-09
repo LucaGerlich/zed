@@ -42,6 +42,9 @@ const SCHEMAS_SQL: &str = concat!(
     " ORDER BY schema_name"
 );
 
+const SCHEMA_SNAPSHOT_BEGIN_SQL: &str =
+    "BEGIN TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY";
+
 const DATABASES_SQL: &str = "SELECT datname::text AS name, \
             datname = current_database() AS is_current, \
             has_database_privilege(datname, 'CONNECT') AS can_connect \
@@ -175,17 +178,24 @@ const FOREIGN_KEYS_SQL: &str = concat!(
 );
 
 /// Columns: schema, table, index, is_unique, access method, columns.
+/// Each index column is rendered by `pg_get_indexdef`, so an expression key such as `lower(email)`
+/// is listed as written; a plain attnum join would drop expression keys (attnum 0).
+///
+/// `pg_get_indexdef` answers from the current catalog, not the statement snapshot, so it returns
+/// NULL for an index another session dropped after the snapshot. Those keys are filtered out
+/// because the reader cannot represent NULL.
 const INDEXES_SQL: &str = concat!(
     "SELECT n.nspname::text, t.relname::text, i.relname::text, \
             ix.indisunique, am.amname::text, \
-            array_agg(a.attname::text ORDER BY array_position(ix.indkey, a.attnum))::text[] \
+            array_agg(key.definition ORDER BY key.position)::text[] \
      FROM pg_index ix \
      JOIN pg_class t ON t.oid = ix.indrelid \
      JOIN pg_class i ON i.oid = ix.indexrelid \
      JOIN pg_namespace n ON n.oid = t.relnamespace \
      JOIN pg_am am ON am.oid = i.relam \
-     JOIN pg_attribute a ON a.attrelid = t.oid AND a.attnum = ANY(ix.indkey) \
-     WHERE ",
+     CROSS JOIN LATERAL generate_series(1, ix.indnatts::int) AS k(position) \
+     CROSS JOIN LATERAL (SELECT k.position, pg_get_indexdef(ix.indexrelid, k.position, true) AS definition) key \
+     WHERE key.definition IS NOT NULL AND ",
     user_schema_filter!("n.nspname::text"),
     " GROUP BY n.nspname, t.relname, i.relname, ix.indisunique, am.amname \
      ORDER BY n.nspname, t.relname, i.relname"
@@ -512,6 +522,7 @@ const FUNCTIONS_SQL: &str = concat!(
      WHERE ",
     user_schema_filter!("n.nspname::text"),
     " AND p.prokind IN ('f', 'p') \
+     AND pg_get_function_identity_arguments(p.oid) IS NOT NULL \
      ORDER BY n.nspname, p.proname"
 );
 
@@ -537,7 +548,8 @@ impl CatalogQueries<'_> {
     }
 }
 
-/// Loads every user schema with `SCHEMA_TREE_QUERY_COUNT` catalog queries.
+/// Loads every user schema with `SCHEMA_TREE_QUERY_COUNT` catalog queries, all in one
+/// REPEATABLE READ snapshot so the tree is internally consistent.
 pub async fn fetch_schema_tree(client: &Client) -> Result<SchemaTree, QueryError> {
     fetch_schema_tree_counted(client)
         .await
@@ -546,6 +558,28 @@ pub async fn fetch_schema_tree(client: &Client) -> Result<SchemaTree, QueryError
 
 /// As `fetch_schema_tree`, and also reports how many catalog queries were issued.
 pub async fn fetch_schema_tree_counted(client: &Client) -> Result<(SchemaTree, usize), QueryError> {
+    client
+        .batch_execute(SCHEMA_SNAPSHOT_BEGIN_SQL)
+        .await
+        .map_err(map_query_error)?;
+    match read_schema_tree(client).await {
+        Ok(loaded) => {
+            client
+                .batch_execute("COMMIT")
+                .await
+                .map_err(map_query_error)?;
+            Ok(loaded)
+        }
+        Err(error) => {
+            if let Err(rollback_error) = client.batch_execute("ROLLBACK").await {
+                tracing::warn!(%rollback_error, "rolling back the schema snapshot failed");
+            }
+            Err(error)
+        }
+    }
+}
+
+async fn read_schema_tree(client: &Client) -> Result<(SchemaTree, usize), QueryError> {
     let mut queries = CatalogQueries { client, issued: 0 };
 
     let schema_rows = queries.run(SCHEMAS_SQL).await?;
@@ -775,9 +809,9 @@ mod tests {
 
     use super::*;
 
-    /// Creates 20 tables in a transaction that the test rolls back, so the
-    /// seeded database is left as it was.
-    const PROBE_SQL: &str = "BEGIN; \
+    /// Creates 20 tables. Committed rather than rolled back: the loader opens its own snapshot
+    /// transaction, so the probe cannot sit inside one. The test drops it again.
+    const PROBE_SQL: &str = "DROP SCHEMA IF EXISTS pgblade_query_probe CASCADE; \
          CREATE SCHEMA pgblade_query_probe; \
          DO $$ BEGIN \
              FOR i IN 1..20 LOOP \
@@ -838,9 +872,9 @@ mod tests {
                 .expect("probe objects should be created");
             let grown = fetch_schema_tree_counted(&client).await;
             client
-                .batch_execute("ROLLBACK")
+                .batch_execute("DROP SCHEMA pgblade_query_probe CASCADE")
                 .await
-                .expect("probe transaction should roll back");
+                .expect("probe schema should be dropped");
 
             let (grown, grown_issued) = grown.expect("grown tree should load");
             assert_eq!(grown_issued, SCHEMA_TREE_QUERY_COUNT);
@@ -868,8 +902,8 @@ mod tests {
         assert_eq!(constraint_kind("t"), None);
     }
 
-    /// One trigger on two events, created in a transaction the test rolls back.
-    const TRIGGER_PROBE_SQL: &str = "BEGIN; \
+    /// One trigger on two events. Committed, and dropped by the test, for the same reason as `PROBE_SQL`.
+    const TRIGGER_PROBE_SQL: &str = "DROP SCHEMA IF EXISTS pgblade_trigger_probe CASCADE; \
          CREATE SCHEMA pgblade_trigger_probe; \
          CREATE TABLE pgblade_trigger_probe.events (id bigint PRIMARY KEY, value text); \
          CREATE FUNCTION pgblade_trigger_probe.touch() RETURNS trigger LANGUAGE plpgsql AS $$ \
@@ -891,9 +925,9 @@ mod tests {
                 .expect("trigger probe should be created");
             let tree = fetch_schema_tree(&client).await;
             client
-                .batch_execute("ROLLBACK")
+                .batch_execute("DROP SCHEMA pgblade_trigger_probe CASCADE")
                 .await
-                .expect("probe transaction should roll back");
+                .expect("trigger probe schema should be dropped");
 
             let tree = tree.expect("tree should load");
             let schema = tree

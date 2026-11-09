@@ -43,7 +43,9 @@ type NoParams = Vec<&'static (dyn ToSql + Sync)>;
 /// Introspection and `execute` run on the metadata connection so they stay
 /// responsive while the user connection holds a transaction or open cursor.
 pub struct PostgresSession {
-    metadata: Client,
+    metadata: Arc<Client>,
+    /// Held by every metadata operation, so none can run inside the schema snapshot transaction.
+    metadata_gate: Arc<Mutex<()>>,
     user: Arc<UserConnection>,
     runtime: Arc<Runtime>,
     server_version: String,
@@ -104,7 +106,8 @@ impl PostgresSession {
         connector: UserConnector,
     ) -> Self {
         Self {
-            metadata,
+            metadata: Arc::new(metadata),
+            metadata_gate: Arc::new(Mutex::new(())),
             user: Arc::new(UserConnection {
                 client: RwLock::new(Some(Arc::new(user))),
                 connector,
@@ -740,6 +743,7 @@ impl UserConnection {
 #[async_trait]
 impl DatabaseSession for PostgresSession {
     async fn execute(&self, sql: &str) -> Result<ResultSet, QueryError> {
+        let _metadata_turn = self.metadata_gate.lock().await;
         // Prepare the statement to get column metadata
         let stmt = self.metadata.prepare(sql).await.map_err(map_query_error)?;
         let columns = extract_columns(stmt.columns());
@@ -858,6 +862,7 @@ impl DatabaseSession for PostgresSession {
     }
 
     async fn ping(&self) -> Result<(), QueryError> {
+        let _metadata_turn = self.metadata_gate.lock().await;
         self.metadata
             .simple_query("SELECT 1")
             .await
@@ -891,11 +896,28 @@ impl DatabaseSession for PostgresSession {
     }
 
     async fn list_databases(&self) -> Result<Vec<pgblade_core::schema::DatabaseInfo>, QueryError> {
+        let _metadata_turn = self.metadata_gate.lock().await;
         crate::introspection::fetch_databases(&self.metadata).await
     }
 
+    /// Runs on a spawned task so a dropped caller cannot leave the snapshot transaction open:
+    /// the task keeps the gate until it has committed or rolled back.
     async fn load_schema_tree(&self) -> Result<pgblade_core::schema::SchemaTree, QueryError> {
-        crate::introspection::fetch_schema_tree(&self.metadata).await
+        let metadata = self.metadata.clone();
+        let gate = self.metadata_gate.clone();
+        let load = self.runtime.spawn(async move {
+            let _metadata_turn = gate.lock().await;
+            crate::introspection::fetch_schema_tree(&metadata).await
+        });
+        match load.await {
+            Ok(result) => result,
+            Err(join_error) => {
+                tracing::error!(%join_error, "schema load task failed");
+                Err(QueryError::Other {
+                    message: "loading the schema failed unexpectedly".to_string(),
+                })
+            }
+        }
     }
 }
 
