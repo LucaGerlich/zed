@@ -3020,7 +3020,7 @@ impl ConnectionPanel {
         ))
     }
 
-    /// Run a catalog or admin query on the metadata connection and show it in the result panel.
+    /// Run a catalog or admin query on the active connection and show it in the result panel.
     fn execute_metadata_in_result_panel(
         &self,
         sql: &str,
@@ -3028,7 +3028,22 @@ impl ConnectionPanel {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(session) = self.active_session() else {
+        let Some(connection_id) = self.active_connection_id() else {
+            return;
+        };
+        self.execute_metadata_on_connection(connection_id, sql, label, window, cx);
+    }
+
+    /// Run a catalog or admin query on the given connection and show it in the result panel.
+    fn execute_metadata_on_connection(
+        &self,
+        connection_id: ConnectionId,
+        sql: &str,
+        label: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(session) = self.session(connection_id) else {
             return;
         };
         let runtime = self.runtime.clone();
@@ -3045,17 +3060,25 @@ impl ConnectionPanel {
         }
     }
 
-    /// Run a write action on the user connection. The statement goes through the same
-    /// confirmation prompt as the run commands, using this connection's environment.
-    fn run_write_action(&self, sql: String, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(session) = self.active_session() else {
+    /// Run a write action on the given connection. The statement goes through the same
+    /// confirmation prompt as the run commands, using that connection's environment.
+    fn run_write_action(
+        &self,
+        connection_id: ConnectionId,
+        sql: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(session) = self.session(connection_id) else {
             return;
         };
         let Some(workspace) = self.workspace.upgrade() else {
             return;
         };
         let runtime = self.runtime.clone();
-        let environment = self.active_environment().unwrap_or(Environment::Production);
+        let environment = self
+            .environment(connection_id)
+            .unwrap_or(Environment::Production);
 
         let result_panel = workspace.update(cx, |workspace, cx| {
             workspace.open_panel::<ResultPanel>(window, cx);
@@ -3075,35 +3098,51 @@ impl ConnectionPanel {
     }
 
     /// Run SELECT COUNT(*) for a table and show the result.
-    fn count_table(&self, schema: &str, table: &str, window: &mut Window, cx: &mut Context<Self>) {
+    fn count_table(
+        &self,
+        connection_id: ConnectionId,
+        schema: &str,
+        table: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let sql = format!(
             "SELECT COUNT(*) AS row_count FROM {}",
             qualified_table_name(schema, table)
         );
-        self.execute_metadata_in_result_panel(&sql, None, window, cx);
+        self.execute_metadata_on_connection(connection_id, &sql, None, window, cx);
     }
 
     /// Run TRUNCATE TABLE for a table.
     fn truncate_table(
         &self,
+        connection_id: ConnectionId,
         schema: &str,
         table: &str,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let sql = format!("TRUNCATE TABLE {}", qualified_table_name(schema, table));
-        self.run_write_action(sql, window, cx);
+        self.run_write_action(connection_id, sql, window, cx);
     }
 
     /// Run ANALYZE for a table (VACUUM cannot run inside a transaction).
-    fn vacuum_table(&self, schema: &str, table: &str, window: &mut Window, cx: &mut Context<Self>) {
+    fn vacuum_table(
+        &self,
+        connection_id: ConnectionId,
+        schema: &str,
+        table: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let sql = format!("ANALYZE {}", qualified_table_name(schema, table));
-        self.run_write_action(sql, window, cx);
+        self.run_write_action(connection_id, sql, window, cx);
     }
 
     /// Refresh a materialized view.
     fn refresh_materialized_view(
         &self,
+        connection_id: ConnectionId,
         schema: &str,
         name: &str,
         window: &mut Window,
@@ -3113,7 +3152,7 @@ impl ConnectionPanel {
             "REFRESH MATERIALIZED VIEW {}",
             qualified_table_name(schema, name)
         );
-        self.run_write_action(sql, window, cx);
+        self.run_write_action(connection_id, sql, window, cx);
     }
 
     /// Show DDL for a table by finding it in the schema tree and generating the statement.
@@ -3156,6 +3195,7 @@ impl ConnectionPanel {
     /// Show the SQL definition of a view or materialized view.
     fn show_view_definition(
         &self,
+        connection_id: ConnectionId,
         schema: &str,
         view_name: &str,
         window: &mut Window,
@@ -3168,18 +3208,19 @@ impl ConnectionPanel {
              UNION ALL \
              SELECT definition FROM pg_matviews WHERE schemaname = {safe_schema} AND matviewname = {safe_name}"
         );
-        self.execute_metadata_in_result_panel(&sql, None, window, cx);
+        self.execute_metadata_on_connection(connection_id, &sql, None, window, cx);
     }
 
     /// Show the source code of a stored function as DDL in the result panel.
     fn show_function_source(
         &self,
+        connection_id: ConnectionId,
         func_name: &str,
         schema: &str,
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(session) = self.active_session() else {
+        let Some(session) = self.session(connection_id) else {
             return;
         };
         let runtime = self.runtime.clone();
@@ -3242,13 +3283,14 @@ impl ConnectionPanel {
     /// Show the source code of a trigger as DDL in the result panel.
     fn show_trigger_source(
         &self,
+        connection_id: ConnectionId,
         trigger_name: &str,
         table_name: &str,
         schema: &str,
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(session) = self.active_session() else {
+        let Some(session) = self.session(connection_id) else {
             return;
         };
         let runtime = self.runtime.clone();
@@ -3325,6 +3367,7 @@ impl ConnectionPanel {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let actionable = self.is_actionable(key.connection());
+        let connection_id = key.connection();
         let node_id = key.element_id();
         let id = SharedString::from(format!("tree-{node_id}"));
         let trigger_for_src = trigger_name.to_string();
@@ -3344,6 +3387,7 @@ impl ConnectionPanel {
                         .tooltip(Tooltip::text("View Source"))
                         .on_click(cx.listener(move |this, _, window, cx| {
                             this.show_trigger_source(
+                                connection_id,
                                 &trigger_for_src,
                                 &table_for_src,
                                 &schema_for_src,
@@ -3521,6 +3565,7 @@ impl ConnectionPanel {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let actionable = self.is_actionable(key.connection());
+        let connection_id = key.connection();
         let node_id = key.element_id();
         let id = SharedString::from(format!("tree-{node_id}"));
         let func_for_src = func_name.to_string();
@@ -3538,7 +3583,13 @@ impl ConnectionPanel {
                         .style(ButtonStyle::Subtle)
                         .tooltip(Tooltip::text("View Source"))
                         .on_click(cx.listener(move |this, _, window, cx| {
-                            this.show_function_source(&func_for_src, &schema_for_src, window, cx);
+                            this.show_function_source(
+                                connection_id,
+                                &func_for_src,
+                                &schema_for_src,
+                                window,
+                                cx,
+                            );
                         })),
                 )
             })
@@ -3581,6 +3632,7 @@ impl ConnectionPanel {
         depth: usize,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        let connection_id = key.connection();
         let node_id = key.element_id();
         let is_expanded = self.expanded_nodes.contains(key);
         let id = SharedString::from(format!("tree-{node_id}"));
@@ -3689,7 +3741,13 @@ impl ConnectionPanel {
                     .style(ButtonStyle::Subtle)
                     .label_size(LabelSize::XSmall)
                     .on_click(cx.listener(move |this, _, window, cx| {
-                        this.show_view_definition(&schema_for_def, &table_for_def, window, cx);
+                        this.show_view_definition(
+                            connection_id,
+                            &schema_for_def,
+                            &table_for_def,
+                            window,
+                            cx,
+                        );
                     })),
             );
         }
@@ -3700,7 +3758,13 @@ impl ConnectionPanel {
                     .style(ButtonStyle::Subtle)
                     .label_size(LabelSize::XSmall)
                     .on_click(cx.listener(move |this, _, window, cx| {
-                        this.refresh_materialized_view(&schema_for_ref, &table_for_ref, window, cx);
+                        this.refresh_materialized_view(
+                            connection_id,
+                            &schema_for_ref,
+                            &table_for_ref,
+                            window,
+                            cx,
+                        );
                     })),
             );
         }
@@ -3711,7 +3775,13 @@ impl ConnectionPanel {
                     .style(ButtonStyle::Subtle)
                     .label_size(LabelSize::XSmall)
                     .on_click(cx.listener(move |this, _, window, cx| {
-                        this.count_table(&schema_for_cnt, &table_for_cnt, window, cx);
+                        this.count_table(
+                            connection_id,
+                            &schema_for_cnt,
+                            &table_for_cnt,
+                            window,
+                            cx,
+                        );
                     })),
             )
             .child(
@@ -3719,7 +3789,13 @@ impl ConnectionPanel {
                     .style(ButtonStyle::Subtle)
                     .label_size(LabelSize::XSmall)
                     .on_click(cx.listener(move |this, _, window, cx| {
-                        this.truncate_table(&schema_for_trunc, &table_for_trunc, window, cx);
+                        this.truncate_table(
+                            connection_id,
+                            &schema_for_trunc,
+                            &table_for_trunc,
+                            window,
+                            cx,
+                        );
                     })),
             )
             .child(
@@ -3727,7 +3803,13 @@ impl ConnectionPanel {
                     .style(ButtonStyle::Subtle)
                     .label_size(LabelSize::XSmall)
                     .on_click(cx.listener(move |this, _, window, cx| {
-                        this.vacuum_table(&schema_for_vac, &table_for_vac, window, cx);
+                        this.vacuum_table(
+                            connection_id,
+                            &schema_for_vac,
+                            &table_for_vac,
+                            window,
+                            cx,
+                        );
                     })),
             );
 
@@ -3768,7 +3850,6 @@ impl ConnectionPanel {
         }
 
         let panel_handle = cx.entity().downgrade();
-        let connection_id = key.connection();
         let menu_schema = schema_name.to_string();
         let menu_table = table_name.to_string();
         right_click_menu(SharedString::from(format!("table-ctx-{node_id}")))
