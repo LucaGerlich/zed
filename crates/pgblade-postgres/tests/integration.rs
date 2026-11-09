@@ -17,8 +17,11 @@ use pgblade_core::data_edit::PlannedStatement;
 use pgblade_core::driver::{ApplyErrorKind, DatabaseDriver, DatabaseSession};
 use pgblade_core::error::{ConnectionError, PostgresErrorDetails, QueryError};
 use pgblade_core::result::{CellValue, CursorToken, ExecutionOutcome, ResultSet};
+use pgblade_core::schema::ConstraintKind;
 use pgblade_postgres::PostgresDriver;
-use pgblade_postgres::introspection::function_definition_sql;
+use pgblade_postgres::introspection::{
+    PartitionRole, TableStructureRows, fetch_table_structure, function_definition_sql,
+};
 use tokio::runtime::Runtime;
 
 fn test_runtime() -> Arc<Runtime> {
@@ -2882,4 +2885,147 @@ fn function_definition_quotes_names_with_quotes_and_backslashes() {
 
     assert_eq!(result.rows.len(), 1);
     assert!(result.rows[0][0].display().contains("quoted"));
+}
+
+fn fetch_structure(
+    runtime: &Arc<Runtime>,
+    session: &dyn DatabaseSession,
+    schema: &str,
+    table: &str,
+) -> TableStructureRows {
+    runtime
+        .block_on(async { fetch_table_structure(session, schema, table).await })
+        .expect("table structure should load")
+}
+
+#[test]
+fn table_structure_describes_columns_constraints_and_indexes() {
+    let runtime = test_runtime();
+    if !require_test_db(&runtime) {
+        return;
+    }
+    let session = connect_with(&runtime, &test_profile());
+    let parent = unique_table("structure_parent");
+    let child = unique_table("structure_child");
+    run_admin_sql(
+        &runtime,
+        &format!(
+            "CREATE TABLE public.{parent} (\
+                id integer PRIMARY KEY, \
+                email text NOT NULL CONSTRAINT {parent}_email_check CHECK (email <> '')); \
+             CREATE INDEX {parent}_lower_email ON public.{parent} (lower(email)); \
+             COMMENT ON COLUMN public.{parent}.email IS 'login address'; \
+             CREATE TABLE public.{child} (\
+                id integer PRIMARY KEY, \
+                parent_id integer NOT NULL REFERENCES public.{parent} (id) ON DELETE CASCADE);"
+        ),
+    );
+
+    let parent_structure = fetch_structure(&runtime, session.as_ref(), "public", &parent);
+    let email = parent_structure
+        .columns
+        .iter()
+        .find(|column| column.name == "email")
+        .expect("email column should be listed");
+    assert!(!email.nullable);
+    assert_eq!(email.comment.as_deref(), Some("login address"));
+    assert_eq!(email.ordinal, 2);
+    let id = parent_structure
+        .columns
+        .iter()
+        .find(|column| column.name == "id")
+        .expect("id column should be listed");
+    assert!(id.is_primary_key);
+
+    assert!(parent_structure.constraints.iter().any(|constraint| {
+        constraint.kind == ConstraintKind::Check && constraint.definition.contains("CHECK")
+    }));
+    let lower = parent_structure
+        .indexes
+        .iter()
+        .find(|index| index.name == format!("{parent}_lower_email"))
+        .expect("expression index should be listed");
+    assert!(lower.definition.contains("lower(email)"));
+    assert!(lower.is_valid);
+    assert!(!lower.is_unique && !lower.is_primary);
+
+    let child_structure = fetch_structure(&runtime, session.as_ref(), "public", &child);
+    let foreign_key = child_structure
+        .constraints
+        .iter()
+        .find(|constraint| constraint.kind == ConstraintKind::ForeignKey)
+        .expect("foreign key should be listed");
+    assert!(foreign_key.definition.contains("REFERENCES"));
+    assert!(foreign_key.definition.contains("ON DELETE CASCADE"));
+
+    run_admin_sql(
+        &runtime,
+        &format!("DROP TABLE public.{child}; DROP TABLE public.{parent};"),
+    );
+}
+
+#[test]
+fn table_structure_lists_partitions_with_bounds() {
+    let runtime = test_runtime();
+    if !require_test_db(&runtime) {
+        return;
+    }
+    let session = connect_with(&runtime, &test_profile());
+
+    let events = fetch_structure(&runtime, session.as_ref(), "sales", "events");
+    assert!(
+        events
+            .partitions
+            .iter()
+            .all(|partition| partition.role == PartitionRole::Child)
+    );
+    let january = events
+        .partitions
+        .iter()
+        .find(|partition| partition.name == "events_2026_01")
+        .expect("January partition should be listed");
+    assert_eq!(january.schema, "sales");
+    assert!(
+        january
+            .bound
+            .as_deref()
+            .is_some_and(|bound| bound.starts_with("FOR VALUES FROM"))
+    );
+    let default = events
+        .partitions
+        .iter()
+        .find(|partition| partition.name == "events_default")
+        .expect("default partition should be listed");
+    assert_eq!(default.bound.as_deref(), Some("DEFAULT"));
+
+    let january_structure = fetch_structure(&runtime, session.as_ref(), "sales", "events_2026_01");
+    let parent = january_structure
+        .partitions
+        .iter()
+        .find(|partition| partition.role == PartitionRole::Parent)
+        .expect("a partition should name its parent");
+    assert_eq!(parent.schema, "sales");
+    assert_eq!(parent.name, "events");
+    assert!(parent.bound.is_some());
+}
+
+#[test]
+fn table_structure_of_a_missing_table_is_empty() {
+    let runtime = test_runtime();
+    if !require_test_db(&runtime) {
+        return;
+    }
+    let session = connect_with(&runtime, &test_profile());
+
+    let structure = fetch_structure(
+        &runtime,
+        session.as_ref(),
+        "public",
+        "no_such_table_for_structure_test",
+    );
+    assert!(structure.columns.is_empty());
+    assert!(structure.constraints.is_empty());
+    assert!(structure.indexes.is_empty());
+    assert!(structure.triggers.is_empty());
+    assert!(structure.partitions.is_empty());
 }

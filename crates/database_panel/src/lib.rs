@@ -19,6 +19,7 @@ mod sql_completion;
 pub mod sql_completion_provider;
 mod sql_error_position;
 mod sql_format;
+mod structure_view;
 mod table_data_editor;
 
 use std::rc::Rc;
@@ -536,7 +537,7 @@ pub fn init(cx: &mut App) {
 
             // Register the TableStructure action on the workspace
             workspace.register_action(|workspace, _: &TableStructure, window, cx| {
-                table_structure_action(workspace, window, cx);
+                structure_view::table_structure_action(workspace, window, cx);
             });
 
             // Register the GenerateAlterTable action on the workspace
@@ -3068,56 +3069,6 @@ fn snippet_lateral_join_action(
 ) {
     let sql = "SELECT u.id, u.name, recent.*\nFROM users u\nCROSS JOIN LATERAL (\n    SELECT *\n    FROM orders o\n    WHERE o.user_id = u.id\n    ORDER BY o.created_at DESC\n    LIMIT 3\n) recent\nORDER BY u.name;";
     insert_into_editor(workspace, sql, window, cx);
-}
-
-/// Show the detailed structure of a table (columns, types, constraints).
-/// Reads the table name from the selected text in the active editor.
-fn table_structure_action(
-    workspace: &mut Workspace,
-    window: &mut Window,
-    cx: &mut Context<Workspace>,
-) {
-    let Some(active_item) = workspace.active_item(cx) else {
-        return;
-    };
-    let Some(editor) = active_item.act_as::<Editor>(cx) else {
-        return;
-    };
-    let Some(selected) = get_sql_from_editor(&editor, cx) else {
-        return;
-    };
-    let Some((schema, table)) = connection_panel::schema_and_table_literals(selected.trim()) else {
-        show_result_message(
-            workspace,
-            "Select a table name on one line to show its columns",
-            window,
-            cx,
-        );
-        return;
-    };
-
-    let sql = format!(
-        "SELECT \
-            c.column_name, \
-            c.data_type, \
-            c.character_maximum_length, \
-            c.is_nullable, \
-            c.column_default, \
-            col_description((c.table_schema || '.' || c.table_name)::regclass, c.ordinal_position) AS comment, \
-            CASE WHEN pk.column_name IS NOT NULL THEN 'YES' ELSE 'NO' END AS is_primary_key \
-        FROM information_schema.columns c \
-        LEFT JOIN ( \
-            SELECT kcu.column_name \
-            FROM information_schema.table_constraints tc \
-            JOIN information_schema.key_column_usage kcu \
-                ON tc.constraint_name = kcu.constraint_name AND kcu.table_schema = tc.table_schema \
-            WHERE tc.constraint_type = 'PRIMARY KEY' \
-                AND tc.table_schema = {schema} AND tc.table_name = {table} \
-        ) pk ON pk.column_name = c.column_name \
-        WHERE c.table_schema = {schema} AND c.table_name = {table} \
-        ORDER BY c.ordinal_position"
-    );
-    run_metadata_for_editor(workspace, &editor, &sql, table_structure_action, window, cx);
 }
 
 /// Generate ALTER TABLE templates for the selected table name.

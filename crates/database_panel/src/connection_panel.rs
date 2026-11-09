@@ -126,6 +126,22 @@ pub(crate) fn qualified_name_sql(input: &str) -> Option<String> {
 
 /// Schema and table as SQL string literals for catalog filters. An unqualified name resolves in
 /// `current_schema()`, the schema PostgreSQL itself would pick for it.
+/// The CREATE statement for a table, view, or materialized view in `tree`.
+pub(crate) fn table_ddl(tree: &SchemaTree, schema: &str, table: &str) -> Option<String> {
+    let entry = tree
+        .schemas
+        .iter()
+        .find(|s| s.info.name == schema)
+        .and_then(|s| {
+            s.tables
+                .iter()
+                .chain(s.views.iter())
+                .chain(s.materialized_views.iter())
+                .find(|t| t.info.name == table)
+        })?;
+    Some(ConnectionPanel::generate_ddl(entry))
+}
+
 pub(crate) fn schema_and_table_literals(input: &str) -> Option<(String, String)> {
     let parts = qualified_name_parts(input)?;
     match parts.as_slice() {
@@ -2893,6 +2909,27 @@ impl ConnectionPanel {
         });
     }
 
+    /// Opens the structure view for a table on `connection_id`, or focuses the one already open.
+    pub(crate) fn open_structure_view(
+        &self,
+        connection_id: ConnectionId,
+        schema: &str,
+        table: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(workspace) = self.workspace.upgrade() else {
+            return;
+        };
+        let Some(source) = self.structure_source(connection_id, schema, table) else {
+            return;
+        };
+        let panel = cx.entity();
+        workspace.update(cx, |workspace, cx| {
+            crate::structure_view::open_structure_view(workspace, source, Some(panel), window, cx);
+        });
+    }
+
     /// Generate a SELECT statement for a table and insert it into the active editor.
     fn generate_select(
         &self,
@@ -3165,19 +3202,7 @@ impl ConnectionPanel {
         schema: &str,
         table: &str,
     ) -> Option<String> {
-        let tree = self.schema_tree(connection_id)?;
-        let entry = tree
-            .schemas
-            .iter()
-            .find(|s| s.info.name == schema)
-            .and_then(|s| {
-                s.tables
-                    .iter()
-                    .chain(s.views.iter())
-                    .chain(s.materialized_views.iter())
-                    .find(|t| t.info.name == table)
-            })?;
-        Some(Self::generate_ddl(entry))
+        table_ddl(self.schema_tree(connection_id)?, schema, table)
     }
 
     /// Show DDL for a table of `connection_id`. Each connection has its own schema tree, so
@@ -3986,7 +4011,21 @@ impl ConnectionPanel {
                     let export_handle = open_handle.clone();
                     let export_schema = schema.clone();
                     let export_table = table.clone();
-                    menu.entry("Open data", None, move |window, cx| {
+                    let structure_handle = open_handle.clone();
+                    let structure_schema = schema.clone();
+                    let structure_table = table.clone();
+                    menu.entry("Structure", None, move |window, cx| {
+                        Self::run_on_panel(&structure_handle, window, cx, |panel, window, cx| {
+                            panel.open_structure_view(
+                                connection_id,
+                                &structure_schema,
+                                &structure_table,
+                                window,
+                                cx,
+                            );
+                        });
+                    })
+                    .entry("Open data", None, move |window, cx| {
                         Self::run_on_panel(&open_handle, window, cx, |panel, window, cx| {
                             panel.open_data_editor(connection_id, &schema, &table, window, cx);
                         });
