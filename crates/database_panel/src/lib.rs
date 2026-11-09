@@ -2649,6 +2649,40 @@ fn generate_alter_table_action(
 
 /// Import CSV data from the clipboard and execute the INSERT statements directly.
 /// Reads the target table name from the editor selection.
+/// One INSERT per non-empty CSV data line, in order. Empty cells and NULL become NULL.
+fn csv_insert_statements(
+    table_name: &str,
+    headers: &[&str],
+    data_lines: &[&str],
+    delimiter: char,
+) -> Vec<String> {
+    let table_sql = connection_panel::quoted_identifier(table_name);
+    let col_list = headers
+        .iter()
+        .map(|header| connection_panel::quoted_identifier(header))
+        .collect::<Vec<_>>()
+        .join(", ");
+    data_lines
+        .iter()
+        .filter(|line| !line.trim().is_empty())
+        .map(|line| {
+            let value_list = line
+                .split(delimiter)
+                .map(|value| {
+                    let trimmed = value.trim();
+                    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("null") {
+                        "NULL".to_string()
+                    } else {
+                        format!("'{}'", trimmed.replace('\'', "''"))
+                    }
+                })
+                .collect::<Vec<_>>()
+                .join(", ");
+            format!("INSERT INTO {table_sql} ({col_list}) VALUES ({value_list});")
+        })
+        .collect()
+}
+
 fn import_csv_execute_action(
     workspace: &mut Workspace,
     window: &mut Window,
@@ -2686,42 +2720,12 @@ fn import_csv_execute_action(
         ','
     };
     let headers: Vec<&str> = header_line.split(delimiter).map(|h| h.trim()).collect();
-    let col_list = headers
-        .iter()
-        .map(|h| connection_panel::quoted_identifier(h))
-        .collect::<Vec<_>>()
-        .join(", ");
-
-    let mut all_sql = String::new();
-    let mut row_count = 0;
-    for line in lines {
-        if line.trim().is_empty() {
-            continue;
-        }
-        let values: Vec<&str> = line.split(delimiter).collect();
-        let value_list: Vec<String> = values
-            .iter()
-            .map(|v| {
-                let trimmed = v.trim();
-                if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("null") {
-                    "NULL".to_string()
-                } else {
-                    format!("'{}'", trimmed.replace('\'', "''"))
-                }
-            })
-            .collect();
-        all_sql.push_str(&format!(
-            "INSERT INTO {table_name} ({col_list}) VALUES ({});\n",
-            value_list.join(", ")
-        ));
-        row_count += 1;
-    }
-
-    if row_count == 0 {
+    let data_lines: Vec<&str> = lines.collect();
+    let statements = csv_insert_statements(&table_name, &headers, &data_lines, delimiter);
+    if statements.is_empty() {
         return;
     }
 
-    // Execute the inserts
     let Some(conn_panel) = workspace.panel::<ConnectionPanel>(cx) else {
         return;
     };
@@ -2731,15 +2735,15 @@ fn import_csv_execute_action(
     };
     let runtime = conn_panel.read(cx).runtime();
     let environment = active_environment(&conn_panel, cx);
-    let statements = split_to_strings(&all_sql);
 
     workspace.open_panel::<ResultPanel>(window, cx);
     let Some(result_panel) = workspace.panel::<ResultPanel>(cx) else {
         return;
     };
+    let confirmed_statements = statements.clone();
     run_with_confirmation(&statements, environment, false, window, cx, move |app| {
         result_panel.update(app, |panel, cx| {
-            panel.execute_query(all_sql, session, runtime, cx);
+            panel.run_statements(confirmed_statements, session, runtime, None, cx);
         });
     });
 }
@@ -4918,6 +4922,21 @@ mod tests {
         assert!(sql.contains("WHERE \"co\"\"l\" = $1"), "sql was: {sql}");
         assert!(sql.contains("ON CONFLICT (\"co\"\"l\")"), "sql was: {sql}");
         assert!(!sql.contains("\"co\"l\""), "sql was: {sql}");
+    }
+
+    #[test]
+    fn csv_import_builds_one_statement_per_row() {
+        let statements =
+            csv_insert_statements("we\"ird", &["co\"l", "b"], &["1,x", "2,NULL", "3,z"], ',');
+        assert_eq!(statements.len(), 3);
+        assert_eq!(
+            statements[0],
+            "INSERT INTO \"we\"\"ird\" (\"co\"\"l\", \"b\") VALUES ('1', 'x');"
+        );
+        for statement in &statements {
+            let spans = pgblade_core::sql_split::split_statements(statement);
+            assert_eq!(spans.len(), 1, "statement was: {statement}");
+        }
     }
 
     #[test]
