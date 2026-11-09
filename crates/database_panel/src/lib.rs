@@ -891,6 +891,9 @@ fn resolve_run_statements(
     mode: RunMode,
     cx: &mut Context<Workspace>,
 ) -> Result<Vec<String>, &'static str> {
+    if editor.read(cx).buffer().read(cx).as_singleton().is_none() {
+        return Err("Open the SQL file in a single editor to run it");
+    }
     let (text, selection, cursor, is_sql) = statement_source_from_editor(editor, cx);
     let has_selection = selection.is_some();
     let statements = statements_to_run(&text, selection, cursor, mode, is_sql);
