@@ -17,8 +17,9 @@ use std::sync::Arc;
 use pgblade_core::sql_split::leading_keyword;
 use tokio::runtime::Runtime;
 
+use super::apply_row_cap;
+use super::generators::{delete_row_sql, row_predicate, table_name_sql, update_row_sql};
 use super::{PAGE_SIZE, ResultPanel, ResultPanelEvent, ResultState};
-use super::{apply_row_cap, delete_row_sql, row_predicate, table_name_sql, update_row_sql};
 use crate::copy_formats::sql_literal;
 use crate::error_highlight::EditorRun;
 use crate::{RunMode, statements_to_run};
