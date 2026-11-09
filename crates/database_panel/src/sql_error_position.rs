@@ -6,14 +6,41 @@ use pgblade_postgres::error_map::position_within_user_text;
 /// Prefix that `explain_analyze_sql` adds to a statement.
 pub const EXPLAIN_ANALYZE_PREFIX: &str = "EXPLAIN (ANALYZE, COSTS, BUFFERS, FORMAT JSON) ";
 
+/// Prefix for an estimate-only plan. PostgreSQL does not execute the statement without ANALYZE.
+pub const EXPLAIN_PREFIX: &str = "EXPLAIN (COSTS, VERBOSE, FORMAT JSON) ";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ExplainMode {
+    Analyze,
+    Estimate,
+}
+
+impl ExplainMode {
+    fn prefix(self) -> &'static str {
+        match self {
+            Self::Analyze => EXPLAIN_ANALYZE_PREFIX,
+            Self::Estimate => EXPLAIN_PREFIX,
+        }
+    }
+
+    pub fn sql(self, statement: &str) -> String {
+        format!("{}{statement}", self.prefix())
+    }
+
+    /// Rebases an error from `sql` onto the statement the user wrote.
+    pub fn rebase_error(self, error: QueryError) -> QueryError {
+        let prefix_chars = u32::try_from(self.prefix().chars().count()).unwrap_or(u32::MAX);
+        position_within_user_text(error, prefix_chars)
+    }
+}
+
 pub fn explain_analyze_sql(statement: &str) -> String {
-    format!("{EXPLAIN_ANALYZE_PREFIX}{statement}")
+    ExplainMode::Analyze.sql(statement)
 }
 
 /// Rebases an error from `explain_analyze_sql` onto the statement the user wrote.
 pub fn explain_error_in_user_text(error: QueryError) -> QueryError {
-    let prefix_chars = u32::try_from(EXPLAIN_ANALYZE_PREFIX.chars().count()).unwrap_or(u32::MAX);
-    position_within_user_text(error, prefix_chars)
+    ExplainMode::Analyze.rebase_error(error)
 }
 
 /// Server positions count characters, not bytes, so the lookup walks characters.
@@ -71,6 +98,19 @@ mod tests {
         assert_eq!(position_of(&rebased), Some(8));
         let inside = explain_error_in_user_text(explain_error(Some(prefix_chars)));
         assert_eq!(position_of(&inside), None);
+    }
+
+    #[test]
+    fn estimate_explain_error_position_is_relative_to_the_user_statement() {
+        let prefix_chars =
+            u32::try_from(EXPLAIN_PREFIX.chars().count()).expect("prefix fits in u32");
+        let statement = "SELECT nope FROM users";
+        assert_eq!(
+            ExplainMode::Estimate.sql(statement),
+            format!("{EXPLAIN_PREFIX}{statement}")
+        );
+        let rebased = ExplainMode::Estimate.rebase_error(explain_error(Some(prefix_chars + 8)));
+        assert_eq!(position_of(&rebased), Some(8));
     }
 
     #[test]

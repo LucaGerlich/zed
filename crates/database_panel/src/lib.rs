@@ -9,6 +9,7 @@ mod database_status;
 mod derived_connection;
 mod editor_binding;
 mod error_highlight;
+mod explain_plan;
 mod export;
 mod go_to_object;
 mod navigator_key;
@@ -35,7 +36,7 @@ use workspace::Workspace;
 use crate::connection_form::{env_load_note, form_prefill_from_url, parse_connection_url};
 use crate::editor_binding::editor_key;
 use crate::error_highlight::EditorRun;
-use crate::sql_error_position::{explain_analyze_sql, explain_error_in_user_text};
+use crate::sql_error_position::{ExplainMode, explain_analyze_sql, explain_error_in_user_text};
 use pgblade_core::classifier::classify_sql;
 use pgblade_core::connection::{ConnectionId, Environment};
 use pgblade_core::driver::DatabaseSession;
@@ -57,6 +58,7 @@ actions!(
         CancelQuery,
         ViewSessions,
         ExplainAnalyze,
+        Explain,
         FormatSql,
         ViewHistory,
         Disconnect,
@@ -217,6 +219,11 @@ pub fn init(cx: &mut App) {
             // Register the ExplainAnalyze action on the workspace
             workspace.register_action(|workspace, _: &ExplainAnalyze, window, cx| {
                 explain_analyze_action(workspace, window, cx);
+            });
+
+            // Register the Explain action on the workspace (estimate-only, never executes)
+            workspace.register_action(|workspace, _: &Explain, window, cx| {
+                explain_estimate_action(workspace, window, cx);
             });
 
             // Register the FormatSql action on the workspace
@@ -1357,6 +1364,38 @@ fn explain_analyze_action(
     window: &mut Window,
     cx: &mut Context<Workspace>,
 ) {
+    run_explain(
+        workspace,
+        window,
+        cx,
+        ExplainMode::Analyze,
+        explain_analyze_action,
+    );
+}
+
+fn explain_estimate_action(
+    workspace: &mut Workspace,
+    window: &mut Window,
+    cx: &mut Context<Workspace>,
+) {
+    run_explain(
+        workspace,
+        window,
+        cx,
+        ExplainMode::Estimate,
+        explain_estimate_action,
+    );
+}
+
+/// ANALYZE executes the statement, so it goes through the same confirmation as a normal run.
+/// The estimate-only plan never executes it and runs without a prompt.
+fn run_explain(
+    workspace: &mut Workspace,
+    window: &mut Window,
+    cx: &mut Context<Workspace>,
+    mode: ExplainMode,
+    rerun: fn(&mut Workspace, &mut Window, &mut Context<Workspace>),
+) {
     let Some(active_item) = workspace.active_item(cx) else {
         return;
     };
@@ -1377,17 +1416,16 @@ fn explain_analyze_action(
         return;
     };
     let sql = statement.text.clone();
-    let explain_sql = explain_analyze_sql(&sql);
+    let explain_sql = mode.sql(&sql);
 
     // Get session from ConnectionPanel
-    let target =
-        match resolve_editor_target(workspace, Some(&editor), explain_analyze_action, window, cx) {
-            Ok(target) => target,
-            Err(message) => {
-                show_result_message(workspace, &message, window, cx);
-                return;
-            }
-        };
+    let target = match resolve_editor_target(workspace, Some(&editor), rerun, window, cx) {
+        Ok(target) => target,
+        Err(message) => {
+            show_result_message(workspace, &message, window, cx);
+            return;
+        }
+    };
     let session = target.session;
     let runtime = target.runtime;
     let environment = target.environment;
@@ -1399,25 +1437,29 @@ fn explain_analyze_action(
         return;
     };
 
-    // EXPLAIN ANALYZE executes the statement, so it is confirmed like a normal run.
-    run_with_confirmation(
-        std::slice::from_ref(&sql),
-        environment,
-        false,
-        window,
-        cx,
-        move |app| {
-            result_panel.update(app, |panel, cx| {
-                panel.execute_explain(
-                    explain_sql,
-                    session,
-                    runtime,
-                    Some((editor_run, statement)),
-                    cx,
-                );
-            });
-        },
-    );
+    let run = move |app: &mut App| {
+        result_panel.update(app, |panel, cx| {
+            panel.execute_explain(
+                mode,
+                explain_sql,
+                session,
+                runtime,
+                Some((editor_run, statement)),
+                cx,
+            );
+        });
+    };
+    match mode {
+        ExplainMode::Analyze => run_with_confirmation(
+            std::slice::from_ref(&sql),
+            environment,
+            false,
+            window,
+            cx,
+            run,
+        ),
+        ExplainMode::Estimate => run(cx),
+    }
 }
 
 /// Formats the selection, else the statement at the cursor, else the whole buffer when it

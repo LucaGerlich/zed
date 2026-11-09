@@ -27,7 +27,7 @@ use crate::export::{
     ExportFormat, ExportOutcome, ExportRequest, default_export_directory, export_popover,
     export_refusal, export_rows, suggested_file_name,
 };
-use crate::sql_error_position::{error_range, explain_error_in_user_text};
+use crate::sql_error_position::{ExplainMode, error_range};
 use crate::{
     CopySelection, PERFORMANCE_ITERATIONS, PERFORMANCE_PAGE_SIZE, PerformanceSample,
     StatementToRun, ViewCell, performance_report,
@@ -73,6 +73,10 @@ pub fn register(workspace: &mut Workspace) {
     });
 }
 
+mod explain_view;
+
+use explain_view::ExplainView;
+
 #[derive(Clone)]
 pub(crate) enum ResultState {
     Loading,
@@ -83,7 +87,7 @@ pub(crate) enum ResultState {
     },
     Ddl(String),
     Output(String),
-    Explain(String),
+    Explain(Box<ExplainView>),
     Error(String),
     /// A finished export. The path is revealed in the file manager on request.
     Exported {
@@ -544,9 +548,10 @@ impl ResultPanel {
         cx.notify();
     }
 
-    /// Execute an EXPLAIN ANALYZE query and display the formatted plan.
+    /// Execute an EXPLAIN query and display the plan. Only ANALYZE runs the statement.
     pub(crate) fn execute_explain(
         &mut self,
+        mode: ExplainMode,
         sql: String,
         session: Arc<dyn DatabaseSession>,
         runtime: Arc<Runtime>,
@@ -574,7 +579,11 @@ impl ResultPanel {
         // Executing a statement on the user connection replaces any open cursor.
         self.cursor_owner = None;
         self.cursor = None;
-        self.begin_operation(&context, true, "Running EXPLAIN ANALYZE...".to_string());
+        let label = match mode {
+            ExplainMode::Analyze => "Running EXPLAIN ANALYZE...",
+            ExplainMode::Estimate => "Running EXPLAIN...",
+        };
+        self.begin_operation(&context, true, label.to_string());
         cx.notify();
 
         let session = context.session.clone();
@@ -585,7 +594,7 @@ impl ResultPanel {
             })
             .await;
             this.update(cx, |panel, cx| {
-                panel.finish_explain(tab_id, outcome, source, cx)
+                panel.finish_explain(tab_id, outcome, mode, source, cx)
             })
             .ok();
         })
@@ -596,6 +605,7 @@ impl ResultPanel {
         &mut self,
         tab_id: u64,
         outcome: Result<ExecutionOutcome, QueryError>,
+        mode: ExplainMode,
         source: Option<(EditorRun, StatementToRun)>,
         cx: &mut Context<Self>,
     ) {
@@ -607,13 +617,13 @@ impl ResultPanel {
                     .and_then(|row| row.first())
                     .map(|cell| cell.display())
                     .unwrap_or_else(|| "No plan available".to_string());
-                ResultState::Explain(format_explain_plan(&plan_text))
+                ResultState::Explain(Box::new(ExplainView::new(plan_text)))
             }
             Ok(ExecutionOutcome::Command { .. }) => {
                 ResultState::Error("EXPLAIN returned no plan.".to_string())
             }
             Err(error) => {
-                let error = explain_error_in_user_text(error);
+                let error = mode.rebase_error(error);
                 if let Some((editor_run, statement)) = source.as_ref() {
                     self.show_error_position(tab_id, Some(editor_run), statement, &error, cx);
                 }
@@ -2175,64 +2185,6 @@ impl ResultPanel {
             )
     }
 
-    fn render_explain(&self, plan: &str, cx: &mut Context<Self>) -> impl IntoElement {
-        let plan_owned = plan.to_string();
-        v_flex()
-            .size_full()
-            .overflow_hidden()
-            .child(
-                h_flex()
-                    .h(px(30.))
-                    .px_2()
-                    .items_center()
-                    .justify_between()
-                    .border_b_1()
-                    .border_color(cx.theme().colors().border)
-                    .bg(cx.theme().colors().title_bar_background)
-                    .child(
-                        h_flex()
-                            .gap_1()
-                            .child(
-                                Icon::new(IconName::PlayFilled)
-                                    .size(IconSize::XSmall)
-                                    .color(Color::Muted),
-                            )
-                            .child(
-                                Label::new("Query Execution Plan")
-                                    .size(LabelSize::Small)
-                                    .weight(FontWeight::SEMIBOLD),
-                            ),
-                    )
-                    .child(
-                        IconButton::new("copy-plan", IconName::Copy)
-                            .icon_size(IconSize::XSmall)
-                            .icon_color(Color::Muted)
-                            .style(ButtonStyle::Subtle)
-                            .tooltip(Tooltip::text("Copy Plan"))
-                            .on_click(cx.listener(move |_this, _, _window, cx| {
-                                cx.write_to_clipboard(ClipboardItem::new_string(
-                                    plan_owned.clone(),
-                                ));
-                            })),
-                    ),
-            )
-            .child(
-                div()
-                    .id("explain-scroll-container")
-                    .flex_1()
-                    .overflow_y_scroll()
-                    .p_2()
-                    .child(
-                        div()
-                            .text_xs()
-                            .font_family("monospace")
-                            .text_color(cx.theme().colors().text)
-                            .whitespace_nowrap()
-                            .child(plan.to_string()),
-                    ),
-            )
-    }
-
     /// Render the filter bar shown above the table when filter is active.
     fn render_filter_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         h_flex()
@@ -3129,12 +3081,13 @@ impl Render for ResultPanel {
             return panel.child(self.render_empty(cx));
         };
         let visible = self.refresh_active_visible_rows();
+        let tab_id = self.tabs.get(self.active_tab).map_or(0, |tab| tab.id);
         let content = match state {
             ResultState::Loading => self.render_loading(cx).into_any_element(),
             ResultState::Error(msg) => self.render_error(&msg, cx).into_any_element(),
             ResultState::Ddl(ddl) => self.render_ddl(&ddl, cx).into_any_element(),
             ResultState::Output(output) => self.render_ddl(&output, cx).into_any_element(),
-            ResultState::Explain(plan) => self.render_explain(&plan, cx).into_any_element(),
+            ResultState::Explain(view) => self.render_explain(&view, tab_id, cx).into_any_element(),
             ResultState::Exported { rows, path } => {
                 self.render_exported(rows, &path).into_any_element()
             }

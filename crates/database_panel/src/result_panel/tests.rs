@@ -10,6 +10,8 @@ use pgblade_core::error::{PostgresErrorDetails, QueryError};
 use pgblade_core::result::{CellValue, ColumnMeta, CursorToken, ExecutionOutcome, ResultSet};
 use pgblade_core::schema::DatabaseInfo;
 
+use crate::sql_error_position::ExplainMode;
+
 use std::sync::Arc;
 
 use pgblade_core::sql_split::leading_keyword;
@@ -994,7 +996,14 @@ async fn explain_runs_on_user_connection(cx: &mut TestAppContext) {
     let explain = "EXPLAIN (ANALYZE, FORMAT JSON) SELECT 1".to_string();
 
     panel.update(cx, |panel, cx| {
-        panel.execute_explain(explain.clone(), session.clone(), runtime.clone(), None, cx);
+        panel.execute_explain(
+            ExplainMode::Analyze,
+            explain.clone(),
+            session.clone(),
+            runtime.clone(),
+            None,
+            cx,
+        );
     });
     wait_until(cx, &panel, |panel| idle(panel) && panel.tabs.len() == 1);
 
