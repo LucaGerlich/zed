@@ -6,11 +6,12 @@ use crate::{
     statement_texts,
 };
 use editor::Editor;
-use gpui::{ClipboardItem, Context, PromptLevel, Window};
+use gpui::{ClipboardItem, Context, PromptLevel, TaskExt, Window};
 use pgblade_core::classifier::classify_sql;
 use pgblade_core::driver::DatabaseSession;
 use pgblade_core::query::QueryClassification;
 use pgblade_core::result::ExecutionOutcome;
+use std::path::Path;
 use std::sync::Arc;
 use tokio::runtime::Runtime;
 use workspace::Workspace;
@@ -244,52 +245,75 @@ pub(crate) fn explain_query_ai_action(
     }
 }
 
+const MIGRATION_DIRECTORIES: [&str; 8] = [
+    "migrations",
+    "db/migrations",
+    "db/migrate",
+    "prisma/migrations",
+    "alembic/versions",
+    "flyway/sql",
+    "src/migrations",
+    "database/migrations",
+];
+
+/// Migration source files under `cwd`, as `dir/file` paths in directory order. Runs on the
+/// background executor, so the directory walk never blocks the UI thread.
+pub(crate) fn scan_migration_files(cwd: &Path) -> Vec<String> {
+    let mut found_migrations = Vec::new();
+    for dir in MIGRATION_DIRECTORIES {
+        let path = cwd.join(dir);
+        if !path.is_dir() {
+            continue;
+        }
+        let Ok(entries) = std::fs::read_dir(&path) else {
+            continue;
+        };
+        let mut files: Vec<String> = entries
+            .filter_map(|entry| entry.ok())
+            .map(|entry| entry.file_name().to_string_lossy().to_string())
+            .filter(|name| {
+                name.ends_with(".sql")
+                    || name.ends_with(".py")
+                    || name.ends_with(".rb")
+                    || name.ends_with(".ts")
+                    || name.ends_with(".js")
+            })
+            .collect();
+        files.sort();
+        found_migrations.extend(files.into_iter().map(|file| format!("{dir}/{file}")));
+    }
+    found_migrations
+}
+
 /// Detect migration files in the project and display them in the result panel.
 pub(crate) fn detect_migrations_action(
-    workspace: &mut Workspace,
+    _workspace: &mut Workspace,
     window: &mut Window,
     cx: &mut Context<Workspace>,
 ) {
     let cwd = std::env::current_dir().unwrap_or_default();
+    cx.spawn_in(window, async move |workspace, cx| {
+        let (cwd, found_migrations) = cx
+            .background_executor()
+            .spawn(async move {
+                let found = scan_migration_files(&cwd);
+                (cwd, found)
+            })
+            .await;
+        workspace.update_in(cx, |workspace, window, cx| {
+            show_migration_files(workspace, &cwd, found_migrations, window, cx);
+        })
+    })
+    .detach_and_log_err(cx);
+}
 
-    // Check common migration directories
-    let migration_dirs = [
-        "migrations",
-        "db/migrations",
-        "db/migrate",
-        "prisma/migrations",
-        "alembic/versions",
-        "flyway/sql",
-        "src/migrations",
-        "database/migrations",
-    ];
-
-    let mut found_migrations = Vec::new();
-
-    for dir in &migration_dirs {
-        let path = cwd.join(dir);
-        if path.is_dir()
-            && let Ok(entries) = std::fs::read_dir(&path)
-        {
-            let mut files: Vec<String> = entries
-                .filter_map(|e| e.ok())
-                .map(|e| e.file_name().to_string_lossy().to_string())
-                .filter(|n| {
-                    n.ends_with(".sql")
-                        || n.ends_with(".py")
-                        || n.ends_with(".rb")
-                        || n.ends_with(".ts")
-                        || n.ends_with(".js")
-                })
-                .collect();
-            files.sort();
-
-            for file in &files {
-                found_migrations.push(format!("{}/{}", dir, file));
-            }
-        }
-    }
-
+fn show_migration_files(
+    workspace: &mut Workspace,
+    cwd: &Path,
+    found_migrations: Vec<String>,
+    window: &mut Window,
+    cx: &mut Context<Workspace>,
+) {
     if found_migrations.is_empty() {
         if let Some(result_panel) = workspace.panel::<ResultPanel>(cx) {
             workspace.open_panel::<ResultPanel>(window, cx);
@@ -299,7 +323,7 @@ pub(crate) fn detect_migrations_action(
                         "No migration files found.\n\n\
                          Searched directories:\n{}\n\n\
                          Project root: {}",
-                        migration_dirs
+                        MIGRATION_DIRECTORIES
                             .iter()
                             .map(|d| format!("  - {d}"))
                             .collect::<Vec<_>>()
@@ -319,8 +343,8 @@ pub(crate) fn detect_migrations_action(
         nullable: false,
     }];
     let rows: Vec<Vec<pgblade_core::result::CellValue>> = found_migrations
-        .iter()
-        .map(|f| vec![pgblade_core::result::CellValue::Text(f.clone())])
+        .into_iter()
+        .map(|f| vec![pgblade_core::result::CellValue::Text(f)])
         .collect();
 
     workspace.open_panel::<ResultPanel>(window, cx);
@@ -627,4 +651,37 @@ pub(crate) fn generate_data_profile_action(
     ));
 
     insert_into_editor(workspace, &sql, window, cx);
+}
+
+#[cfg(test)]
+mod migration_scan_tests {
+    use super::scan_migration_files;
+    use std::fs;
+    use std::path::PathBuf;
+
+    fn scratch_dir(name: &str) -> PathBuf {
+        let dir =
+            std::env::temp_dir().join(format!("pgblade-migrations-{name}-{}", std::process::id()));
+        if dir.exists() {
+            fs::remove_dir_all(&dir).expect("clear scratch dir");
+        }
+        fs::create_dir_all(dir.join("migrations")).expect("create scratch dir");
+        dir
+    }
+
+    #[test]
+    fn lists_migration_sources_sorted_by_directory_and_name() {
+        let dir = scratch_dir("sorted");
+        fs::write(dir.join("migrations/b.sql"), "").expect("write");
+        fs::write(dir.join("migrations/a.sql"), "").expect("write");
+        fs::write(dir.join("migrations/notes.txt"), "").expect("write");
+
+        assert_eq!(
+            scan_migration_files(&dir),
+            vec![
+                "migrations/a.sql".to_string(),
+                "migrations/b.sql".to_string()
+            ]
+        );
+    }
 }

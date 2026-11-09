@@ -15,7 +15,7 @@ use pgblade_core::connection::ConnectionId;
 
 use crate::connection_panel::ConnectionPanel;
 use crate::connection_picker::{ConnectionPickerDelegate, environment_color};
-use crate::editor_binding::buffer_key;
+use crate::editor_binding::{buffer_key, forget_buffer_path};
 
 /// Status bar item showing the connection bound to the active editor. Clicking it opens
 /// the connection picker, which binds the editor.
@@ -169,6 +169,7 @@ impl DatabaseStatusItem {
                 buffer,
                 |this: &mut Self, buffer: Entity<Buffer>, event: &BufferEvent, cx| {
                     if matches!(event, BufferEvent::FileHandleChanged) {
+                        forget_buffer_path(&buffer);
                         this.rekey_active_buffer(buffer, cx);
                     }
                 },

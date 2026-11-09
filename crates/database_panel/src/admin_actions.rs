@@ -5,7 +5,10 @@ use crate::{
     show_result_message,
 };
 use editor::Editor;
-use gpui::{ClipboardItem, Context, Window};
+use gpui::{ClipboardItem, Context, TaskExt, Window};
+use std::fs::File;
+use std::io::Read;
+use std::path::Path;
 use workspace::Workspace;
 
 /// Generate a SELECT query with JOINs based on foreign keys from the schema tree.
@@ -277,6 +280,60 @@ pub(crate) fn admin_commands_action(
 // Feature 1: .env File Integration
 // ---------------------------------------------------------------------------
 
+/// Largest env file that is read. A file over this is skipped, so a stray large file cannot
+/// stall the scan.
+pub(crate) const MAX_ENV_FILE_BYTES: u64 = 64 * 1024;
+
+const ENV_FILES: [&str; 4] = [".env", ".env.local", ".env.development", ".env.production"];
+const DATABASE_URL_KEYS: [&str; 5] = [
+    "DATABASE_URL",
+    "DB_URL",
+    "POSTGRES_URL",
+    "PG_URL",
+    "POSTGRESQL_URL",
+];
+
+/// Postgres URLs named by the database keys in the env files under `cwd`, as
+/// (file, key, url). Runs on the background executor, so file reads never block the UI thread.
+pub(crate) fn scan_env_database_urls(cwd: &Path) -> Vec<(String, String, String)> {
+    let mut database_urls = Vec::new();
+    for env_file in ENV_FILES {
+        let Ok(content) = read_capped_env_file(&cwd.join(env_file)) else {
+            continue;
+        };
+        for line in content.lines() {
+            let line = line.trim();
+            if line.starts_with('#') || line.is_empty() {
+                continue;
+            }
+            for key in DATABASE_URL_KEYS {
+                if let Some(value) = line.strip_prefix(&format!("{key}=")) {
+                    let url = value.trim().trim_matches('"').trim_matches('\'');
+                    if url.starts_with("postgres://") || url.starts_with("postgresql://") {
+                        database_urls.push((
+                            env_file.to_string(),
+                            key.to_string(),
+                            url.to_string(),
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    database_urls
+}
+
+fn read_capped_env_file(path: &Path) -> std::io::Result<String> {
+    let mut content = String::new();
+    File::open(path)?
+        .take(MAX_ENV_FILE_BYTES + 1)
+        .read_to_string(&mut content)?;
+    if content.len() as u64 > MAX_ENV_FILE_BYTES {
+        return Err(std::io::Error::other("env file exceeds the size cap"));
+    }
+    Ok(content)
+}
+
 /// Detect DATABASE_URL from .env files in the current working directory and open the connection
 /// form prefilled with it. Nothing is connected.
 pub(crate) fn detect_env_database_action(
@@ -299,44 +356,25 @@ pub(crate) fn detect_env_database_action(
             return;
         }
     };
+    cx.spawn_in(window, async move |workspace, cx| {
+        let database_urls = cx
+            .background_executor()
+            .spawn(async move { scan_env_database_urls(&cwd) })
+            .await;
+        workspace.update_in(cx, |workspace, window, cx| {
+            show_env_database_urls(workspace, database_urls, window, cx);
+        })
+    })
+    .detach_and_log_err(cx);
+}
 
-    let env_files = [".env", ".env.local", ".env.development", ".env.production"];
-    let db_keys = [
-        "DATABASE_URL",
-        "DB_URL",
-        "POSTGRES_URL",
-        "PG_URL",
-        "POSTGRESQL_URL",
-    ];
-
-    let mut database_urls: Vec<(String, String, String)> = Vec::new();
-
-    for env_file in &env_files {
-        let env_path = cwd.join(env_file);
-        if let Ok(content) = std::fs::read_to_string(&env_path) {
-            for line in content.lines() {
-                let line = line.trim();
-                if line.starts_with('#') || line.is_empty() {
-                    continue;
-                }
-
-                for key in &db_keys {
-                    if let Some(value) = line.strip_prefix(&format!("{key}=")) {
-                        let url = value.trim().trim_matches('"').trim_matches('\'');
-                        if url.starts_with("postgres://") || url.starts_with("postgresql://") {
-                            database_urls.push((
-                                env_file.to_string(),
-                                key.to_string(),
-                                url.to_string(),
-                            ));
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    if database_urls.is_empty() {
+fn show_env_database_urls(
+    workspace: &mut Workspace,
+    database_urls: Vec<(String, String, String)>,
+    window: &mut Window,
+    cx: &mut Context<Workspace>,
+) {
+    let Some((file, key, url)) = database_urls.first() else {
         if let Some(result_panel) = workspace.panel::<ResultPanel>(cx) {
             workspace.open_panel::<ResultPanel>(window, cx);
             result_panel.update(cx, |panel, cx| {
@@ -350,9 +388,7 @@ pub(crate) fn detect_env_database_action(
             });
         }
         return;
-    }
-
-    let (file, key, url) = &database_urls[0];
+    };
 
     let note = match parse_connection_url(url) {
         Ok(parsed) => {
@@ -598,3 +634,51 @@ pub(crate) fn lint_sql_action(
 // ---------------------------------------------------------------------------
 // Feature: Query Plan Comparison
 // ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod env_scan_tests {
+    use super::{MAX_ENV_FILE_BYTES, scan_env_database_urls};
+    use std::fs;
+    use std::path::PathBuf;
+
+    fn scratch_dir(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("pgblade-env-{name}-{}", std::process::id()));
+        if dir.exists() {
+            fs::remove_dir_all(&dir).expect("clear scratch dir");
+        }
+        fs::create_dir_all(&dir).expect("create scratch dir");
+        dir
+    }
+
+    #[test]
+    fn finds_postgres_urls_in_small_env_files() {
+        let dir = scratch_dir("small");
+        fs::write(
+            dir.join(".env"),
+            "# comment\nDATABASE_URL=\"postgres://u@h/db\"\n",
+        )
+        .expect("write");
+
+        assert_eq!(
+            scan_env_database_urls(&dir),
+            vec![(
+                ".env".to_string(),
+                "DATABASE_URL".to_string(),
+                "postgres://u@h/db".to_string()
+            )]
+        );
+    }
+
+    #[test]
+    fn skips_env_files_over_the_size_cap() {
+        let dir = scratch_dir("oversized");
+        let padding = "X=1\n".repeat(MAX_ENV_FILE_BYTES as usize / 4 + 1);
+        fs::write(
+            dir.join(".env"),
+            format!("DATABASE_URL=postgres://u@h/db\n{padding}"),
+        )
+        .expect("write");
+
+        assert!(scan_env_database_urls(&dir).is_empty());
+    }
+}

@@ -1,4 +1,6 @@
-use std::collections::BTreeMap;
+use std::cell::RefCell;
+use std::collections::{BTreeMap, HashMap};
+use std::hash::Hash;
 use std::path::{Path, PathBuf};
 
 use editor::Editor;
@@ -95,8 +97,65 @@ pub fn editor_key(editor: &Editor, cx: &App) -> Option<EditorKey> {
 pub fn buffer_key(buffer: &Entity<Buffer>, cx: &App) -> EditorKey {
     let file = buffer.read(cx).file().cloned();
     match file {
-        Some(file) => EditorKey::File(canonical_path(file.full_path(cx))),
+        Some(file) => {
+            let path = file.full_path(cx);
+            let canonical = BUFFER_CANONICAL_PATHS.with_borrow_mut(|cache| {
+                cache.canonical(buffer.entity_id(), path, |path| {
+                    canonical_path(path.to_path_buf())
+                })
+            });
+            EditorKey::File(canonical)
+        }
         None => EditorKey::Untitled(buffer.entity_id()),
+    }
+}
+
+/// Forgets the canonical path of a buffer whose file handle changed (save-as, rename), so
+/// the next key lookup canonicalizes the new path.
+pub fn forget_buffer_path(buffer: &Entity<Buffer>) {
+    BUFFER_CANONICAL_PATHS.with_borrow_mut(|cache| cache.forget(&buffer.entity_id()));
+}
+
+thread_local! {
+    // Completion asks for the key on every keystroke, and canonicalizing touches the file
+    // system each time. The UI thread is the only caller.
+    static BUFFER_CANONICAL_PATHS: RefCell<CanonicalPathCache<EntityId>> =
+        RefCell::new(CanonicalPathCache::default());
+}
+
+/// Canonical paths per buffer. An entry is reused only while the buffer still reports the same
+/// raw path, so a rename canonicalizes again even without an explicit `forget`.
+pub struct CanonicalPathCache<K> {
+    entries: HashMap<K, (PathBuf, PathBuf)>,
+}
+
+impl<K> Default for CanonicalPathCache<K> {
+    fn default() -> Self {
+        Self {
+            entries: HashMap::new(),
+        }
+    }
+}
+
+impl<K: Eq + Hash> CanonicalPathCache<K> {
+    pub fn canonical(
+        &mut self,
+        key: K,
+        path: PathBuf,
+        canonicalize: impl FnOnce(&Path) -> PathBuf,
+    ) -> PathBuf {
+        if let Some((raw, canonical)) = self.entries.get(&key)
+            && *raw == path
+        {
+            return canonical.clone();
+        }
+        let canonical = canonicalize(&path);
+        self.entries.insert(key, (path, canonical.clone()));
+        canonical
+    }
+
+    pub fn forget(&mut self, key: &K) {
+        self.entries.remove(key);
     }
 }
 
@@ -332,5 +391,56 @@ mod tests {
                 dropped: Vec::new(),
             }]
         );
+    }
+}
+
+#[cfg(test)]
+mod canonical_cache_tests {
+    use super::*;
+    use std::cell::Cell;
+
+    #[test]
+    fn repeated_lookups_of_one_path_canonicalize_once() {
+        let mut cache = CanonicalPathCache::default();
+        let calls = Cell::new(0);
+        let canonicalize = |path: &Path| {
+            calls.set(calls.get() + 1);
+            path.to_path_buf()
+        };
+        for _ in 0..3 {
+            cache.canonical(1_u64, PathBuf::from("/work/a.sql"), canonicalize);
+        }
+        assert_eq!(calls.get(), 1);
+    }
+
+    #[test]
+    fn a_changed_path_or_a_forgotten_entry_canonicalizes_again() {
+        let mut cache = CanonicalPathCache::default();
+        let calls = Cell::new(0);
+        let canonicalize = |path: &Path| {
+            calls.set(calls.get() + 1);
+            path.to_path_buf()
+        };
+        cache.canonical(1_u64, PathBuf::from("/work/a.sql"), canonicalize);
+        let renamed = cache.canonical(1_u64, PathBuf::from("/work/b.sql"), canonicalize);
+        assert_eq!(renamed, PathBuf::from("/work/b.sql"));
+        assert_eq!(calls.get(), 2);
+
+        cache.forget(&1_u64);
+        cache.canonical(1_u64, PathBuf::from("/work/b.sql"), canonicalize);
+        assert_eq!(calls.get(), 3);
+    }
+
+    #[test]
+    fn entries_are_kept_per_buffer() {
+        let mut cache = CanonicalPathCache::default();
+        let calls = Cell::new(0);
+        let canonicalize = |path: &Path| {
+            calls.set(calls.get() + 1);
+            path.to_path_buf()
+        };
+        cache.canonical(1_u64, PathBuf::from("/work/a.sql"), canonicalize);
+        cache.canonical(2_u64, PathBuf::from("/work/a.sql"), canonicalize);
+        assert_eq!(calls.get(), 2);
     }
 }
