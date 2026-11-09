@@ -561,6 +561,75 @@ fn apply_row_cap_reports_only_dropped_or_remaining_rows() {
 }
 
 #[gpui::test]
+async fn performance_analysis_blocks_other_runs_until_it_finishes(cx: &mut TestAppContext) {
+    let runtime = new_runtime();
+    let session = Arc::new(FakeSession::default());
+    let (release, gate) = oneshot::channel();
+    session.gate_execute("SELECT * FROM alpha", gate);
+    let panel = cx.new(ResultPanel::new);
+
+    panel.update(cx, |panel, cx| {
+        panel.start_performance_analysis(
+            "SELECT * FROM alpha".to_string(),
+            session.clone(),
+            runtime.clone(),
+            cx,
+        );
+    });
+    cx.run_until_parked();
+    assert!(panel.read_with(cx, |panel, _| panel.operation.is_some()));
+
+    panel.update(cx, |panel, cx| {
+        panel.run_statements(
+            vec!["SELECT * FROM beta".to_string()],
+            session.clone(),
+            runtime.clone(),
+            None,
+            cx,
+        );
+    });
+    cx.run_until_parked();
+    assert!(
+        !session
+            .executed()
+            .contains(&"SELECT * FROM beta".to_string())
+    );
+    panel.read_with(cx, |panel, _| {
+        let last = panel.tabs.last().expect("a busy tab");
+        assert_eq!(last.label, "Busy");
+    });
+
+    release.send(()).ok();
+    wait_until(cx, &panel, idle);
+    panel.read_with(cx, |panel, _| {
+        let analysis = panel
+            .tabs
+            .iter()
+            .find(|tab| tab.label == "Perf Analysis")
+            .expect("the analysis tab");
+        assert!(matches!(analysis.state, ResultState::Ddl(_)));
+    });
+
+    panel.update(cx, |panel, cx| {
+        panel.run_statements(
+            vec!["SELECT * FROM beta".to_string()],
+            session.clone(),
+            runtime.clone(),
+            None,
+            cx,
+        );
+    });
+    wait_until(cx, &panel, |panel| {
+        idle(panel) && panel.tabs.iter().any(|tab| tab.label == "SELECT beta")
+    });
+    assert!(
+        session
+            .executed()
+            .contains(&"SELECT * FROM beta".to_string())
+    );
+}
+
+#[gpui::test]
 async fn load_more_after_refresh_keeps_cursor_open(cx: &mut TestAppContext) {
     let runtime = new_runtime();
     let session = Arc::new(FakeSession::default());

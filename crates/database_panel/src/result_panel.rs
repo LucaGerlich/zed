@@ -13,6 +13,7 @@ use workspace::Workspace;
 use workspace::dock::{DockPosition, Panel, PanelEvent};
 
 use crate::connection_panel::escape_sql_identifier;
+use crate::{PERFORMANCE_ITERATIONS, PERFORMANCE_PAGE_SIZE, PerformanceSample, performance_report};
 use pgblade_core::driver::DatabaseSession;
 use pgblade_core::error::QueryError;
 use pgblade_core::result::{CellValue, ColumnMeta, ExecutionOutcome, ResultSet};
@@ -409,6 +410,66 @@ impl ResultPanel {
             "DDL".to_string(),
             ResultState::Ddl(ddl),
         ));
+        cx.notify();
+    }
+
+    /// Runs the performance analysis as a cancellable operation, so other runs are rejected
+    /// until it finishes. The caller checks that the panel is idle before asking for confirmation.
+    pub fn start_performance_analysis(
+        &mut self,
+        sql: String,
+        session: Arc<dyn DatabaseSession>,
+        runtime: Arc<Runtime>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.operation.is_some() {
+            self.reject_busy(cx);
+            return;
+        }
+        let context = QueryContext {
+            session,
+            runtime,
+            source_table: None,
+            origin: QueryOrigin::User,
+        };
+        self.reset_view();
+        let tab_id = self.allocate_tab_id();
+        self.push_tab(ResultTab::new(
+            tab_id,
+            "Perf Analysis".to_string(),
+            ResultState::Loading,
+        ));
+        // Each sample closes its own cursor, so this operation never leaves one for end_operation.
+        self.cursor_owner = None;
+        self.cursor_open = false;
+        self.begin_operation(
+            &context,
+            true,
+            format!("Running performance analysis ({PERFORMANCE_ITERATIONS} iterations)..."),
+        );
+        cx.notify();
+
+        let session = context.session.clone();
+        let runtime = context.runtime.clone();
+        cx.spawn(async move |this, cx| {
+            let report = match run_performance_samples(session, &runtime, sql.clone()).await {
+                Ok(samples) => performance_report(&sql, &samples),
+                Err(error) => format!(
+                    "Performance analysis failed: {}",
+                    format_query_error(&error)
+                ),
+            };
+            this.update(cx, |panel, cx| {
+                panel.finish_performance_analysis(tab_id, report, cx);
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn finish_performance_analysis(&mut self, tab_id: u64, report: String, cx: &mut Context<Self>) {
+        self.end_operation(cx);
+        self.set_tab_state(tab_id, ResultState::Ddl(report));
         cx.notify();
     }
 
@@ -2302,6 +2363,46 @@ where
     Fut: Future<Output = Result<T, QueryError>> + Send + 'static,
 {
     future.await
+}
+
+/// Times the first page of the query several times on the user connection.
+async fn run_performance_samples(
+    session: Arc<dyn DatabaseSession>,
+    runtime: &Runtime,
+    sql: String,
+) -> Result<Vec<PerformanceSample>, QueryError> {
+    let mut samples = Vec::with_capacity(PERFORMANCE_ITERATIONS);
+    for _ in 0..PERFORMANCE_ITERATIONS {
+        let sample = run_on_runtime(runtime, time_read_query(session.clone(), sql.clone())).await?;
+        samples.push(sample);
+    }
+    Ok(samples)
+}
+
+/// Times the first page of a query on the user connection, then closes its cursor.
+async fn time_read_query(
+    session: Arc<dyn DatabaseSession>,
+    sql: String,
+) -> Result<PerformanceSample, QueryError> {
+    let start = std::time::Instant::now();
+    let outcome = session.execute_user(&sql, PERFORMANCE_PAGE_SIZE).await?;
+    let elapsed_micros = start.elapsed().as_micros();
+
+    // Plain queries keep a server-side cursor open until it is closed.
+    session.close_cursor().await?;
+
+    Ok(match outcome {
+        ExecutionOutcome::Rows { rows, has_more, .. } => PerformanceSample {
+            elapsed_micros,
+            rows_returned: rows.len(),
+            has_more,
+        },
+        ExecutionOutcome::Command { .. } => PerformanceSample {
+            elapsed_micros,
+            rows_returned: 0,
+            has_more: false,
+        },
+    })
 }
 
 async fn close_cursor(session: Arc<dyn DatabaseSession>, runtime: &Runtime) {

@@ -3787,87 +3787,10 @@ fn analyze_query_performance_action(
         cx,
         move |app| {
             result_panel.update(app, |panel, cx| {
-                panel.show_ddl(
-                    format!(
-                        "Running performance analysis ({PERFORMANCE_ITERATIONS} iterations)..."
-                    ),
-                    cx,
-                );
-                let tab_idx = panel.tabs.len().saturating_sub(1);
-
-                cx.spawn(async move |this, cx| {
-                    let report = match run_performance_samples(
-                        session,
-                        runtime,
-                        confirmed_sql.clone(),
-                    )
-                    .await
-                    {
-                        Ok(samples) => performance_report(&confirmed_sql, &samples),
-                        Err(message) => format!("Performance analysis failed: {message}"),
-                    };
-
-                    this.update(cx, |panel, cx| {
-                        if let Some(tab) = panel.tabs.get_mut(tab_idx) {
-                            tab.state = result_panel::ResultState::Ddl(report);
-                            tab.label = "Perf Analysis".to_string();
-                        }
-                        cx.notify();
-                    })
-                    .ok();
-                })
-                .detach();
+                panel.start_performance_analysis(confirmed_sql, session, runtime, cx);
             });
         },
     );
-}
-
-async fn run_performance_samples(
-    session: Arc<dyn DatabaseSession>,
-    runtime: Arc<Runtime>,
-    sql: String,
-) -> Result<Vec<PerformanceSample>, String> {
-    let mut samples = Vec::with_capacity(PERFORMANCE_ITERATIONS);
-    for _ in 0..PERFORMANCE_ITERATIONS {
-        let sample = runtime
-            .spawn(time_read_query(session.clone(), sql.clone()))
-            .await
-            .map_err(|error| error.to_string())??;
-        samples.push(sample);
-    }
-    Ok(samples)
-}
-
-/// Times the first page of a query on the user connection, then closes its cursor.
-async fn time_read_query(
-    session: Arc<dyn DatabaseSession>,
-    sql: String,
-) -> Result<PerformanceSample, String> {
-    let start = std::time::Instant::now();
-    let outcome = session
-        .execute_user(&sql, PERFORMANCE_PAGE_SIZE)
-        .await
-        .map_err(|error| error.to_string())?;
-    let elapsed_micros = start.elapsed().as_micros();
-
-    // Plain queries keep a server-side cursor open until it is closed.
-    session
-        .close_cursor()
-        .await
-        .map_err(|error| error.to_string())?;
-
-    Ok(match outcome {
-        ExecutionOutcome::Rows { rows, has_more, .. } => PerformanceSample {
-            elapsed_micros,
-            rows_returned: rows.len(),
-            has_more,
-        },
-        ExecutionOutcome::Command { .. } => PerformanceSample {
-            elapsed_micros,
-            rows_returned: 0,
-            has_more: false,
-        },
-    })
 }
 
 fn performance_report(sql: &str, samples: &[PerformanceSample]) -> String {
