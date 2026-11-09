@@ -572,7 +572,38 @@ async fn explain_runs_on_user_connection(cx: &mut TestAppContext) {
     wait_until(cx, &panel, |panel| idle(panel) && panel.tabs.len() == 1);
 
     assert_eq!(session.executed(), vec![explain]);
+    // No cursor was open before EXPLAIN, so nothing needed closing.
+    assert_eq!(session.closes(), 0);
     panel.read_with(cx, |panel, _| {
         assert!(matches!(panel.tabs[0].state, ResultState::Explain(_)));
     });
+}
+
+#[gpui::test]
+async fn cancel_after_paged_statement_closes_its_cursor(cx: &mut TestAppContext) {
+    let runtime = new_runtime();
+    let session = Arc::new(FakeSession::default());
+    let (release, gate) = oneshot::channel();
+    session.gate_execute("SELECT * FROM big_table", gate);
+    let panel = cx.new(ResultPanel::new);
+    let statements = vec![
+        "SELECT * FROM big_table".to_string(),
+        "SELECT * FROM beta".to_string(),
+        "SELECT * FROM gamma".to_string(),
+    ];
+
+    panel.update(cx, |panel, cx| {
+        panel.run_statements(statements, session.clone(), runtime.clone(), None, cx);
+    });
+    cx.run_until_parked();
+    // Statement 1 returns a cursor with more rows; cancel is requested before statement 2 begins.
+    panel.update(cx, |panel, cx| panel.cancel_active(cx));
+    release.send(()).ok();
+    wait_until(cx, &panel, idle);
+
+    assert_eq!(
+        session.executed(),
+        vec!["SELECT * FROM big_table".to_string()]
+    );
+    assert_eq!(session.closes(), 1);
 }

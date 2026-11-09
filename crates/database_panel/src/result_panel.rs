@@ -541,12 +541,12 @@ impl ResultPanel {
     /// Returns false when cancellation was requested, after recording a Cancelled tab.
     fn begin_statement(&mut self, number: usize, total: usize, cx: &mut Context<Self>) -> bool {
         self.cursor_owner = None;
-        self.cursor_open = false;
         if self
             .operation
             .as_ref()
             .is_some_and(|op| op.cancel_requested)
         {
+            // The cursor from the previous statement stays flagged open so end_operation closes it.
             self.open_error_tab(
                 "Cancelled",
                 format!("Script cancelled before statement {number} of {total}. Later statements did not run."),
@@ -555,6 +555,8 @@ impl ResultPanel {
             );
             return false;
         }
+        // The statement about to run replaces any cursor from the previous one.
+        self.cursor_open = false;
         self.set_operation_status(format!("Running statement {number} of {total}"));
         cx.notify();
         true
@@ -742,7 +744,8 @@ impl ResultPanel {
         cx: &mut Context<Self>,
     ) {
         self.cursor_owner = None;
-        // A cancelled or successful page leaves the cursor open; anything else has closed it.
+        // A page with more rows leaves the cursor open. A cancel leaves its state unknown, so it is
+        // treated as open and closed when the operation ends. Any other outcome has closed it.
         self.cursor_open = matches!(
             &outcome,
             Ok(ExecutionOutcome::Rows { has_more: true, .. }) | Err(QueryError::Cancelled)
