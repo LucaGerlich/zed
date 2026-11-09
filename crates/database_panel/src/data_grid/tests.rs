@@ -1,4 +1,5 @@
 use super::column_widths::{MAX_COLUMN_WIDTH, MIN_COLUMN_WIDTH};
+use super::render::cell_view;
 use super::*;
 
 fn sort_by(column: usize, ascending: bool) -> Option<SortSpec> {
