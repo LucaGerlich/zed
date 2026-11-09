@@ -29,7 +29,7 @@ use pgblade_postgres::PostgresDriver;
 use crate::ResultPanel;
 use crate::SqlCompletionProvider;
 use crate::connection_form::{
-    SaveIdentity, TargetFields, parse_connection_url, parse_port, password_for_test,
+    FormPrefill, SaveIdentity, TargetFields, parse_connection_url, parse_port, password_for_test,
     resolve_save_identity, ssl_mode_uses_root_cert, stored_root_cert, validate_target,
 };
 use crate::connection_picker::ConnectionChoice;
@@ -1174,6 +1174,45 @@ impl ConnectionPanel {
         } else {
             self.ssh_enabled = false;
         }
+    }
+
+    /// Opens the form filled from a project-file URL. Nothing connects here; the user
+    /// reviews the values and runs Test or Save, which validate them.
+    pub fn open_form_from_env(
+        &mut self,
+        prefill: FormPrefill,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.editing_connection_id = None;
+        self.form_is_copy = false;
+        self.url_editor
+            .update(cx, |e, cx| e.set_text("", window, cx));
+        self.name_editor
+            .update(cx, |e, cx| e.set_text(prefill.name, window, cx));
+        self.host_editor
+            .update(cx, |e, cx| e.set_text(prefill.host, window, cx));
+        self.port_editor
+            .update(cx, |e, cx| e.set_text(prefill.port.to_string(), window, cx));
+        self.database_editor
+            .update(cx, |e, cx| e.set_text(prefill.database, window, cx));
+        self.username_editor
+            .update(cx, |e, cx| e.set_text(prefill.username, window, cx));
+        self.password_editor
+            .update(cx, |e, cx| e.set_text(prefill.password, window, cx));
+        self.ssl_root_cert_editor
+            .update(cx, |e, cx| e.set_text(prefill.ssl_root_cert, window, cx));
+        self.form_ssl_mode = prefill.ssl_mode;
+        self.form_environment = if prefill.is_production {
+            Environment::Production
+        } else {
+            Environment::Development
+        };
+        self.form_read_only = prefill.is_production;
+        self.ssh_enabled = false;
+        self.show_form = true;
+        self.error_message = None;
+        cx.notify();
     }
 
     pub fn connect(

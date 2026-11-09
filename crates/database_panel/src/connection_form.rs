@@ -255,6 +255,52 @@ fn percent_decode(input: &str, field: &str) -> Result<String, String> {
     String::from_utf8(decoded).map_err(|_| format!("URL {field} is not valid UTF-8"))
 }
 
+/// Connection form values derived from a URL found in a project file. It holds the password,
+/// so it has no Debug impl.
+#[derive(Clone, PartialEq, Eq)]
+pub struct FormPrefill {
+    pub name: String,
+    pub host: String,
+    pub port: u16,
+    pub database: String,
+    pub username: String,
+    pub password: String,
+    pub ssl_mode: SslMode,
+    pub ssl_root_cert: String,
+    pub is_production: bool,
+}
+
+/// Maps a URL from a project file onto the form. Nothing is validated or connected here;
+/// the user reviews the form and runs Test or Save, which validate it.
+pub fn form_prefill_from_url(url: &ConnectionUrl, source: &str) -> FormPrefill {
+    FormPrefill {
+        name: format!("{}@{} ({source})", url.database, url.host),
+        host: url.host.clone(),
+        port: url.port,
+        database: url.database.clone(),
+        username: url.username.clone(),
+        password: url.password.clone(),
+        ssl_mode: url.ssl_mode,
+        ssl_root_cert: stored_root_cert(url.ssl_mode, &url.ssl_root_cert).unwrap_or_default(),
+        is_production: source.contains("production"),
+    }
+}
+
+/// The note shown after a .env URL is loaded into the form. It names the file and key and
+/// never includes the URL itself.
+pub fn env_prefill_note(file: &str, key: &str, url_count: usize) -> String {
+    let mut note = format!(
+        "Loaded {key} from {file} into the connection form. Nothing has been connected. Review and Test or Save."
+    );
+    if url_count > 1 {
+        note.push_str(&format!(
+            " {} more database URL(s) were found in .env files; only the first is loaded.",
+            url_count - 1
+        ));
+    }
+    note
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -623,5 +669,58 @@ mod tests {
             resolve_save_identity(None, true, Some("prod")),
             Ok(SaveIdentity::Duplicate)
         );
+    }
+
+    #[test]
+    fn prefill_maps_url_onto_form_fields() {
+        let url = parse_connection_url("postgres://alice:pw@db.internal:6543/shop?sslmode=verify-ca&sslrootcert=%2Fetc%2Fca.pem").unwrap();
+        let prefill = form_prefill_from_url(&url, ".env.production");
+        assert_eq!(prefill.name, "shop@db.internal (.env.production)");
+        assert_eq!(prefill.host, "db.internal");
+        assert_eq!(prefill.port, 6543);
+        assert_eq!(prefill.database, "shop");
+        assert_eq!(prefill.username, "alice");
+        assert_eq!(prefill.password, "pw");
+        assert_eq!(prefill.ssl_mode, SslMode::VerifyCa);
+        assert_eq!(prefill.ssl_root_cert, "/etc/ca.pem");
+        assert!(prefill.is_production);
+    }
+
+    #[test]
+    fn prefill_drops_root_cert_for_modes_that_ignore_it() {
+        let url = parse_connection_url("postgres://u@h/d?sslrootcert=%2Fetc%2Fca.pem").unwrap();
+        let prefill = form_prefill_from_url(&url, ".env");
+        assert_eq!(prefill.ssl_mode, SslMode::Prefer);
+        assert_eq!(prefill.ssl_root_cert, "");
+        assert!(!prefill.is_production);
+    }
+
+    #[test]
+    fn prefill_defers_validation_to_test_or_save() {
+        let url = parse_connection_url("postgres://u@:5432/db").unwrap();
+        let prefill = form_prefill_from_url(&url, ".env");
+        assert_eq!(prefill.host, "");
+        let fields = target(
+            &prefill.host,
+            "5432",
+            &prefill.database,
+            &prefill.username,
+            prefill.ssl_mode,
+            &prefill.ssl_root_cert,
+        );
+        assert_eq!(
+            validate_target(&fields),
+            Err("Host is required".to_string())
+        );
+    }
+
+    #[test]
+    fn env_note_names_file_and_key_and_never_the_url() {
+        let note = env_prefill_note(".env", "DATABASE_URL", 3);
+        assert!(note.contains("DATABASE_URL from .env"));
+        assert!(note.contains("Nothing has been connected"));
+        assert!(note.contains("2 more database URL(s)"));
+        assert!(!note.contains("postgres://"));
+        assert!(!env_prefill_note(".env", "DATABASE_URL", 1).contains("more"));
     }
 }

@@ -19,10 +19,10 @@ use picker::Picker;
 use tokio::runtime::Runtime;
 use workspace::Workspace;
 
-use crate::connection_form::{parse_connection_url, stored_root_cert};
+use crate::connection_form::{env_prefill_note, form_prefill_from_url, parse_connection_url};
 use crate::editor_binding::editor_key;
 use pgblade_core::classifier::classify_sql;
-use pgblade_core::connection::{ConnectionId, ConnectionProfile, Environment, SshConfig};
+use pgblade_core::connection::{ConnectionId, Environment};
 use pgblade_core::driver::DatabaseSession;
 use pgblade_core::query::QueryClassification;
 use pgblade_core::result::ExecutionOutcome;
@@ -3459,63 +3459,24 @@ fn detect_env_database_action(
 
     let (file, key, url) = &database_urls[0];
 
-    if let Ok(parsed) = parse_connection_url(url) {
-        let info = format!(
-            "Found {} database URL(s) in project:\n\n{}\n\n\
-             Parsed from {} in {}:\n  Host: {}\n  Port: {}\n  Database: {}\n  Username: {}",
-            database_urls.len(),
-            database_urls
-                .iter()
-                .map(|(f, k, _)| format!("  {f}: {k}"))
-                .collect::<Vec<_>>()
-                .join("\n"),
-            key,
-            file,
-            parsed.host,
-            parsed.port,
-            parsed.database,
-            parsed.username
-        );
-
-        // Auto-connect via the ConnectionPanel
-        if let Some(conn_panel) = workspace.panel::<ConnectionPanel>(cx) {
-            let profile = ConnectionProfile {
-                id: ConnectionId::new(),
-                name: format!("{}@{} (from .env)", parsed.database, parsed.host),
-                host: parsed.host.clone(),
-                port: parsed.port,
-                database: parsed.database.clone(),
-                username: parsed.username.clone(),
-                environment: if file.contains("production") {
-                    Environment::Production
-                } else {
-                    Environment::Development
-                },
-                ssl_mode: parsed.ssl_mode,
-                ssl_root_cert: stored_root_cert(parsed.ssl_mode, &parsed.ssl_root_cert),
-                read_only_default: file.contains("production"),
-                ssh: SshConfig::default(),
-            };
-
-            conn_panel.update(cx, |panel, cx| {
-                panel.connect(profile, parsed.password.clone(), cx);
-            });
+    let note = match parse_connection_url(url) {
+        Ok(parsed) => {
+            let prefill = form_prefill_from_url(&parsed, file);
+            if let Some(conn_panel) = workspace.panel::<ConnectionPanel>(cx) {
+                workspace.open_panel::<ConnectionPanel>(window, cx);
+                conn_panel.update(cx, |panel, cx| {
+                    panel.open_form_from_env(prefill, window, cx);
+                });
+            }
+            env_prefill_note(file, key, database_urls.len())
         }
+        Err(_) => format!("Found {key} in {file} but could not parse the URL. Nothing was loaded."),
+    };
 
-        // Show info in result panel
-        if let Some(result_panel) = workspace.panel::<ResultPanel>(cx) {
-            workspace.open_panel::<ResultPanel>(window, cx);
-            result_panel.update(cx, |panel, cx| {
-                panel.show_ddl(info, cx);
-            });
-        }
-    } else if let Some(result_panel) = workspace.panel::<ResultPanel>(cx) {
+    if let Some(result_panel) = workspace.panel::<ResultPanel>(cx) {
         workspace.open_panel::<ResultPanel>(window, cx);
         result_panel.update(cx, |panel, cx| {
-            panel.show_ddl(
-                format!("Found {key} in {file} but could not parse the URL."),
-                cx,
-            );
+            panel.show_ddl(note, cx);
         });
     }
 }
