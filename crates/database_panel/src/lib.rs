@@ -4007,22 +4007,32 @@ fn analyze_query_performance_action(
         return;
     }
 
-    // The analysis runs the query several times, so it is confirmed like any other run.
-    let environment = active_environment(&conn_panel, cx);
-    let from_non_sql_buffer = !is_sql_editor(editor.read(cx), cx);
-    let confirmed_sql = sql.clone();
-    run_with_confirmation(
-        std::slice::from_ref(&sql),
-        environment,
-        from_non_sql_buffer,
-        window,
+    // Always asks first, since every sample re-runs the query. The statement is read-only
+    // (checked above), so the write-confirmation rules never apply to it.
+    let detail = confirmation_detail(std::slice::from_ref(&sql));
+    let answer = window.prompt(
+        PromptLevel::Warning,
+        &performance_confirmation_reason(PERFORMANCE_ITERATIONS),
+        Some(&detail),
+        &["Execute", "Cancel"],
         cx,
-        move |app| {
-            result_panel.update(app, |panel, cx| {
-                panel.start_performance_analysis(confirmed_sql, session, runtime, cx);
-            });
-        },
     );
+    cx.spawn(async move |_, cx| {
+        if matches!(answer.await, Ok(0)) {
+            cx.update(|app| {
+                result_panel.update(app, |panel, cx| {
+                    panel.start_performance_analysis(sql, session, runtime, cx);
+                });
+            });
+        }
+    })
+    .detach();
+}
+
+fn performance_confirmation_reason(iterations: usize) -> String {
+    format!(
+        "Performance analysis runs this query {iterations} times. Functions with side effects will run each time."
+    )
 }
 
 fn performance_report(sql: &str, samples: &[PerformanceSample]) -> String {
@@ -5250,6 +5260,14 @@ mod tests {
         assert!(sql.contains("WHERE \"co\"\"l\" = $1"), "sql was: {sql}");
         assert!(sql.contains("ON CONFLICT (\"co\"\"l\")"), "sql was: {sql}");
         assert!(!sql.contains("\"co\"l\""), "sql was: {sql}");
+    }
+
+    #[test]
+    fn performance_prompt_states_how_often_the_query_runs() {
+        assert_eq!(
+            performance_confirmation_reason(3),
+            "Performance analysis runs this query 3 times. Functions with side effects will run each time."
+        );
     }
 
     fn csv_text(value: &str) -> CsvCell {
