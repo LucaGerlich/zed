@@ -157,3 +157,15 @@ Spec: `docs/pgblade-ide-spec.md`, plan: `docs/pgblade-plans/m1-core-execution.md
 - [x] Generated SQL: identifiers always quoted, literals safe under any `standard_conforming_strings`, no untrusted text in comments; exact-match WHERE (json text, bytea)
 - [x] Health check via ping with timeouts; admin/catalog queries on the metadata connection with schema filters
 - [x] CSV import: RFC 4180 parser, one atomic multi-row INSERT
+
+## Phase 9: PgBlade IDE — M2 Connections (2026-11-09) -- COMPLETED
+Plan: `docs/pgblade-plans/m2-connections.md`.
+- [x] Connections built from a typed `tokio_postgres::Config` (passwords with `'`/`\` work); `application_name = PgBlade`, 10 s connect timeout
+- [x] Real TLS (native-tls): Disable / Prefer / Require / Verify CA / Verify Full; supplied root certificate is pinned; verify-ca without a root certificate fails closed; TLS test container (`script/pgblade-test-db start-ssl`)
+- [x] Passwords in the OS keychain (Zed credentials provider); base64 SQLite passwords migrated and cleared; `pgblade-security` removed
+- [x] Several simultaneous connections, each with its own session, SSH tunnel (started off the UI thread, reaped without blocking), schema tree and health check
+- [x] Navigator with all saved connections (unreadable rows shown and deletable), selection only from the header row, schema loaded with 9 bulk catalog queries (temp schemas hidden, matview columns, grouped triggers, PG18 NOT NULL)
+- [x] Editors bound to connections (persisted per file, canonical paths, re-keyed on save-as); status bar picker; every editor action and confirmation uses the editor's connection; queued actions run against their resolved connection
+- [x] Connection form: name, read-only, all SSL modes + root cert, URL paste (strict, password never echoed), validation, duplicate/edit/delete with confirmation; `.env` detection only pre-fills the form
+- [x] Other databases on the same server as temporary derived connections (never persisted, inherit environment and credentials)
+- [x] Robust storage loading: row-by-row, unreadable rows isolated, fail-closed SSH config, unknown environment → production
