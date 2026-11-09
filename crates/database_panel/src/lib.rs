@@ -42,7 +42,9 @@ use gpui::{App, AppContext as _, Context, Window, actions};
 pub use quit_guard::resolve_open_transactions_before_quit;
 pub use result_panel::ResultPanel;
 use result_panel::ResultPanelEvent;
-pub use sql_completion_provider::SqlCompletionProvider;
+pub use sql_completion_provider::{
+    ConnectionPanelHandle, SqlCompletionProvider, wrap_completion_provider,
+};
 use std::rc::Rc;
 use workspace::Workspace;
 
@@ -165,22 +167,21 @@ actions!(
 );
 
 pub fn init(cx: &mut App) {
-    let provider = Rc::new(SqlCompletionProvider::new());
+    let connection_panel_handle = ConnectionPanelHandle::default();
 
-    // Observe new editors and install the SQL completion provider as a wrapper
-    // around any existing provider (typically the LSP-based Project provider).
-    let provider_for_editors = provider.clone();
+    // Each editor gets its own wrapper around the provider it already has (typically the
+    // LSP-based Project provider); the wrappers share only the connection panel handle.
+    let handle_for_editors = connection_panel_handle.clone();
     cx.observe_new(
         move |editor: &mut Editor, _window: Option<&mut Window>, _cx: &mut Context<Editor>| {
             let existing = editor.completion_provider();
-            let wrapper = provider_for_editors.clone();
-            wrapper.set_inner(existing);
+            let wrapper = wrap_completion_provider(&handle_for_editors, existing);
             editor.set_completion_provider(Some(wrapper as Rc<dyn editor::CompletionProvider>));
         },
     )
     .detach();
 
-    let provider_for_workspace = provider;
+    let handle_for_workspace = connection_panel_handle;
     cx.observe_new(
         move |workspace: &mut Workspace,
               window: Option<&mut Window>,
@@ -192,12 +193,12 @@ pub fn init(cx: &mut App) {
 
             if let Some(window) = window {
                 let workspace_weak = cx.weak_entity();
-                let provider_clone = provider_for_workspace.clone();
+                let handle = handle_for_workspace.clone();
                 let connection = match connection_panel::PanelServices::open() {
                     Ok(services) => {
                         let connection =
                             cx.new(|cx| ConnectionPanel::new(workspace_weak, services, window, cx));
-                        provider_clone.set_connection_panel(connection.downgrade());
+                        handle.set(connection.downgrade());
                         workspace.add_panel(connection.clone(), window, cx);
                         Some(connection)
                     }

@@ -15,38 +15,42 @@ use text::{Anchor, ToOffset};
 use crate::connection_panel::ConnectionPanel;
 use crate::editor_binding::buffer_key;
 
-/// Completes SQL buffers from the schema of the connection the buffer is bound to, and
-/// delegates everything else, and every LSP response, to the inner provider.
-pub struct SqlCompletionProvider {
-    inner: RefCell<Option<Rc<dyn CompletionProvider>>>,
-    connection_panel: RefCell<Option<WeakEntity<ConnectionPanel>>>,
+/// The connection panel that owns the schemas, shared by every editor's wrapper. It is filled
+/// once the workspace creates the panel, so wrappers created earlier still see it.
+#[derive(Clone, Default)]
+pub struct ConnectionPanelHandle(Rc<RefCell<Option<WeakEntity<ConnectionPanel>>>>);
+
+impl ConnectionPanelHandle {
+    pub fn set(&self, panel: WeakEntity<ConnectionPanel>) {
+        *self.0.borrow_mut() = Some(panel);
+    }
+
+    fn upgrade(&self) -> Option<Entity<ConnectionPanel>> {
+        self.0.borrow().as_ref()?.upgrade()
+    }
 }
 
-impl Default for SqlCompletionProvider {
-    fn default() -> Self {
-        Self::new()
-    }
+/// Completes SQL buffers from the schema of the connection the buffer is bound to, and
+/// delegates everything else, and every LSP response, to the inner provider. Each editor
+/// gets its own instance, because the inner provider belongs to that editor.
+pub struct SqlCompletionProvider {
+    inner: Option<Rc<dyn CompletionProvider>>,
+    connection_panel: ConnectionPanelHandle,
+}
+
+/// Wraps the provider an editor already has. Read on every request, so schema reloads apply to
+/// the next keystroke.
+pub fn wrap_completion_provider(
+    connection_panel: &ConnectionPanelHandle,
+    existing: Option<Rc<dyn CompletionProvider>>,
+) -> Rc<SqlCompletionProvider> {
+    Rc::new(SqlCompletionProvider {
+        inner: existing,
+        connection_panel: connection_panel.clone(),
+    })
 }
 
 impl SqlCompletionProvider {
-    pub fn new() -> Self {
-        Self {
-            inner: RefCell::new(None),
-            connection_panel: RefCell::new(None),
-        }
-    }
-
-    /// Points the provider at the connection panel that owns the schemas. Read on every
-    /// request, so schema reloads apply to the next keystroke.
-    pub fn set_connection_panel(&self, panel: WeakEntity<ConnectionPanel>) {
-        *self.connection_panel.borrow_mut() = Some(panel);
-    }
-
-    /// Store the original completion provider so we can delegate to it.
-    pub fn set_inner(&self, provider: Option<Rc<dyn CompletionProvider>>) {
-        *self.inner.borrow_mut() = provider;
-    }
-
     /// The SQL response for `buffer`, resolved against the connection the buffer is bound to.
     /// The editor entity is never read here: it is being updated while completions run.
     fn sql_response(
@@ -59,7 +63,7 @@ impl SqlCompletionProvider {
         if !crate::buffer_is_sql(buffer_ref) {
             return None;
         }
-        let panel_entity = self.connection_panel.borrow().as_ref()?.upgrade()?;
+        let panel_entity = self.connection_panel.upgrade()?;
         let panel = panel_entity.read(cx);
         let connection_id = panel.connection_for_context(Some(buffer_key(buffer, cx)))?;
         sql_response(
@@ -79,7 +83,7 @@ impl CompletionProvider for SqlCompletionProvider {
         window: &mut Window,
         cx: &mut Context<Editor>,
     ) -> Task<anyhow::Result<Vec<CompletionResponse>>> {
-        let inner_task = if let Some(inner) = self.inner.borrow().as_ref() {
+        let inner_task = if let Some(inner) = self.inner.as_ref() {
             inner.completions(buffer, buffer_position, trigger.clone(), window, cx)
         } else {
             Task::ready(Ok(Vec::new()))
@@ -107,7 +111,7 @@ impl CompletionProvider for SqlCompletionProvider {
         trigger_in_words: bool,
         cx: &mut Context<Editor>,
     ) -> bool {
-        let inner_trigger = if let Some(inner) = self.inner.borrow().as_ref() {
+        let inner_trigger = if let Some(inner) = self.inner.as_ref() {
             inner.is_completion_trigger(buffer, position, text, trigger_in_words, cx)
         } else {
             false
@@ -126,7 +130,7 @@ impl CompletionProvider for SqlCompletionProvider {
         completions: Rc<RefCell<Box<[Completion]>>>,
         cx: &mut Context<Editor>,
     ) -> Task<anyhow::Result<bool>> {
-        if let Some(inner) = self.inner.borrow().as_ref() {
+        if let Some(inner) = self.inner.as_ref() {
             inner.resolve_completions(buffer, completion_indices, completions, cx)
         } else {
             Task::ready(Ok(false))
@@ -142,7 +146,7 @@ impl CompletionProvider for SqlCompletionProvider {
         all_commit_ranges: Vec<std::ops::Range<language::Anchor>>,
         cx: &mut Context<Editor>,
     ) -> Task<anyhow::Result<Option<language::Transaction>>> {
-        if let Some(inner) = self.inner.borrow().as_ref() {
+        if let Some(inner) = self.inner.as_ref() {
             inner.apply_additional_edits_for_completion(
                 buffer,
                 completions,
@@ -157,7 +161,7 @@ impl CompletionProvider for SqlCompletionProvider {
     }
 
     fn sort_completions(&self) -> bool {
-        if let Some(inner) = self.inner.borrow().as_ref() {
+        if let Some(inner) = self.inner.as_ref() {
             inner.sort_completions()
         } else {
             true
@@ -165,7 +169,7 @@ impl CompletionProvider for SqlCompletionProvider {
     }
 
     fn filter_completions(&self) -> bool {
-        if let Some(inner) = self.inner.borrow().as_ref() {
+        if let Some(inner) = self.inner.as_ref() {
             inner.filter_completions()
         } else {
             true
@@ -368,5 +372,56 @@ mod completion_tests {
             ..with_detail
         };
         assert_eq!(completion_label(&without_detail), "email");
+    }
+}
+
+#[cfg(test)]
+mod wrapper_tests {
+    use super::*;
+
+    struct FixedSortProvider(bool);
+
+    impl CompletionProvider for FixedSortProvider {
+        fn completions(
+            &self,
+            _buffer: &Entity<Buffer>,
+            _buffer_position: text::Anchor,
+            _trigger: CompletionContext,
+            _window: &mut Window,
+            _cx: &mut Context<Editor>,
+        ) -> Task<anyhow::Result<Vec<CompletionResponse>>> {
+            Task::ready(Ok(Vec::new()))
+        }
+
+        fn is_completion_trigger(
+            &self,
+            _buffer: &Entity<Buffer>,
+            _position: language::Anchor,
+            _text: &str,
+            _trigger_in_words: bool,
+            _cx: &mut Context<Editor>,
+        ) -> bool {
+            false
+        }
+
+        fn sort_completions(&self) -> bool {
+            self.0
+        }
+    }
+
+    #[test]
+    fn each_editor_wrapper_delegates_to_its_own_inner_provider() {
+        let panel = ConnectionPanelHandle::default();
+        let first = wrap_completion_provider(
+            &panel,
+            Some(Rc::new(FixedSortProvider(false)) as Rc<dyn CompletionProvider>),
+        );
+        let second = wrap_completion_provider(
+            &panel,
+            Some(Rc::new(FixedSortProvider(true)) as Rc<dyn CompletionProvider>),
+        );
+
+        assert!(!first.sort_completions());
+        assert!(second.sort_completions());
     }
 }
