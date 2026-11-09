@@ -3157,14 +3157,16 @@ impl ConnectionPanel {
         self.run_write_action(connection_id, sql, window, cx);
     }
 
-    /// Show DDL for a table by finding it in the schema tree and generating the statement.
-    fn show_ddl(&self, schema: &str, table: &str, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(tree) = self.active_schema_tree() else {
-            return;
-        };
-
-        // Find the table entry in the schema tree
-        let table_entry = tree
+    /// The CREATE statement for a table, view, or materialized view of `connection_id`, from
+    /// that connection's schema tree.
+    pub(crate) fn table_ddl(
+        &self,
+        connection_id: ConnectionId,
+        schema: &str,
+        table: &str,
+    ) -> Option<String> {
+        let tree = self.schema_tree(connection_id)?;
+        let entry = tree
             .schemas
             .iter()
             .find(|s| s.info.name == schema)
@@ -3174,13 +3176,23 @@ impl ConnectionPanel {
                     .chain(s.views.iter())
                     .chain(s.materialized_views.iter())
                     .find(|t| t.info.name == table)
-            });
+            })?;
+        Some(Self::generate_ddl(entry))
+    }
 
-        let Some(entry) = table_entry else {
+    /// Show DDL for a table of `connection_id`. Each connection has its own schema tree, so
+    /// the object's own connection is used rather than the active one.
+    fn show_ddl(
+        &self,
+        connection_id: ConnectionId,
+        schema: &str,
+        table: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(ddl) = self.table_ddl(connection_id, schema, table) else {
             return;
         };
-
-        let ddl = Self::generate_ddl(entry);
 
         if let Some(workspace) = self.workspace.upgrade() {
             workspace.update(cx, |workspace, cx| {
@@ -3266,8 +3278,8 @@ impl ConnectionPanel {
         }
     }
 
-    /// Sequence DDL is read from the connection's own catalog. It is offered only for the
-    /// active connection until the DDL path stops depending on the active connection.
+    /// Sequence DDL is read from the connection's own catalog, so it works for any open
+    /// connection, not only the active one.
     fn show_sequence_ddl(
         &self,
         connection_id: ConnectionId,
@@ -3275,13 +3287,6 @@ impl ConnectionPanel {
         name: &str,
         cx: &mut Context<Self>,
     ) {
-        if self.active_connection_id() != Some(connection_id) {
-            self.notify_failure(
-                "Make this connection active to view its DDL.".to_string(),
-                cx,
-            );
-            return;
-        }
         let sql = format!(
             "SELECT format('CREATE SEQUENCE %I.%I AS %s START WITH %s INCREMENT BY %s \
              MINVALUE %s MAXVALUE %s CACHE %s%s;', schemaname, sequencename, data_type, \
@@ -3850,7 +3855,7 @@ impl ConnectionPanel {
                     .style(ButtonStyle::Subtle)
                     .label_size(LabelSize::XSmall)
                     .on_click(cx.listener(move |this, _, window, cx| {
-                        this.show_ddl(&schema_for_ddl, &table_for_ddl, window, cx);
+                        this.show_ddl(connection_id, &schema_for_ddl, &table_for_ddl, window, cx);
                     })),
             );
 
