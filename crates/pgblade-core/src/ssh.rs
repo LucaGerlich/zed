@@ -120,7 +120,9 @@ pub enum SshTunnelError {
     #[error("SSH tunnel failed to establish within timeout")]
     Timeout,
 
-    #[error("SSH {field} must not start with '-' or contain whitespace or control characters")]
+    #[error(
+        "SSH {field} must not start with '-' or contain control characters (host and username must not contain spaces)"
+    )]
     InvalidSetting { field: &'static str },
 }
 
@@ -136,7 +138,7 @@ fn tunnel_arguments(
     validate_setting("username", &config.username)?;
     let key_path = match &config.auth {
         SshAuth::KeyFile { path } => {
-            validate_setting("key path", path)?;
+            validate_key_path(path)?;
             Some(path.as_str())
         }
         SshAuth::Agent => None,
@@ -177,6 +179,15 @@ fn validate_setting(field: &'static str, value: &str) -> Result<(), SshTunnelErr
         .any(|character| character.is_whitespace() || character.is_control());
     if value.starts_with('-') || has_forbidden_character {
         return Err(SshTunnelError::InvalidSetting { field });
+    }
+    Ok(())
+}
+
+// The key path is its own argv entry (no shell), so spaces are harmless and common in macOS
+// paths; only a leading dash or control characters could change how ssh reads it.
+fn validate_key_path(path: &str) -> Result<(), SshTunnelError> {
+    if path.starts_with('-') || path.chars().any(char::is_control) {
+        return Err(SshTunnelError::InvalidSetting { field: "key path" });
     }
     Ok(())
 }
@@ -302,6 +313,34 @@ mod tests {
         assert!(matches!(
             arguments_for(&config),
             Err(SshTunnelError::InvalidSetting { field: "username" })
+        ));
+    }
+
+    #[test]
+    fn key_paths_with_spaces_are_passed_as_one_argument() {
+        let path = "/Users/me/My Keys/id_ed25519".to_string();
+        let config = config_with(
+            "bastion.example.com",
+            "deploy",
+            SshAuth::KeyFile { path: path.clone() },
+        );
+        let arguments = arguments_for(&config).expect("a key path with spaces is valid");
+        let key_index = arguments
+            .iter()
+            .position(|argument| argument == "-i")
+            .expect("key flag present");
+        assert_eq!(arguments.get(key_index + 1), Some(&path));
+
+        let config = config_with(
+            "bastion.example.com",
+            "deploy",
+            SshAuth::KeyFile {
+                path: "/keys/id\u{7}".to_string(),
+            },
+        );
+        assert!(matches!(
+            arguments_for(&config),
+            Err(SshTunnelError::InvalidSetting { field: "key path" })
         ));
     }
 
