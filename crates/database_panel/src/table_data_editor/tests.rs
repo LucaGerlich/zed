@@ -34,6 +34,8 @@ struct FakeSession {
     apply_failure: Mutex<Option<ApplyErrorKind>>,
     /// Rows the next page returns instead of the default two, then cleared.
     queued_rows: Mutex<Option<Vec<Vec<CellValue>>>>,
+    /// Column layout the next page reports with `queued_rows`, when it is not the default two.
+    queued_columns: Mutex<Option<Vec<ColumnMeta>>>,
 }
 
 impl FakeSession {
@@ -47,11 +49,17 @@ impl FakeSession {
             applied: Mutex::new(Vec::new()),
             apply_failure: Mutex::new(None),
             queued_rows: Mutex::new(None),
+            queued_columns: Mutex::new(None),
         })
     }
 
     fn queue_rows(&self, rows: Vec<Vec<CellValue>>) {
         *self.queued_rows.lock().expect("queued lock") = Some(rows);
+    }
+
+    fn queue_result(&self, columns: Vec<ColumnMeta>, rows: Vec<Vec<CellValue>>) {
+        *self.queued_columns.lock().expect("queued columns lock") = Some(columns);
+        self.queue_rows(rows);
     }
 
     fn fail_apply_with(&self, kind: ApplyErrorKind) {
@@ -133,8 +141,14 @@ impl DatabaseSession for FakeSession {
             .expect("queued lock")
             .take()
             .unwrap_or_else(|| rows(&[1, 2]));
+        let page_columns = self
+            .queued_columns
+            .lock()
+            .expect("queued columns lock")
+            .take()
+            .unwrap_or_else(columns);
         Ok(ExecutionOutcome::Rows {
-            columns: columns(),
+            columns: page_columns,
             rows: page,
             has_more: self.has_more,
             cursor,
@@ -245,6 +259,17 @@ fn column(name: &str, is_primary_key: bool, ordinal_position: i32) -> ColumnInfo
         is_primary_key,
         default_value: None,
         ordinal_position,
+        identity: false,
+        identity_always: false,
+        generated: false,
+    }
+}
+
+fn identity_always_column(name: &str, ordinal_position: i32) -> ColumnInfo {
+    ColumnInfo {
+        identity: true,
+        identity_always: true,
+        ..column(name, false, ordinal_position)
     }
 }
 
@@ -288,6 +313,42 @@ fn tree_with_constraints(
 
 fn tree_with_table(columns: Vec<ColumnInfo>, kind: TableKind) -> SchemaTree {
     tree_with_constraints(columns, kind, Vec::new())
+}
+
+fn identity_tree() -> SchemaTree {
+    tree_with_table(
+        vec![
+            column("id", true, 1),
+            column("status", false, 2),
+            identity_always_column("serial_id", 3),
+        ],
+        TableKind::Table,
+    )
+}
+
+fn identity_columns() -> Vec<ColumnMeta> {
+    let mut columns = columns();
+    columns.push(ColumnMeta {
+        name: "serial_id".to_string(),
+        type_name: "int8".to_string(),
+        nullable: false,
+    });
+    columns
+}
+
+fn identity_rows() -> Vec<Vec<CellValue>> {
+    vec![
+        vec![
+            CellValue::Integer(1),
+            CellValue::Text("open".to_string()),
+            CellValue::Integer(10),
+        ],
+        vec![
+            CellValue::Integer(2),
+            CellValue::Text("open".to_string()),
+            CellValue::Integer(20),
+        ],
+    ]
 }
 
 fn keyed_tree() -> SchemaTree {

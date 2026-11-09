@@ -293,3 +293,45 @@ async fn set_empty_string_saves_an_empty_string_not_null(cx: &mut TestAppContext
         applied[0][0]
     );
 }
+
+#[gpui::test]
+async fn an_always_identity_column_refuses_edits_inline(cx: &mut TestAppContext) {
+    let session = FakeSession::new(false);
+    session.queue_result(identity_columns(), identity_rows());
+    let (editor, cx) =
+        loaded_editor(cx, session.clone(), &identity_tree(), Environment::Local).await;
+    editor.update_in(cx, |editor, window, cx| {
+        editor.select_cell(0, 2, cx);
+        editor.begin_inline_edit(window, cx);
+        type_into_inline_edit(editor, "99", window, cx);
+        editor.commit_inline_edit(window, cx);
+        assert!(editor.pending.is_empty());
+        let message = editor.edit_message.as_deref().expect("an inline message");
+        assert!(
+            message.contains("is generated and cannot be edited"),
+            "{message}"
+        );
+    });
+}
+
+#[gpui::test]
+async fn inserts_leave_always_identity_columns_out(cx: &mut TestAppContext) {
+    let session = FakeSession::new(false);
+    session.queue_result(identity_columns(), identity_rows());
+    let (editor, cx) =
+        loaded_editor(cx, session.clone(), &identity_tree(), Environment::Local).await;
+    editor.update_in(cx, |editor, window, cx| {
+        editor.add_row(cx);
+        editor.select_cell(2, 0, cx);
+        editor.edit_active_cell(CellEdit::Value("7".to_string()), cx);
+        editor.select_cell(2, 1, cx);
+        editor.edit_active_cell(CellEdit::Value("new".to_string()), cx);
+        editor.save(window, cx);
+    });
+    cx.run_until_parked();
+
+    let applied = session.applied();
+    assert_eq!(applied.len(), 1);
+    assert!(applied[0][0].starts_with("INSERT INTO \"public\".\"orders\""));
+    assert!(!applied[0][0].contains("serial_id"), "{}", applied[0][0]);
+}

@@ -50,6 +50,12 @@ pub struct ColumnInfo {
     pub is_primary_key: bool,
     pub default_value: Option<String>,
     pub ordinal_position: i32,
+    /// `GENERATED { ALWAYS | BY DEFAULT } AS IDENTITY`.
+    pub identity: bool,
+    /// `GENERATED ALWAYS AS IDENTITY`, which rejects explicit values unless overridden.
+    pub identity_always: bool,
+    /// `GENERATED ALWAYS AS (expression) STORED`.
+    pub generated: bool,
 }
 
 /// Metadata about a constraint on a table.

@@ -5511,6 +5511,9 @@ mod tests {
             is_primary_key: true,
             default_value: None,
             ordinal_position: 1,
+            identity: false,
+            identity_always: false,
+            generated: false,
         }];
         let table_sql = connection_panel::qualified_table_name("pub\"lic", "we\"ird");
         let sql = crud_templates("we\"ird", &table_sql, Some(&columns));

@@ -116,7 +116,7 @@ const RELATIONS_SQL: &str = concat!(
 
 /// Read from pg_attribute rather than information_schema.columns, which leaves
 /// out materialized views. Columns: schema, relation, column, type, nullable,
-/// default, attnum, primary key.
+/// default, attnum, primary key, identity, identity always, generated.
 const COLUMNS_SQL: &str = concat!(
     "SELECT n.nspname::text, c.relname::text, a.attname::text, \
             format_type(a.atttypid, a.atttypmod), NOT a.attnotnull, \
@@ -124,7 +124,8 @@ const COLUMNS_SQL: &str = concat!(
             EXISTS ( \
                 SELECT 1 FROM pg_constraint con \
                 WHERE con.conrelid = c.oid AND con.contype = 'p' AND a.attnum = ANY(con.conkey) \
-            ) \
+            ), \
+            a.attidentity IN ('a', 'd'), a.attidentity = 'a', a.attgenerated = 's' \
      FROM pg_attribute a \
      JOIN pg_class c ON c.oid = a.attrelid \
      JOIN pg_namespace n ON n.oid = c.relnamespace \
@@ -420,6 +421,9 @@ fn column_from_row(row: &Row) -> ColumnInfo {
         is_primary_key: row.get(7),
         default_value: row.get(5),
         ordinal_position: row.get(6),
+        identity: row.get(8),
+        identity_always: row.get(9),
+        generated: row.get(10),
     }
 }
 

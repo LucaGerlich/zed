@@ -34,9 +34,9 @@ fn editable_columns(columns: &[ColumnInfo]) -> Vec<EditableColumn> {
             type_name: column.data_type.clone(),
             nullable: column.nullable,
             has_default: column.default_value.is_some(),
-            // The schema tree does not record generated columns, so none are flagged here. The
-            // server rejects a statement that writes one, and that error is shown inline.
-            generated: false,
+            // Always-identity columns reject explicit values, so they are read-only like
+            // generated ones. BY DEFAULT identity accepts an explicit value and stays editable.
+            generated: column.generated || column.identity_always,
         })
         .collect()
 }
