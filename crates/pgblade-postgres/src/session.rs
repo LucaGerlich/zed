@@ -221,12 +221,16 @@ impl PostgresSession {
             Ok(Ok(value)) => Ok(value),
             Ok(Err(error)) if user.is_closed() => {
                 tracing::warn!(%error, "user connection closed during an operation");
-                Err(user.reset_if_current(&started_on))
+                Err(user.reset_if_current(&started_on).unwrap_or(error))
             }
             Ok(Err(error)) => Err(error),
             Err(join_error) => {
                 tracing::error!(%join_error, "user operation task failed");
-                Err(user.reset_if_current(&started_on))
+                Err(user
+                    .reset_if_current(&started_on)
+                    .unwrap_or(QueryError::ConnectionReset {
+                        transaction_rolled_back: false,
+                    }))
             }
         }
     }
@@ -329,14 +333,21 @@ impl DatabaseSession for PostgresSession {
             Ok(Ok(affected)) => Ok(affected),
             Ok(Err(error)) if user.is_closed() => {
                 tracing::warn!(%error, "user connection closed during a change batch");
-                Err(reset_batch_error(error, user.reset_if_current(&started_on)))
+                match user.reset_if_current(&started_on) {
+                    Some(reset) => Err(reset_batch_error(error, reset)),
+                    None => Err(surface_inner_reset(error)),
+                }
             }
             Ok(Err(error)) => Err(error),
             Err(join_error) => {
                 tracing::error!(%join_error, "change batch task failed");
                 Err(control_error(
                     "runtime task",
-                    ApplyErrorKind::Query(user.reset_if_current(&started_on)),
+                    ApplyErrorKind::Query(user.reset_if_current(&started_on).unwrap_or(
+                        QueryError::ConnectionReset {
+                            transaction_rolled_back: false,
+                        },
+                    )),
                 ))
             }
         }
@@ -387,16 +398,17 @@ impl DatabaseSession for PostgresSession {
         };
         let token = self.user.client()?.cancel_token();
         let tls = self.user.connector.tls_connector();
-        // Narrows the window in which the statement can finish before the signal is sent.
-        // The server applies a cancel to whatever is running when it arrives, so this is
-        // best-effort; the check only prevents the common late cancel.
-        if !self.user.operations.is_running(generation) {
-            return Ok(());
-        }
+        let operations = self.user.operations.clone();
         // Cancel must run on the tokio runtime because it opens
         // a new TCP connection to send the cancel signal.
         self.runtime
             .spawn(async move {
+                // Checked as late as possible: the server applies a cancel to whatever is
+                // running when the signal arrives, and the protocol cannot name a statement,
+                // so a small window remains between this check and the signal landing.
+                if !operations.is_running(generation) {
+                    return Ok(());
+                }
                 match tls {
                     Some(connector) => token.cancel_query(connector).await,
                     None => token.cancel_query(NoTls).await,
@@ -454,6 +466,20 @@ fn reset_batch_error(error: ApplyError, reset: QueryError) -> ApplyError {
         statement: error.statement,
         kind: ApplyErrorKind::Query(reset),
     }
+}
+
+// The batch already reset the connection itself (a failed rollback); that reset knows whether
+// a transaction was lost, so it is reported as the batch's error.
+fn surface_inner_reset(error: ApplyError) -> ApplyError {
+    let reset = match &error.kind {
+        ApplyErrorKind::Query(reset @ QueryError::ConnectionReset { .. })
+        | ApplyErrorKind::RollbackFailed {
+            rollback: reset @ QueryError::ConnectionReset { .. },
+            ..
+        } => reset.clone(),
+        _ => return error,
+    };
+    reset_batch_error(error, reset)
 }
 
 fn no_open_cursor_error() -> QueryError {
@@ -592,12 +618,7 @@ mod tests {
 
         let reset = session.user.reset_if_current(&stale);
 
-        assert!(matches!(
-            reset,
-            QueryError::ConnectionReset {
-                transaction_rolled_back: true
-            }
-        ));
+        assert!(reset.is_none());
         assert!(!session.user.is_closed());
         assert!(!session.user.broken.load(Ordering::SeqCst));
     }

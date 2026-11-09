@@ -85,9 +85,9 @@ pub(super) fn legacy_password_migrations(
 impl ConnectionPanel {
     pub(super) fn start_legacy_password_migration(&mut self, cx: &mut Context<Self>) {
         let loaded = self.storage.load_legacy_passwords();
-        // Loading discards undecodable rows; scrub their old copies before anything else.
-        // ponytail: synchronous VACUUM of the small connections database, move it off the UI
-        // thread if the database ever grows.
+        // Loading discards undecodable rows, so their old copies are scrubbed right away. The
+        // VACUUM runs synchronously because the connections database is tiny; it belongs on a
+        // background connection if that database ever grows.
         self.storage.scrub_legacy_copies();
         match loaded {
             Ok(legacy) => {

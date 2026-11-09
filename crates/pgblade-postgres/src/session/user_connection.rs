@@ -49,17 +49,13 @@ impl UserConnection {
 
     /// Drops the connection an operation failed on, but only while it is still the current one.
     /// A late failure from a client that was already replaced must not drop the fresh one.
-    pub(super) fn reset_if_current(&self, failed_on: &Arc<Client>) -> QueryError {
+    /// `None` when the client was already replaced: whoever reset it reported whether a
+    /// transaction was lost, so the caller keeps that error instead of guessing.
+    pub(super) fn reset_if_current(&self, failed_on: &Arc<Client>) -> Option<QueryError> {
         let is_current = self
             .current_client()
             .is_some_and(|current| Arc::ptr_eq(&current, failed_on));
-        if is_current {
-            self.reset_after_loss()
-        } else {
-            QueryError::ConnectionReset {
-                transaction_rolled_back: true,
-            }
-        }
+        is_current.then(|| self.reset_after_loss())
     }
 
     /// Drops the connection after a failed ROLLBACK of a transaction this session opened. The
