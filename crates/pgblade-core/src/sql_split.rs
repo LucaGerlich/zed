@@ -339,6 +339,24 @@ pub(crate) struct LexToken {
     pub(crate) closed: bool,
 }
 
+/// The exact text of every literal, dollar-quoted body, quoted identifier and comment,
+/// in source order. Formatting must leave this list unchanged.
+pub fn protected_tokens(source: &str) -> Vec<String> {
+    lex(source)
+        .into_iter()
+        .filter(|token| {
+            matches!(
+                token.kind,
+                LexKind::StringLiteral
+                    | LexKind::DollarQuoted
+                    | LexKind::QuotedIdentifier
+                    | LexKind::Comment
+            )
+        })
+        .map(|token| source[token.range].to_string())
+        .collect()
+}
+
 /// Tokenizes with the same delimiter rules as `split_statements`.
 pub(crate) fn lex(source: &str) -> Vec<LexToken> {
     let bytes = source.as_bytes();
@@ -445,6 +463,22 @@ mod tests {
             .iter()
             .map(|span| span.text(source))
             .collect()
+    }
+
+    #[test]
+    fn protected_tokens_lists_literals_bodies_identifiers_and_comments_in_order() {
+        let source = "select E'\\n', 'it''s', \"MixedCase\" -- c\n/* a /* b */ c */ $$ x $$ from t";
+        assert_eq!(
+            protected_tokens(source),
+            vec![
+                "E'\\n'",
+                "'it''s'",
+                "\"MixedCase\"",
+                "-- c",
+                "/* a /* b */ c */",
+                "$$ x $$",
+            ]
+        );
     }
 
     #[test]

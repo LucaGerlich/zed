@@ -17,13 +17,13 @@ mod result_panel;
 mod sql_completion;
 pub mod sql_completion_provider;
 mod sql_error_position;
+mod sql_format;
 mod table_data_editor;
 
 use std::rc::Rc;
 use std::sync::Arc;
 
-use editor::Editor;
-use editor::actions::SelectAll;
+use editor::{Editor, MultiBufferOffset};
 use gpui::{
     App, AppContext as _, ClipboardItem, Context, Entity, Focusable as _, PromptLevel, Window,
     actions,
@@ -220,8 +220,8 @@ pub fn init(cx: &mut App) {
             });
 
             // Register the FormatSql action on the workspace
-            workspace.register_action(|workspace, _: &FormatSql, window, cx| {
-                format_sql_action(workspace, window, cx);
+            workspace.register_action(|workspace, _: &FormatSql, _window, cx| {
+                format_sql_action(workspace, cx);
             });
 
             // Register the ViewHistory action on the workspace
@@ -1420,31 +1420,73 @@ fn explain_analyze_action(
     );
 }
 
-/// Format the SQL in the active editor using sqlformat.
-fn format_sql_action(workspace: &mut Workspace, window: &mut Window, cx: &mut Context<Workspace>) {
+/// Formats the selection, else the statement at the cursor, else the whole buffer when it
+/// holds exactly one statement. Only that byte range is replaced, in one edit, so undo
+/// restores it. Refused formats leave the buffer untouched.
+fn format_sql_action(workspace: &mut Workspace, cx: &mut Context<Workspace>) {
     let Some(active_item) = workspace.active_item(cx) else {
         return;
     };
     let Some(editor) = active_item.act_as::<Editor>(cx) else {
         return;
     };
-    let text = editor.read(cx).text(cx);
-    if text.trim().is_empty() {
+    if !is_sql_editor(editor.read(cx), cx) {
         return;
     }
 
-    let options = sqlformat::FormatOptions {
-        indent: sqlformat::Indent::Spaces(4),
-        uppercase: true,
-        lines_between_queries: 2,
+    let (text, selection, cursor, _) = statement_source_from_editor(&editor, cx);
+    let Some(range) = format_target_range(&text, selection, cursor) else {
+        workspace.show_toast(
+            workspace::Toast::new(
+                workspace::notifications::NotificationId::unique::<sql_format::FormatRefusal>(),
+                "No SQL statement to format at cursor".to_string(),
+            ),
+            cx,
+        );
+        return;
+    };
+    let Some(target) = text.get(range.clone()) else {
+        return;
+    };
+    let formatted = match sql_format::format_statement(target) {
+        Ok(formatted) => formatted,
+        Err(refusal) => {
+            workspace.show_toast(
+                workspace::Toast::new(
+                    workspace::notifications::NotificationId::unique::<sql_format::FormatRefusal>(),
+                    refusal.to_string(),
+                ),
+                cx,
+            );
+            return;
+        }
     };
 
-    let formatted = sqlformat::format(&text, &sqlformat::QueryParams::None, options);
-
     editor.update(cx, |editor, cx| {
-        editor.select_all(&SelectAll, window, cx);
-        editor.insert(&formatted, window, cx);
+        editor.edit(
+            [(
+                MultiBufferOffset(range.start)..MultiBufferOffset(range.end),
+                formatted,
+            )],
+            cx,
+        );
     });
+}
+
+/// `selection` is a non-empty byte range; otherwise the cursor's statement, or the whole
+/// buffer when it is a single statement.
+fn format_target_range(
+    text: &str,
+    selection: Option<std::ops::Range<usize>>,
+    cursor: usize,
+) -> Option<std::ops::Range<usize>> {
+    if let Some(range) = selection {
+        return Some(range);
+    }
+    if let Some(span) = pgblade_core::sql_split::statement_at(text, cursor) {
+        return Some(span.range);
+    }
+    (pgblade_core::sql_split::split_statements(text).len() == 1).then_some(0..text.len())
 }
 
 /// Show recent query history in the result panel.
@@ -5453,6 +5495,15 @@ fn partition_template_action(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn format_target_prefers_selection_then_cursor_statement_then_single_buffer() {
+        let text = "select 1; select 2";
+        assert_eq!(format_target_range(text, Some(2..5), 0), Some(2..5));
+        assert_eq!(format_target_range(text, None, 12), Some(10..18));
+        assert_eq!(format_target_range("select 1", None, 99), Some(0..8));
+        assert_eq!(format_target_range("select 1\n\n", None, 10), Some(0..10));
+    }
 
     const THREE_STATEMENTS: &str = "SELECT 1;\nSELECT 2;\nSELECT 3;";
 
