@@ -677,8 +677,10 @@ async fn open_cursor_keeps_panel_busy_until_closed(cx: &mut TestAppContext) {
     assert!(panel.read_with(cx, |panel, _| panel.is_busy_or_owns_cursor()));
 
     panel.update(cx, |panel, cx| panel.close_tab(0, cx));
-    wait_until(cx, &panel, |panel| !panel.is_busy_or_owns_cursor());
+    wait_until(cx, &panel, |_| session.closes() == 1);
+    cx.run_until_parked();
     assert_eq!(session.closes(), 1);
+    assert!(!panel.read_with(cx, |panel, _| panel.is_busy_or_owns_cursor()));
 }
 
 #[gpui::test]
@@ -731,7 +733,8 @@ async fn closing_owner_tab_during_load_more_closes_cursor(cx: &mut TestAppContex
     panel.update(cx, |panel, cx| panel.close_tab(0, cx));
     release.send(()).ok();
     wait_until(cx, &panel, idle);
-
+    wait_until(cx, &panel, |_| session.closes() == 1);
+    cx.run_until_parked();
     assert_eq!(session.closes(), 1);
     panel.read_with(cx, |panel, _| assert!(panel.cursor_owner.is_none()));
 }
@@ -777,6 +780,8 @@ async fn cancel_after_paged_statement_closes_its_cursor(cx: &mut TestAppContext)
     panel.update(cx, |panel, cx| panel.cancel_active(cx));
     release.send(()).ok();
     wait_until(cx, &panel, idle);
+    wait_until(cx, &panel, |_| session.closes() == 1);
+    cx.run_until_parked();
 
     assert_eq!(
         session.executed(),
