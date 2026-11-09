@@ -167,7 +167,6 @@ members = [
     "crates/paths",
     "crates/pgblade-core",
     "crates/pgblade-postgres",
-    "crates/pgblade-security",
     "crates/picker",
     "crates/picker_preview",
     "crates/platform_title_bar",
@@ -448,7 +447,6 @@ paths = { path = "crates/paths" }
 perf = { path = "tooling/perf", default-features = false }
 pgblade-core = { path = "crates/pgblade-core" }
 pgblade-postgres = { path = "crates/pgblade-postgres" }
-pgblade-security = { path = "crates/pgblade-security" }
 picker = { path = "crates/picker" }
 picker_preview = { path = "crates/picker_preview" }
 platform_title_bar = { path = "crates/platform_title_bar" }
@@ -694,7 +692,6 @@ jsonschema = { version = "0.51", default-features = false }
 jsonwebtoken = { version = "10.0", default-features = false }
 jupyter-protocol = "1.4.0"
 jupyter-websocket-client = "1.1.0"
-keyring = "3"
 libc = "0.2"
 libsqlite3-sys = { version = "0.30.1", features = ["bundled"] }
 libwebrtc = "0.3.26"

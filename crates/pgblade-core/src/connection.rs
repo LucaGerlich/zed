@@ -122,9 +122,9 @@ pub struct ConnectionProfile {
 }
 
 impl ConnectionProfile {
-    /// Service key used for keychain credential storage.
-    pub fn keychain_service_key(&self) -> String {
-        format!("pgblade:{}", self.id.0)
+    /// URL key under which the connection password lives in the OS credentials store.
+    pub fn credentials_url(&self) -> String {
+        format!("pgblade://{}", self.id.0)
     }
 }
 

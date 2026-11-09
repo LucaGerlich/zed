@@ -4660,6 +4660,7 @@ dependencies = [
  "anyhow",
  "async-trait",
  "chrono",
+ "credentials_provider",
  "dirs",
  "editor",
  "futures 0.3.34",
@@ -4667,7 +4668,6 @@ dependencies = [
  "language",
  "pgblade-core",
  "pgblade-postgres",
- "pgblade-security",
  "picker",
  "project",
  "serde",
@@ -4678,6 +4678,7 @@ dependencies = [
  "tracing",
  "ui",
  "workspace",
+ "zed_credentials_provider",
 ]
 
 [[package]]
@@ -9502,16 +9503,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "keyring"
-version = "3.6.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "eebcc3aff044e5944a8fbaf69eb277d11986064cba30c468730e8b9909fb551c"
-dependencies = [
- "log",
- "zeroize",
-]
-
-[[package]]
 name = "khronos-egl"
 version = "6.0.0"
 source = "git+https://github.com/zed-industries/khronos-egl?rev=42214b36347b108fd9630ca6254b96dde59e04fe#42214b36347b108fd9630ca6254b96dde59e04fe"
@@ -13412,6 +13403,7 @@ dependencies = [
  "serde_json",
  "sqlparser",
  "thiserror 2.0.17",
+ "tracing",
  "uuid",
 ]
 
@@ -13430,16 +13422,6 @@ dependencies = [
  "tokio-postgres",
  "tracing",
  "uuid",
-]
-
-[[package]]
-name = "pgblade-security"
-version = "0.1.0"
-dependencies = [
- "keyring",
- "pgblade-core",
- "thiserror 2.0.17",
- "tracing",
 ]
 
 [[package]]

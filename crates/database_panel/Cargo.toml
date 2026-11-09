@@ -8,7 +8,8 @@ license = "GPL-3.0-or-later"
 [dependencies]
 pgblade-core.workspace = true
 pgblade-postgres.workspace = true
-pgblade-security.workspace = true
+credentials_provider.workspace = true
+zed_credentials_provider.workspace = true
 anyhow.workspace = true
 dirs.workspace = true
 editor.workspace = true

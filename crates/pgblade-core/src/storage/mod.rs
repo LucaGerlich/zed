@@ -167,43 +167,138 @@ impl StorageManager {
         Ok(())
     }
 
-    /// Store a password for a connection (base64 encoded, not plaintext).
-    pub fn save_password(
+    /// Returns passwords still held in the legacy SQLite `password` column,
+    /// decoded from base64. Rows that cannot be decoded are logged and skipped.
+    pub fn load_legacy_passwords(&self) -> Result<Vec<LegacyPassword>, StorageError> {
+        let mut statement = self
+            .conn
+            .prepare("SELECT id, password FROM connections WHERE password <> ''")?;
+        let rows = statement
+            .query_map([], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+
+        Ok(rows
+            .into_iter()
+            .filter_map(|(id_text, encoded)| {
+                let legacy = decode_legacy_row(&id_text, &encoded);
+                if legacy.is_none() {
+                    tracing::warn!(connection_id = %id_text, "skipping undecodable legacy password");
+                }
+                legacy
+            })
+            .collect())
+    }
+
+    /// Empties the legacy password column for a connection once its password
+    /// has been moved to the OS credentials store.
+    pub fn clear_legacy_password(
         &self,
         id: &crate::connection::ConnectionId,
-        password: &str,
     ) -> Result<(), StorageError> {
-        use base64::Engine;
-        let encoded = base64::engine::general_purpose::STANDARD.encode(password);
         self.conn.execute(
-            "UPDATE connections SET password = ?1 WHERE id = ?2",
-            rusqlite::params![encoded, id.0.to_string()],
+            "UPDATE connections SET password = '' WHERE id = ?1",
+            rusqlite::params![id.0.to_string()],
         )?;
         Ok(())
     }
+}
 
-    /// Retrieve a stored password for a connection (base64 decoded).
-    pub fn load_password(
-        &self,
-        id: &crate::connection::ConnectionId,
-    ) -> Result<Option<String>, StorageError> {
-        use base64::Engine;
-        let result = self.conn.query_row(
-            "SELECT password FROM connections WHERE id = ?1",
-            rusqlite::params![id.0.to_string()],
-            |row| row.get::<_, String>(0),
-        );
-        match result {
-            Ok(encoded) if !encoded.is_empty() => {
-                let decoded = base64::engine::general_purpose::STANDARD
-                    .decode(&encoded)
-                    .ok()
-                    .and_then(|bytes| String::from_utf8(bytes).ok());
-                Ok(decoded)
-            }
-            Ok(_) => Ok(None),
-            Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
-            Err(e) => Err(StorageError::Database(e)),
+/// A password that an older build wrote into the SQLite `password` column.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LegacyPassword {
+    pub id: crate::connection::ConnectionId,
+    pub password: String,
+}
+
+fn decode_legacy_row(id_text: &str, encoded: &str) -> Option<LegacyPassword> {
+    use base64::Engine;
+    let uuid = uuid::Uuid::parse_str(id_text).ok()?;
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(encoded)
+        .ok()?;
+    let password = String::from_utf8(bytes).ok()?;
+    Some(LegacyPassword {
+        id: crate::connection::ConnectionId(uuid),
+        password,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use base64::Engine;
+
+    use crate::connection::{ConnectionId, ConnectionProfile, Environment, SshConfig, SslMode};
+
+    use super::StorageManager;
+
+    fn test_profile() -> ConnectionProfile {
+        ConnectionProfile {
+            id: ConnectionId::new(),
+            name: "Test DB".to_string(),
+            host: "localhost".to_string(),
+            port: 5432,
+            database: "testdb".to_string(),
+            username: "postgres".to_string(),
+            environment: Environment::Development,
+            ssl_mode: SslMode::Prefer,
+            ssl_root_cert: None,
+            read_only_default: false,
+            ssh: SshConfig::default(),
         }
+    }
+
+    #[test]
+    fn saving_a_connection_never_writes_the_legacy_password_column() {
+        let storage = StorageManager::in_memory().unwrap();
+        storage.save_connection(&test_profile()).unwrap();
+
+        assert!(storage.load_legacy_passwords().unwrap().is_empty());
+    }
+
+    #[test]
+    fn legacy_password_is_listed_decoded_and_then_cleared() {
+        let storage = StorageManager::in_memory().unwrap();
+        let profile = test_profile();
+        storage.save_connection(&profile).unwrap();
+        let encoded = base64::engine::general_purpose::STANDARD.encode("s3cret");
+        storage
+            .connection()
+            .execute(
+                "UPDATE connections SET password = ?1 WHERE id = ?2",
+                rusqlite::params![encoded, profile.id.0.to_string()],
+            )
+            .unwrap();
+
+        let legacy = storage.load_legacy_passwords().unwrap();
+        assert_eq!(legacy.len(), 1);
+        assert_eq!(legacy[0].id, profile.id);
+        assert_eq!(legacy[0].password, "s3cret");
+
+        storage.clear_legacy_password(&profile.id).unwrap();
+
+        assert!(storage.load_legacy_passwords().unwrap().is_empty());
+        let column: String = storage
+            .connection()
+            .query_row("SELECT password FROM connections", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(column, "");
+    }
+
+    #[test]
+    fn undecodable_legacy_password_is_skipped() {
+        let storage = StorageManager::in_memory().unwrap();
+        let profile = test_profile();
+        storage.save_connection(&profile).unwrap();
+        storage
+            .connection()
+            .execute(
+                "UPDATE connections SET password = '!!not base64!!' WHERE id = ?1",
+                rusqlite::params![profile.id.0.to_string()],
+            )
+            .unwrap();
+
+        assert!(storage.load_legacy_passwords().unwrap().is_empty());
     }
 }

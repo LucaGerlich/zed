@@ -17,11 +17,9 @@ use pgblade_core::connection::{ConnectionProfile, Environment, SshAuth, SshConfi
 use pgblade_core::driver::{DatabaseDriver, DatabaseSession};
 use pgblade_core::error::QueryError;
 use pgblade_core::schema::{SchemaTree, TableEntry, TableKind};
-use pgblade_core::security::CredentialStore;
 use pgblade_core::ssh::SshTunnel;
-use pgblade_core::storage::StorageManager;
+use pgblade_core::storage::{LegacyPassword, StorageManager};
 use pgblade_postgres::PostgresDriver;
-use pgblade_security::KeychainStore;
 
 use crate::ResultPanel;
 use crate::SqlCompletionProvider;
@@ -277,6 +275,37 @@ fn classify_ping(
 
 actions!(database_panel, [ToggleFocus, AddConnection]);
 
+/// A password still held in the legacy SQLite column, with the profile data
+/// needed to write it into the credentials store.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct LegacyPasswordMigration {
+    id: pgblade_core::connection::ConnectionId,
+    credentials_url: String,
+    username: String,
+    password: String,
+}
+
+/// Pairs each legacy password with its saved profile. Entries without a
+/// profile, or with an empty password, need no migration.
+fn legacy_password_migrations(
+    profiles: &[ConnectionProfile],
+    legacy: &[LegacyPassword],
+) -> Vec<LegacyPasswordMigration> {
+    legacy
+        .iter()
+        .filter(|entry| !entry.password.is_empty())
+        .filter_map(|entry| {
+            let profile = profiles.iter().find(|profile| profile.id == entry.id)?;
+            Some(LegacyPasswordMigration {
+                id: entry.id,
+                credentials_url: profile.credentials_url(),
+                username: profile.username.clone(),
+                password: entry.password.clone(),
+            })
+        })
+        .collect()
+}
+
 pub fn register(workspace: &mut Workspace) {
     workspace.register_action(|workspace, _: &ToggleFocus, window, cx| {
         workspace.toggle_panel_focus::<ConnectionPanel>(window, cx);
@@ -305,7 +334,6 @@ pub struct ConnectionPanel {
     ssh_auth: SshAuth,
     // Storage
     storage: StorageManager,
-    credential_store: KeychainStore,
     // Database connection
     runtime: Arc<Runtime>,
     driver: PostgresDriver,
@@ -343,6 +371,14 @@ impl ConnectionPanel {
         });
 
         let saved = storage.load_connections().unwrap_or_default();
+        let legacy_passwords = storage.load_legacy_passwords().unwrap_or_else(|error| {
+            tracing::error!("failed to read legacy connection passwords: {error}");
+            Vec::new()
+        });
+        let migrations = legacy_password_migrations(&saved, &legacy_passwords);
+        if !migrations.is_empty() {
+            Self::spawn_legacy_password_migration(migrations, cx);
+        }
 
         let host_editor = cx.new(|cx| {
             let mut editor = Editor::single_line(window, cx);
@@ -430,7 +466,6 @@ impl ConnectionPanel {
             ssh_key_editor,
             ssh_auth: SshAuth::Agent,
             storage,
-            credential_store: KeychainStore::new(),
             runtime,
             driver,
             session: None,
@@ -533,29 +568,105 @@ impl ConnectionPanel {
             ssh,
         };
 
-        // Check for duplicates
-        if let Ok(Some(existing_id)) = self.storage.find_duplicate(&profile) {
-            let mut updated = profile.clone();
-            updated.id = existing_id;
-            let _ = self.storage.save_connection(&updated);
-            let _ = self.storage.save_password(&updated.id, &password);
-            let _ = self
-                .credential_store
-                .store(&updated.keychain_service_key(), &password);
-        } else {
-            let _ = self.storage.save_connection(&profile);
-            let _ = self.storage.save_password(&profile.id, &password);
-            let _ = self
-                .credential_store
-                .store(&profile.keychain_service_key(), &password);
+        let profile = match self.storage.find_duplicate(&profile) {
+            Ok(Some(existing_id)) => ConnectionProfile {
+                id: existing_id,
+                ..profile
+            },
+            Ok(None) => profile,
+            Err(error) => {
+                self.error_message =
+                    Some(format!("Could not check for existing connections: {error}"));
+                cx.notify();
+                return;
+            }
+        };
+
+        if let Err(error) = self.storage.save_connection(&profile) {
+            self.error_message = Some(format!("Could not save connection: {error}"));
+            cx.notify();
+            return;
         }
 
         self.saved_connections = self.storage.load_connections().unwrap_or_default();
-        self.show_form = false;
-        cx.notify();
+        self.store_password_and_connect(profile, password, cx);
+    }
 
-        // Connect to the database
-        self.connect(profile, password, cx);
+    /// Writes the password to the OS credentials store, then connects. The form
+    /// stays open with an error if the store refuses the write.
+    fn store_password_and_connect(
+        &mut self,
+        profile: ConnectionProfile,
+        password: String,
+        cx: &mut Context<Self>,
+    ) {
+        let provider = zed_credentials_provider::global(cx);
+        cx.spawn(async move |this, cx| {
+            let written = provider
+                .write_credentials(
+                    &profile.credentials_url(),
+                    &profile.username,
+                    password.as_bytes(),
+                    cx,
+                )
+                .await;
+            this.update(cx, |panel, cx| match written {
+                Ok(()) => {
+                    panel.show_form = false;
+                    panel.connect(profile, password, cx);
+                }
+                Err(error) => {
+                    tracing::error!("failed to store connection password: {error}");
+                    panel.error_message = Some(format!(
+                        "Could not store the password in the keychain: {error}"
+                    ));
+                    cx.notify();
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Moves legacy SQLite passwords into the credentials store. A row is only
+    /// cleared after its write succeeds, so a failed write is retried next launch.
+    fn spawn_legacy_password_migration(
+        migrations: Vec<LegacyPasswordMigration>,
+        cx: &mut Context<Self>,
+    ) {
+        let provider = zed_credentials_provider::global(cx);
+        cx.spawn(async move |this, cx| {
+            for migration in migrations {
+                let written = provider
+                    .write_credentials(
+                        &migration.credentials_url,
+                        &migration.username,
+                        migration.password.as_bytes(),
+                        cx,
+                    )
+                    .await;
+                if let Err(error) = written {
+                    tracing::warn!(
+                        connection_id = %migration.id.0,
+                        "keeping legacy password for retry: {error}"
+                    );
+                    continue;
+                }
+                match this.update(cx, |panel, _| {
+                    panel.storage.clear_legacy_password(&migration.id)
+                }) {
+                    Ok(Ok(())) => {}
+                    Ok(Err(error)) => {
+                        tracing::error!("failed to clear legacy password: {error}");
+                    }
+                    Err(error) => {
+                        tracing::error!("connection panel dropped during migration: {error}");
+                        break;
+                    }
+                }
+            }
+        })
+        .detach();
     }
 
     fn test_connection(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
@@ -613,32 +724,60 @@ impl ConnectionPanel {
         .detach();
     }
 
-    fn connect_saved(&mut self, index: usize, _window: &mut Window, cx: &mut Context<Self>) {
+    fn connect_saved(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
         let Some(profile) = self.saved_connections.get(index).cloned() else {
             return;
         };
 
-        // Try SQLite first (reliable), then keychain as fallback
-        let password = self
-            .storage
-            .load_password(&profile.id)
-            .ok()
-            .flatten()
-            .or_else(|| {
-                let key = profile.keychain_service_key();
-                self.credential_store.retrieve(&key).ok().flatten()
+        let provider = zed_credentials_provider::global(cx);
+        let credentials_url = profile.credentials_url();
+        cx.spawn_in(window, async move |this, cx| {
+            let stored = provider.read_credentials(&credentials_url, cx).await;
+            this.update_in(cx, |panel, window, cx| {
+                panel.finish_connect_saved(profile, stored, window, cx);
             })
-            .unwrap_or_default();
+            .ok();
+        })
+        .detach();
+    }
 
-        if password.is_empty() {
-            tracing::warn!("No password found for connection {}", profile.name);
-            self.error_message =
-                Some("No password found. Please edit the connection and re-enter.".to_string());
-            cx.notify();
-            return;
+    fn finish_connect_saved(
+        &mut self,
+        profile: ConnectionProfile,
+        stored: anyhow::Result<Option<(String, Vec<u8>)>>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match stored {
+            Ok(Some((_, password_bytes))) => match String::from_utf8(password_bytes) {
+                Ok(password) if !password.is_empty() => self.connect(profile, password, cx),
+                _ => self.prompt_for_password(&profile, window, cx),
+            },
+            Ok(None) => self.prompt_for_password(&profile, window, cx),
+            Err(error) => {
+                tracing::error!("failed to read connection password: {error}");
+                self.error_message = Some(format!(
+                    "Could not read the password from the keychain: {error}"
+                ));
+                cx.notify();
+            }
         }
+    }
 
-        self.connect(profile, password, cx);
+    /// Opens the form for a connection whose password is missing from the store.
+    fn prompt_for_password(
+        &mut self,
+        profile: &ConnectionProfile,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.prefill_form_from_profile(profile, window, cx);
+        self.show_form = true;
+        self.error_message = Some(format!(
+            "No saved password for {}. Enter it to connect.",
+            profile.name
+        ));
+        cx.notify();
     }
 
     fn prefill_form_from_profile(
@@ -725,7 +864,6 @@ impl ConnectionPanel {
         let driver = self.driver.clone();
         let runtime = self.runtime.clone();
         let connect_profile = profile.clone();
-        let password_for_save = password.clone();
 
         cx.spawn(async move |this, cx| {
             let result = runtime
@@ -739,8 +877,6 @@ impl ConnectionPanel {
                         panel.session = Some(session);
                         panel.connected_profile = Some(profile.clone());
                         panel.connected_at = Some(std::time::Instant::now());
-                        // Ensure password is stored in SQLite for next time
-                        let _ = panel.storage.save_password(&profile.id, &password_for_save);
                         tracing::info!("database connection established");
                         cx.emit(PanelEvent::Activate);
                         cx.notify();
@@ -1060,14 +1196,36 @@ impl ConnectionPanel {
     }
 
     fn delete_connection(&mut self, index: usize, cx: &mut Context<Self>) {
-        if let Some(conn) = self.saved_connections.get(index) {
-            let id = conn.id;
-            let key = conn.keychain_service_key();
-            let _ = self.storage.delete_connection(&id);
-            let _ = self.credential_store.delete(&key);
-            self.saved_connections = self.storage.load_connections().unwrap_or_default();
+        let Some(conn) = self.saved_connections.get(index) else {
+            return;
+        };
+        let id = conn.id;
+        let credentials_url = conn.credentials_url();
+        if let Err(error) = self.storage.delete_connection(&id) {
+            self.error_message = Some(format!("Could not delete connection: {error}"));
             cx.notify();
+            return;
         }
+        self.saved_connections = self.storage.load_connections().unwrap_or_default();
+        Self::delete_stored_password(credentials_url, cx);
+        cx.notify();
+    }
+
+    fn delete_stored_password(credentials_url: String, cx: &mut Context<Self>) {
+        let provider = zed_credentials_provider::global(cx);
+        cx.spawn(async move |this, cx| {
+            if let Err(error) = provider.delete_credentials(&credentials_url, cx).await {
+                tracing::warn!("failed to delete connection password: {error}");
+                this.update(cx, |panel, cx| {
+                    panel.error_message = Some(format!(
+                        "Connection was deleted but its keychain password could not be removed: {error}"
+                    ));
+                    cx.notify();
+                })
+                .ok();
+            }
+        })
+        .detach();
     }
 
     fn is_expanded(&self, node_id: &str) -> bool {
@@ -3287,7 +3445,13 @@ impl Panel for ConnectionPanel {
 
 #[cfg(test)]
 mod tests {
-    use super::{qualified_name_sql, sql_string_literal};
+    use super::{
+        LegacyPasswordMigration, legacy_password_migrations, qualified_name_sql, sql_string_literal,
+    };
+    use pgblade_core::connection::{
+        ConnectionId, ConnectionProfile, Environment, SshConfig, SslMode,
+    };
+    use pgblade_core::storage::LegacyPassword;
 
     #[test]
     fn qualified_name_quotes_each_part_of_a_schema_table_pair() {
@@ -3470,5 +3634,71 @@ mod tests {
         assert!(ddl.contains(
             "CREATE INDEX \"ix\"\"x\" ON \"pub\".\"we\"\"ird\" USING btree (\"co\"\"l\");"
         ));
+    }
+
+    fn profile_with_id(id: ConnectionId, username: &str) -> ConnectionProfile {
+        ConnectionProfile {
+            id,
+            name: "db@localhost".to_string(),
+            host: "localhost".to_string(),
+            port: 5432,
+            database: "db".to_string(),
+            username: username.to_string(),
+            environment: Environment::Development,
+            ssl_mode: SslMode::Prefer,
+            ssl_root_cert: None,
+            read_only_default: false,
+            ssh: SshConfig::default(),
+        }
+    }
+
+    #[test]
+    fn legacy_password_maps_to_its_profile_credentials() {
+        let id = ConnectionId::new();
+        let profiles = [profile_with_id(id, "alice")];
+        let legacy = [LegacyPassword {
+            id,
+            password: "s3cret".to_string(),
+        }];
+
+        assert_eq!(
+            legacy_password_migrations(&profiles, &legacy),
+            vec![LegacyPasswordMigration {
+                id,
+                credentials_url: format!("pgblade://{}", id.0),
+                username: "alice".to_string(),
+                password: "s3cret".to_string(),
+            }]
+        );
+    }
+
+    #[test]
+    fn empty_legacy_password_needs_no_migration() {
+        let id = ConnectionId::new();
+        let profiles = [profile_with_id(id, "alice")];
+        let legacy = [LegacyPassword {
+            id,
+            password: String::new(),
+        }];
+
+        assert!(legacy_password_migrations(&profiles, &legacy).is_empty());
+    }
+
+    #[test]
+    fn legacy_password_without_profile_is_skipped() {
+        let profiles = [profile_with_id(ConnectionId::new(), "alice")];
+        let legacy = [LegacyPassword {
+            id: ConnectionId::new(),
+            password: "s3cret".to_string(),
+        }];
+
+        assert!(legacy_password_migrations(&profiles, &legacy).is_empty());
+    }
+
+    #[test]
+    fn no_legacy_passwords_means_no_migrations() {
+        let profiles = [profile_with_id(ConnectionId::new(), "alice")];
+
+        assert!(legacy_password_migrations(&profiles, &[]).is_empty());
     }
 }
