@@ -1,13 +1,15 @@
 //! Integration tests for pgblade-postgres.
 //!
 //! These tests require a running Postgres instance.
-//! Start with: ./scripts/test-db.sh start
+//! Start with: script/pgblade-test-db start
 //!
 //! Connection: localhost:15432, user=pgblade_test, password=pgblade_test, db=pgblade_test
+//!
+//! Set PGBLADE_REQUIRE_TEST_DB=1 to fail instead of skipping when the database is unreachable.
 
 use std::sync::Arc;
 
-use pgblade_core::connection::{ConnectionId, ConnectionProfile, Environment, SslMode};
+use pgblade_core::connection::{ConnectionId, ConnectionProfile, Environment, SshConfig, SslMode};
 use pgblade_core::driver::{DatabaseDriver, DatabaseSession};
 use pgblade_core::error::{ConnectionError, QueryError};
 use pgblade_core::result::CellValue;
@@ -35,6 +37,7 @@ fn test_profile() -> ConnectionProfile {
         environment: Environment::Local,
         ssl_mode: SslMode::Disable,
         read_only_default: false,
+        ssh: SshConfig::default(),
     }
 }
 
@@ -42,19 +45,31 @@ fn test_password() -> &'static str {
     "pgblade_test"
 }
 
-/// Helper to check if the test database is available.
-/// Skips tests gracefully if Docker isn't running.
+/// Returns whether the test database is reachable.
+///
+/// Skips tests when it is not, unless `PGBLADE_REQUIRE_TEST_DB` is set, in which case
+/// an unreachable database fails the test so CI cannot silently pass without coverage.
 fn require_test_db(runtime: &Arc<Runtime>) -> bool {
     let profile = test_profile();
     let driver = PostgresDriver::new(runtime.clone());
 
     let result = runtime.block_on(async { driver.connect(&profile, test_password()).await });
 
-    if result.is_err() {
-        eprintln!("SKIPPING: test database not available. Run: ./scripts/test-db.sh start");
-        return false;
+    let Err(error) = result else {
+        return true;
+    };
+
+    let require_test_db =
+        std::env::var("PGBLADE_REQUIRE_TEST_DB").is_ok_and(|value| !value.is_empty());
+    if require_test_db {
+        panic!(
+            "test database is required (PGBLADE_REQUIRE_TEST_DB is set) but unreachable: {error:?}. \
+             Start it with: script/pgblade-test-db start"
+        );
     }
-    true
+
+    eprintln!("SKIPPING: test database not available. Run: script/pgblade-test-db start");
+    false
 }
 
 #[test]
