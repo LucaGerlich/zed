@@ -230,7 +230,7 @@ Bindings from the bundled macOS keymap:
 | Cmd+Enter | `ExecuteQuery`: run statement at cursor or selection | Full SQL editors |
 | Ctrl+Cmd+Enter | `ExecuteScript`: run the whole script | Full SQL editors |
 | Cmd+Alt+X | `ExplainAnalyze`: run `EXPLAIN ANALYZE` | Full SQL editors |
-| Ctrl+Space | `SqlComplete`: open completion | Full SQL editors |
+| Ctrl+Space | Zed's completion menu, which includes the SQL suggestions in SQL files | Editors |
 | Cmd+Alt+Shift+O | `SearchDatabaseObjects` | Workspace |
 | Ctrl+Shift+D | Toggle the database panel | Workspace |
 | Enter | `ViewCell`: open the cell viewer | Result grid |
