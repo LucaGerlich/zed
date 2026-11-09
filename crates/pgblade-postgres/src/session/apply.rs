@@ -65,14 +65,18 @@ impl UserConnection {
         }
     }
 
-    /// The flag stays set when ROLLBACK fails: the server may still hold the transaction open.
+    /// A failed ROLLBACK leaves the server state unknown, so the connection is dropped and the
+    /// batch reports the reset.
     async fn rollback_apply_transaction(&self, error: ApplyError) -> ApplyError {
         match self.batch("ROLLBACK").await {
             Ok(()) => {
                 self.set_in_transaction(false);
                 error
             }
-            Err(rollback_error) => error.with_rollback_failure(rollback_error),
+            Err(rollback_error) => {
+                tracing::warn!(%rollback_error, "failed to roll back an apply batch");
+                error.with_rollback_failure(self.reset_after_failed_rollback())
+            }
         }
     }
 
@@ -116,8 +120,8 @@ impl UserConnection {
                 error
             }
             Err(rollback_error) => {
-                self.transaction_failed.store(true, Ordering::SeqCst);
-                error.with_rollback_failure(rollback_error)
+                tracing::warn!(%rollback_error, "failed to roll back an apply savepoint");
+                error.with_rollback_failure(self.reset_after_failed_rollback())
             }
         }
     }

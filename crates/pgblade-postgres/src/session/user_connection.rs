@@ -47,6 +47,30 @@ impl UserConnection {
         }
     }
 
+    /// Drops the connection an operation failed on, but only while it is still the current one.
+    /// A late failure from a client that was already replaced must not drop the fresh one.
+    pub(super) fn reset_if_current(&self, failed_on: &Arc<Client>) -> QueryError {
+        let is_current = self
+            .current_client()
+            .is_some_and(|current| Arc::ptr_eq(&current, failed_on));
+        if is_current {
+            self.reset_after_loss()
+        } else {
+            QueryError::ConnectionReset {
+                transaction_rolled_back: true,
+            }
+        }
+    }
+
+    /// Drops the connection after a failed ROLLBACK of a transaction this session opened. The
+    /// socket closing makes the server roll that transaction back, so the reset reports it.
+    pub(super) fn reset_after_failed_rollback(&self) -> QueryError {
+        self.reset_after_loss();
+        QueryError::ConnectionReset {
+            transaction_rolled_back: true,
+        }
+    }
+
     /// Cursor state belonged to the lost connection and is discarded.
     pub(super) async fn reconnect_if_broken(&self) -> Result<(), QueryError> {
         if !self.broken.load(Ordering::SeqCst) {
@@ -93,7 +117,7 @@ impl UserConnection {
             && matches!(leading_keyword(sql).as_deref(), Some("COMMIT" | "END"))
             && self.transaction_failed_on_server().await?
         {
-            self.roll_back_failed_transaction().await;
+            self.roll_back_failed_transaction().await?;
             // A chained commit still leaves the session in a new transaction
             if matches!(transaction_effect(sql), TransactionEffect::Chain) {
                 self.open_user_transaction().await?;
@@ -167,13 +191,15 @@ impl UserConnection {
         }
     }
 
-    /// Ends a transaction the server has already aborted. Its ROLLBACK is best effort: the
-    /// caller reports the failure the user needs to see.
-    async fn roll_back_failed_transaction(&self) {
-        match self.batch("ROLLBACK").await {
-            Ok(()) => self.set_in_transaction(false),
-            Err(error) => tracing::warn!(%error, "failed to roll back an aborted transaction"),
+    /// Ends a transaction the server has already aborted. A failed ROLLBACK leaves the server
+    /// state unknown, so the connection is dropped and the reset is reported.
+    async fn roll_back_failed_transaction(&self) -> Result<(), QueryError> {
+        if let Err(error) = self.batch("ROLLBACK").await {
+            tracing::warn!(%error, "failed to roll back an aborted transaction");
+            return Err(self.reset_after_loss());
         }
+        self.set_in_transaction(false);
+        Ok(())
     }
 
     pub(super) async fn open_user_transaction(&self) -> Result<(), QueryError> {
@@ -191,7 +217,7 @@ impl UserConnection {
             return Ok(());
         }
         if verb == "COMMIT" && self.transaction_failed_on_server().await? {
-            self.roll_back_failed_transaction().await;
+            self.roll_back_failed_transaction().await?;
             return Err(failed_transaction_error());
         }
         match self.batch(verb).await {
@@ -200,12 +226,11 @@ impl UserConnection {
                 Ok(())
             }
             Err(error) => {
-                match self.batch("ROLLBACK").await {
-                    Ok(()) => self.set_in_transaction(false),
-                    Err(rollback_error) => {
-                        tracing::warn!(%rollback_error, "failed to roll back after failed {verb}");
-                    }
+                if let Err(rollback_error) = self.batch("ROLLBACK").await {
+                    tracing::warn!(%rollback_error, "failed to roll back after failed {verb}");
+                    return Err(self.reset_after_loss());
                 }
+                self.set_in_transaction(false);
                 Err(error)
             }
         }

@@ -210,6 +210,7 @@ impl PostgresSession {
     {
         let user = self.user.clone();
         user.reconnect_if_broken().await?;
+        let started_on = user.client()?;
         let running = Arc::clone(&user.operations).start();
         let operation = operation(user.clone());
         let future = async move {
@@ -220,12 +221,12 @@ impl PostgresSession {
             Ok(Ok(value)) => Ok(value),
             Ok(Err(error)) if user.is_closed() => {
                 tracing::warn!(%error, "user connection closed during an operation");
-                Err(user.reset_after_loss())
+                Err(user.reset_if_current(&started_on))
             }
             Ok(Err(error)) => Err(error),
             Err(join_error) => {
                 tracing::error!(%join_error, "user operation task failed");
-                Err(user.reset_after_loss())
+                Err(user.reset_if_current(&started_on))
             }
         }
     }
@@ -311,6 +312,9 @@ impl DatabaseSession for PostgresSession {
         user.reconnect_if_broken()
             .await
             .map_err(|error| control_error("reconnect", ApplyErrorKind::Query(error)))?;
+        let started_on = user
+            .client()
+            .map_err(|error| control_error("reconnect", ApplyErrorKind::Query(error)))?;
 
         let task_user = user.clone();
         let running = Arc::clone(&user.operations).start();
@@ -325,14 +329,14 @@ impl DatabaseSession for PostgresSession {
             Ok(Ok(affected)) => Ok(affected),
             Ok(Err(error)) if user.is_closed() => {
                 tracing::warn!(%error, "user connection closed during a change batch");
-                Err(reset_batch_error(error, user.reset_after_loss()))
+                Err(reset_batch_error(error, user.reset_if_current(&started_on)))
             }
             Ok(Err(error)) => Err(error),
             Err(join_error) => {
                 tracing::error!(%join_error, "change batch task failed");
                 Err(control_error(
                     "runtime task",
-                    ApplyErrorKind::Query(user.reset_after_loss()),
+                    ApplyErrorKind::Query(user.reset_if_current(&started_on)),
                 ))
             }
         }
@@ -546,6 +550,53 @@ mod tests {
                 .is_some_and(|generation| generation != captured)
         );
         drop(second);
+    }
+
+    #[test]
+    fn late_failure_from_a_replaced_client_leaves_the_fresh_connection_alone() {
+        let runtime = Arc::new(
+            Builder::new_multi_thread()
+                .worker_threads(2)
+                .enable_all()
+                .build()
+                .expect("test runtime"),
+        );
+        let config = test_config();
+        let clients = runtime.block_on(async {
+            let metadata = open_client(&config).await?;
+            let user = open_client(&config).await?;
+            Some((metadata, user))
+        });
+        let Some((metadata, user)) = clients else {
+            if std::env::var("PGBLADE_REQUIRE_TEST_DB").is_ok_and(|value| !value.is_empty()) {
+                panic!("test database is required but unreachable");
+            }
+            eprintln!("SKIPPING: test database not available");
+            return;
+        };
+        let fresh = runtime
+            .block_on(open_client(&config))
+            .expect("second user client");
+        let session = PostgresSession::new(
+            metadata,
+            user,
+            runtime.clone(),
+            String::new(),
+            UserConnector::new(config, None, false),
+        );
+        let stale = session.user.client().expect("initial client");
+        *session.user.client.write().expect("client lock") = Some(Arc::new(fresh));
+
+        let reset = session.user.reset_if_current(&stale);
+
+        assert!(matches!(
+            reset,
+            QueryError::ConnectionReset {
+                transaction_rolled_back: true
+            }
+        ));
+        assert!(!session.user.is_closed());
+        assert!(!session.user.broken.load(Ordering::SeqCst));
     }
 
     #[test]

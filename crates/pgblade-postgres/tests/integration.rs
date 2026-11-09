@@ -875,6 +875,45 @@ fn cancel_interrupts_user_query_and_connection_stays_usable() {
 }
 
 #[test]
+fn rollback_after_the_backend_is_killed_resets_the_connection() {
+    let runtime = test_runtime();
+    if !require_test_db(&runtime) {
+        return;
+    }
+    let session = connect_with(&runtime, &test_profile());
+    let observer = connect_with(&runtime, &test_profile());
+
+    runtime.block_on(async {
+        let outcome = session
+            .execute_user("SELECT pg_backend_pid()::text", 500)
+            .await
+            .unwrap();
+        let pid = match &rows_of(outcome).0[0][0] {
+            CellValue::Text(text) => text.clone(),
+            other => panic!("expected the pid as text, got {other:?}"),
+        };
+        session.set_auto_commit(false);
+        session.execute_user("SELECT 1", 500).await.unwrap();
+        assert!(session.in_transaction());
+
+        observer
+            .execute_user(&format!("SELECT pg_terminate_backend({pid})"), 500)
+            .await
+            .unwrap();
+
+        let error = session
+            .rollback()
+            .await
+            .expect_err("rollback on a dead connection should fail");
+        assert!(
+            matches!(error, QueryError::ConnectionReset { .. }),
+            "got: {error:?}"
+        );
+        assert!(!session.in_transaction());
+    });
+}
+
+#[test]
 fn cancel_without_a_running_statement_is_a_no_op() {
     let runtime = test_runtime();
     if !require_test_db(&runtime) {

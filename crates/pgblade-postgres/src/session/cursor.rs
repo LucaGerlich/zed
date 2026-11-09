@@ -30,7 +30,7 @@ impl UserConnection {
         let result = self.read_page(&mut state, page_size).await;
         self.note_failure(&result);
         if result.is_err() {
-            self.abort_cursor(&mut state).await;
+            self.abort_cursor(&mut state).await?;
         }
         result
     }
@@ -105,25 +105,30 @@ impl UserConnection {
             Ok(())
         }
         .await;
-        if result.is_err() {
-            self.rollback_owned(cursor).await;
-        }
-        result
+        let Err(error) = result else {
+            return Ok(());
+        };
+        // A failed rollback surfaces as the connection reset, which replaces the original error.
+        self.rollback_owned(cursor).await?;
+        Err(error)
     }
 
-    async fn rollback_owned(&self, cursor: &OpenCursor) {
+    async fn rollback_owned(&self, cursor: &OpenCursor) -> Result<(), QueryError> {
         if !cursor.owns_transaction {
-            return;
+            return Ok(());
         }
         if let Err(error) = self.batch("ROLLBACK").await {
             tracing::warn!(%error, "failed to roll back cursor transaction");
+            return Err(self.reset_after_loss());
         }
+        Ok(())
     }
 
     /// Drops the cursor after a failure, rolling back a transaction this session opened.
-    async fn abort_cursor(&self, state: &mut UserState) {
-        if let Some(cursor) = state.cursor.take() {
-            self.rollback_owned(&cursor).await;
+    async fn abort_cursor(&self, state: &mut UserState) -> Result<(), QueryError> {
+        match state.cursor.take() {
+            Some(cursor) => self.rollback_owned(&cursor).await,
+            None => Ok(()),
         }
     }
 
@@ -154,7 +159,7 @@ impl UserConnection {
         let result = self.declare_and_read(state, sql, page_size).await;
         self.note_failure(&result);
         if result.is_err() {
-            self.abort_cursor(state).await;
+            self.abort_cursor(state).await?;
         }
         result
     }
