@@ -395,3 +395,116 @@ fn scope_at_reports_relations_and_ctes_of_the_current_statement() {
         .collect();
     assert_eq!(aliases, vec![Some("u"), Some("o")]);
 }
+
+fn scope_marked(marked: &str) -> crate::completion::Scope {
+    let offset = marked.find('|').expect("marker");
+    let source = marked.replacen('|', "", 1);
+    scope_at(&source, offset)
+}
+
+#[test]
+fn closed_literal_at_cursor_end_is_not_blocked() {
+    let (_, result) = complete_marked("SELECT 'x'|");
+    assert!(has(&result, "AND", Kind::Keyword));
+}
+
+#[test]
+fn closed_quoted_identifier_at_cursor_end_is_not_blocked() {
+    let (_, result) = complete_marked("SELECT \"Col A\"|");
+    assert!(!result.items.is_empty());
+}
+
+#[test]
+fn closed_number_at_cursor_end_is_not_blocked() {
+    let (_, result) = complete_marked("SELECT 1|");
+    assert!(!result.items.is_empty());
+}
+
+#[test]
+fn literal_with_cursor_inside_is_blocked() {
+    let (_, result) = complete_marked("SELECT 'x|'");
+    assert!(result.items.is_empty());
+}
+
+#[test]
+fn comma_in_from_list_offers_relations() {
+    let (_, result) = complete_marked("SELECT * FROM users u, |");
+    assert!(has(&result, "orders", Kind::Table));
+    assert!(!result.items.iter().any(|item| item.kind == Kind::Column));
+}
+
+#[test]
+fn comma_after_aliased_from_item_offers_relations() {
+    let (_, result) = complete_marked("SELECT * FROM users AS x, |");
+    assert!(has(&result, "orders", Kind::Table));
+}
+
+#[test]
+fn comma_in_select_list_stays_expression() {
+    let (_, result) = complete_marked("SELECT id, | FROM users");
+    assert!(has(&result, "name", Kind::Column));
+}
+
+#[test]
+fn from_inside_extract_is_not_a_relation_list() {
+    let scope = scope_marked("SELECT extract(year FROM created_at), | FROM users");
+    let names: Vec<&str> = scope
+        .relations
+        .iter()
+        .map(|relation| relation.name.as_str())
+        .collect();
+    assert_eq!(names, vec!["users"]);
+    let (_, result) = complete_marked("SELECT extract(year FROM created_at), | FROM users");
+    assert!(has(&result, "name", Kind::Column));
+}
+
+#[test]
+fn from_inside_substring_is_not_a_relation_list() {
+    let (_, result) = complete_marked("SELECT substring(name FROM 1 FOR 3) FROM users u WHERE u.|");
+    assert_eq!(sorted_labels(&result), vec!["email", "id", "name"]);
+}
+
+#[test]
+fn reserved_function_or_type_words_are_quoted_on_insert() {
+    let (_, result) = complete_marked("SELECT * FROM users u WHERE u.|");
+    assert!(!result.items.is_empty());
+    let (_, outcome) = complete_with("SELECT lower| FROM users", &sample_tree());
+    assert!(has(&outcome, "lower_name", Kind::Function));
+}
+
+#[test]
+fn substring_match_still_matches_inside_labels() {
+    let (_, result) = complete_marked("SELECT ail| FROM users");
+    assert!(has(&result, "email", Kind::Column));
+}
+
+#[test]
+fn huge_buffer_gives_the_same_result_for_the_last_statement() {
+    let small = "SELECT u.| FROM users u";
+    let (small_source, small_result) = complete_marked(small);
+    let mut large = String::new();
+    for index in 0..10_000 {
+        large.push_str(&format!("SELECT {index} FROM users;\n"));
+    }
+    let base = large.len();
+    large.push_str(&small.replacen('|', "", 1));
+    let offset = base + small.find('|').expect("marker");
+    let large_result = complete(&large, offset, &sample_tree());
+    assert_eq!(large_result.items, small_result.items);
+    assert_eq!(
+        large_result.replace_start,
+        base + small_result.replace_start
+    );
+    assert_eq!(small_source, small.replacen('|', "", 1));
+}
+
+#[test]
+fn from_inside_a_function_group_is_hidden_from_the_cursor_inside_it() {
+    let scope = scope_marked("SELECT extract(year FROM | created_at) FROM users");
+    let names: Vec<&str> = scope
+        .relations
+        .iter()
+        .map(|relation| relation.name.as_str())
+        .collect();
+    assert_eq!(names, vec!["users"]);
+}

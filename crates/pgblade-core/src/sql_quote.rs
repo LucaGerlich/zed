@@ -14,6 +14,34 @@ pub fn string_literal(value: &str) -> String {
     }
 }
 
+/// Reserved in PostgreSQL but usable as function or type names; quoting them keeps the
+/// bare name from being read as a call or a type.
+const FUNCTION_OR_TYPE_KEYWORDS: &[&str] = &[
+    "authorization",
+    "binary",
+    "collation",
+    "concurrently",
+    "cross",
+    "current_schema",
+    "freeze",
+    "full",
+    "ilike",
+    "inner",
+    "is",
+    "isnull",
+    "join",
+    "left",
+    "like",
+    "natural",
+    "notnull",
+    "outer",
+    "overlaps",
+    "right",
+    "similar",
+    "tablesample",
+    "verbose",
+];
+
 /// PostgreSQL keywords marked "reserved" in the SQL Key Words appendix. A bare
 /// name equal to one of these would not parse back as an identifier.
 const RESERVED_KEYWORDS: &[&str] = &[
@@ -97,16 +125,17 @@ const RESERVED_KEYWORDS: &[&str] = &[
     "with",
 ];
 
-/// Bare when the name is a plain lowercase identifier that is not a reserved keyword; quoted otherwise.
 pub fn identifier_for_insertion(name: &str) -> String {
-    if is_plain_identifier(name) && !RESERVED_KEYWORDS.contains(&name) {
+    if is_plain_identifier(name)
+        && !RESERVED_KEYWORDS.contains(&name)
+        && !FUNCTION_OR_TYPE_KEYWORDS.contains(&name)
+    {
         name.to_string()
     } else {
         quote_identifier(name)
     }
 }
 
-/// Matches `^[a-z_][a-z0-9_$]*$`.
 fn is_plain_identifier(name: &str) -> bool {
     let mut bytes = name.bytes();
     bytes
@@ -192,5 +221,45 @@ mod tests {
     #[test]
     fn string_literal_escapes_a_closing_quote_attempt() {
         assert_eq!(string_literal("x' OR '1'='1"), "'x'' OR ''1''=''1'");
+    }
+}
+
+#[cfg(test)]
+mod function_type_word_tests {
+    use super::identifier_for_insertion;
+
+    #[test]
+    fn function_or_type_reserved_words_are_quoted() {
+        for word in [
+            "authorization",
+            "binary",
+            "collation",
+            "concurrently",
+            "cross",
+            "current_schema",
+            "freeze",
+            "full",
+            "ilike",
+            "inner",
+            "is",
+            "isnull",
+            "join",
+            "left",
+            "like",
+            "natural",
+            "notnull",
+            "outer",
+            "overlaps",
+            "right",
+            "similar",
+            "tablesample",
+            "verbose",
+        ] {
+            assert_eq!(
+                identifier_for_insertion(word),
+                format!("\"{word}\""),
+                "word {word}"
+            );
+        }
     }
 }

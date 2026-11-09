@@ -23,8 +23,8 @@ pub struct RelationRef {
 
 pub fn scope_at(source: &str, offset: usize) -> Scope {
     let offset = clamp_offset(source, offset);
-    let tokens = lex(source);
-    let statement = Statement::new(source, region_tokens(source, offset, &tokens));
+    let window = window_at(source, offset);
+    let statement = Statement::new(source, window.statement_tokens());
     build_scope(&statement, statement.count_ending_by(offset))
 }
 
@@ -36,28 +36,75 @@ pub(super) fn clamp_offset(source: &str, offset: usize) -> usize {
     offset
 }
 
-/// Non-comment tokens of the statement under `offset`. Empty when the cursor
-/// sits in the gap after a `;`, where a new statement is being typed.
-pub(super) fn region_tokens(source: &str, offset: usize, tokens: &[LexToken]) -> Vec<LexToken> {
-    let Some(bounds) = statement_bounds(source, offset) else {
-        return Vec::new();
-    };
-    tokens
-        .iter()
-        .filter(|token| {
-            token.kind != LexKind::Comment
-                && token.range.start >= bounds.start
-                && token.range.end <= bounds.end
-        })
-        .cloned()
-        .collect()
+/// Lexed per window so that a buffer's length does not change the per-keystroke cost.
+pub(super) struct Window {
+    pub(super) tokens: Vec<LexToken>,
+    statement: Option<Range<usize>>,
 }
 
-fn statement_bounds(source: &str, offset: usize) -> Option<Range<usize>> {
+impl Window {
+    pub(super) fn statement_tokens(&self) -> Vec<LexToken> {
+        let Some(bounds) = &self.statement else {
+            return Vec::new();
+        };
+        self.tokens
+            .iter()
+            .filter(|token| {
+                token.kind != LexKind::Comment
+                    && token.range.start >= bounds.start
+                    && token.range.end <= bounds.end
+            })
+            .cloned()
+            .collect()
+    }
+}
+
+pub(super) fn window_at(source: &str, offset: usize) -> Window {
     let spans = split_statements(source);
-    let span = spans.iter().rev().find(|span| span.range.start <= offset)?;
-    let end = terminator_offset(source, span).unwrap_or(source.len());
-    (offset <= end).then_some(span.range.start..end)
+    let Some((index, span)) = spans
+        .iter()
+        .enumerate()
+        .rev()
+        .find(|(_, span)| span.range.start <= offset)
+    else {
+        return Window {
+            tokens: Vec::new(),
+            statement: None,
+        };
+    };
+    let statement_end = terminator_offset(source, span).unwrap_or(source.len());
+    let statement = (offset <= statement_end).then_some(span.range.start..statement_end);
+    let window_start = match index
+        .checked_sub(1)
+        .and_then(|previous| spans.get(previous))
+    {
+        Some(previous) => {
+            terminator_offset(source, previous).map_or(previous.range.end, |end| end + 1)
+        }
+        None => 0,
+    };
+    let window_end = spans
+        .get(index + 1)
+        .map_or(source.len(), |next| next.range.start);
+    Window {
+        tokens: lex_slice(source, window_start, window_end),
+        statement,
+    }
+}
+
+/// Lexes `source[start..end]` and rebases the ranges onto the whole buffer. Both
+/// bounds sit on `;` or statement starts, so no token straddles them.
+fn lex_slice(source: &str, start: usize, end: usize) -> Vec<LexToken> {
+    let Some(slice) = source.get(start..end) else {
+        return Vec::new();
+    };
+    lex(slice)
+        .into_iter()
+        .map(|token| LexToken {
+            range: token.range.start + start..token.range.end + start,
+            ..token
+        })
+        .collect()
 }
 
 pub(super) struct Statement<'a> {
@@ -126,7 +173,6 @@ impl<'a> Statement<'a> {
         }
     }
 
-    /// Index after the `)` closing the `(` at `open`.
     pub(super) fn group_end(&self, open: usize) -> Option<usize> {
         if !self.punct(open, "(") {
             return None;
@@ -151,7 +197,6 @@ impl<'a> Statement<'a> {
         })
     }
 
-    /// Byte offset where the word being typed starts, and its text up to `offset`.
     pub(super) fn typed_prefix(&self, offset: usize) -> (usize, &'a str) {
         match self.word_touching(offset) {
             Some(token) => (
@@ -187,7 +232,7 @@ struct CteDefinition {
     columns: Vec<String>,
 }
 
-const CLAUSE_WORDS: &[&str] = &[
+pub(super) const CLAUSE_WORDS: &[&str] = &[
     "WHERE",
     "GROUP",
     "HAVING",
@@ -251,6 +296,48 @@ const ALIAS_STOP_WORDS: &[&str] = &[
     "DEFAULT",
 ];
 
+/// Keywords that may precede a parenthesis without making it a function call.
+const NON_CALL_WORDS: &[&str] = &[
+    "IN",
+    "EXISTS",
+    "ANY",
+    "ALL",
+    "SOME",
+    "FROM",
+    "AS",
+    "ON",
+    "USING",
+    "VALUES",
+    "AND",
+    "OR",
+    "NOT",
+    "WHERE",
+    "SELECT",
+    "WHEN",
+    "THEN",
+    "ELSE",
+    "CASE",
+    "SET",
+    "RETURNING",
+    "BY",
+    "HAVING",
+    "JOIN",
+    "INTO",
+    "TABLE",
+    "LATERAL",
+    "WITH",
+    "UNION",
+    "EXCEPT",
+    "INTERSECT",
+    "IS",
+    "LIKE",
+    "ILIKE",
+    "BETWEEN",
+    "OVER",
+    "FILTER",
+    "ARRAY",
+];
+
 pub(super) fn build_scope(statement: &Statement, cursor_index: usize) -> Scope {
     let definitions = cte_definitions(statement);
     let open = open_groups_before(statement, cursor_index);
@@ -306,16 +393,18 @@ fn open_groups_before(statement: &Statement, cursor_index: usize) -> Vec<usize> 
     open
 }
 
-/// Table references of the statement, including those inside parentheses. Each
-/// item carries its group so callers can keep only the ones a cursor can see.
 fn from_items(statement: &Statement) -> Vec<ScopedItem> {
     let mut items = Vec::new();
     let mut open: Vec<usize> = Vec::new();
+    let mut function_groups: HashSet<usize> = HashSet::new();
     let mut lists: HashSet<Option<usize>> = HashSet::new();
     let mut deleting = false;
     for index in 0..statement.token_count() {
         let group = open.last().copied();
         if statement.punct(index, "(") {
+            if is_function_call(statement, index) {
+                function_groups.insert(index);
+            }
             open.push(index);
             continue;
         }
@@ -335,9 +424,10 @@ fn from_items(statement: &Statement) -> Vec<ScopedItem> {
         let previous = index
             .checked_sub(1)
             .and_then(|before| statement.keyword(before));
+        let inside_function = group.is_some_and(|group| function_groups.contains(&group));
         match keyword.as_str() {
             "DELETE" => deleting = true,
-            "FROM" if previous.as_deref() != Some("DISTINCT") => {
+            "FROM" if previous.as_deref() != Some("DISTINCT") && !inside_function => {
                 lists.insert(group);
                 push_item(&mut items, group, statement, index + 1, true);
             }
@@ -360,6 +450,25 @@ fn from_items(statement: &Statement) -> Vec<ScopedItem> {
         }
     }
     items
+}
+
+/// `EXTRACT(... FROM ...)`-style groups: a name directly before `(` that is not
+/// a keyword, and whose body is not a subquery.
+fn is_function_call(statement: &Statement, open: usize) -> bool {
+    let named = match open.checked_sub(1) {
+        Some(previous) => match statement.kind(previous) {
+            Some(LexKind::QuotedIdentifier) => true,
+            Some(LexKind::Word) => statement
+                .keyword(previous)
+                .is_some_and(|word| !NON_CALL_WORDS.contains(&word.as_str())),
+            _ => false,
+        },
+        None => false,
+    };
+    let subquery_body = statement
+        .keyword(open + 1)
+        .is_some_and(|word| matches!(word.as_str(), "SELECT" | "WITH" | "VALUES"));
+    named && !subquery_body
 }
 
 fn push_item(
