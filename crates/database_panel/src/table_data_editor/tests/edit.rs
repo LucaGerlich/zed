@@ -130,7 +130,7 @@ async fn editing_a_primary_key_shows_the_model_error_inline(cx: &mut TestAppCont
         editor.commit_inline_edit(window, cx);
         assert!(editor.pending.is_empty());
         let message = editor.edit_message.as_deref().expect("an inline message");
-        assert!(message.contains("Primary key"), "{message}");
+        assert!(message.contains("primary key"), "{message}");
     });
 }
 
@@ -272,4 +272,24 @@ async fn a_refresh_clears_the_selected_cell_instead_of_moving_the_edit(cx: &mut 
         editor.edit_active_cell(CellEdit::Null, cx);
         assert!(editor.pending.is_empty());
     });
+}
+
+#[gpui::test]
+async fn set_empty_string_saves_an_empty_string_not_null(cx: &mut TestAppContext) {
+    let session = FakeSession::new(false);
+    let (editor, cx) = loaded_editor(cx, session.clone(), &keyed_tree(), Environment::Local).await;
+    editor.update_in(cx, |editor, _window, cx| {
+        editor.select_cell(0, 1, cx);
+        editor.edit_active_cell(CellEdit::Value(String::new()), cx);
+    });
+    editor.update_in(cx, |editor, window, cx| editor.save(window, cx));
+    cx.run_until_parked();
+
+    let applied = session.applied();
+    assert_eq!(applied.len(), 1);
+    assert!(
+        applied[0][0].contains("SET \"status\" = ''"),
+        "{}",
+        applied[0][0]
+    );
 }

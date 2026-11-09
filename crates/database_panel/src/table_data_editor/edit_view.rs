@@ -77,6 +77,15 @@ impl TableDataEditor {
                             this.edit_active_cell(CellEdit::Null, cx);
                         })),
                 )
+                .child(
+                    Button::new("data-editor-cell-empty", "Set empty string")
+                        .style(ButtonStyle::Subtle)
+                        .label_size(LabelSize::XSmall)
+                        .disabled(!self.editable())
+                        .on_click(cx.listener(|this, _, _window, cx| {
+                            this.edit_active_cell(CellEdit::Value(String::new()), cx);
+                        })),
+                )
                 .when(is_insert, |row| {
                     row.child(
                         Button::new("data-editor-cell-default", "Set DEFAULT")

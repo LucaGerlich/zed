@@ -387,8 +387,9 @@ impl TableDataEditor {
         cx.notify();
     }
 
-    /// Set NULL follows the rules of typed text: a table row that is already NULL changes nothing,
-    /// and NULL over a typed edit puts the original back. Unsupported values are refused.
+    /// Set NULL and Set empty string follow the rules of typed text: a table row already holding
+    /// that value changes nothing, and setting it over a typed edit puts the original back.
+    /// Unsupported values are refused.
     fn apply_cell_action(
         &mut self,
         focus: CellFocus,
@@ -401,9 +402,12 @@ impl TableDataEditor {
         }
         let is_table_row = matches!(focus.target, CellTarget::Existing(_));
         // An added cell with no edit already reads DEFAULT, so DEFAULT over it changes nothing.
-        let unchanged = match edit {
+        let unchanged = match &edit {
             CellEdit::Null => is_table_row && cell.is_null(),
             CellEdit::Default => !is_table_row,
+            CellEdit::Value(text) if text.is_empty() => {
+                is_table_row && matches!(&cell, CellValue::Text(original) if original.is_empty())
+            }
             CellEdit::Value(_) => false,
         };
         if unchanged {

@@ -295,3 +295,76 @@ async fn edits_on_rows_that_left_the_page_are_counted(cx: &mut TestAppContext) {
         assert_eq!(editor.off_page_pending_rows(), 1);
     });
 }
+
+#[gpui::test]
+async fn set_empty_string_on_a_value_cell_records_an_empty_string(cx: &mut TestAppContext) {
+    let session = FakeSession::new(false);
+    let (editor, cx) = loaded_editor(cx, session.clone(), &keyed_tree(), Environment::Local).await;
+    editor.update_in(cx, |editor, _window, cx| {
+        editor.select_cell(0, 1, cx);
+        editor.edit_active_cell(CellEdit::Value(String::new()), cx);
+        assert_eq!(editor.pending.change_count(), 1);
+        assert!(editor.edit_message.is_none());
+    });
+}
+
+#[gpui::test]
+async fn set_empty_string_on_an_original_empty_string_changes_nothing(cx: &mut TestAppContext) {
+    let session = FakeSession::new(false);
+    session.queue_rows(status_rows(CellValue::Text(String::new())));
+    let (editor, cx) = loaded_editor(cx, session.clone(), &keyed_tree(), Environment::Local).await;
+    editor.update_in(cx, |editor, _window, cx| {
+        editor.select_cell(0, 1, cx);
+        editor.edit_active_cell(CellEdit::Value(String::new()), cx);
+        assert!(editor.pending.is_empty());
+    });
+}
+
+#[gpui::test]
+async fn set_empty_string_on_an_original_empty_string_clears_a_typed_edit(cx: &mut TestAppContext) {
+    let session = FakeSession::new(false);
+    session.queue_rows(status_rows(CellValue::Text(String::new())));
+    let (editor, cx) = loaded_editor(cx, session.clone(), &keyed_tree(), Environment::Local).await;
+    editor.update_in(cx, |editor, window, cx| {
+        editor.select_cell(0, 1, cx);
+        editor.begin_inline_edit(window, cx);
+        type_into_inline_edit(editor, "x", window, cx);
+        editor.commit_inline_edit(window, cx);
+        assert_eq!(editor.pending.change_count(), 1);
+        editor.edit_active_cell(CellEdit::Value(String::new()), cx);
+        assert!(editor.pending.is_empty());
+    });
+}
+
+#[gpui::test]
+async fn set_empty_string_on_an_original_null_records_an_empty_string(cx: &mut TestAppContext) {
+    let session = FakeSession::new(false);
+    session.queue_rows(status_rows(CellValue::Null));
+    let (editor, cx) = loaded_editor(cx, session.clone(), &keyed_tree(), Environment::Local).await;
+    editor.update_in(cx, |editor, _window, cx| {
+        editor.select_cell(0, 1, cx);
+        editor.edit_active_cell(CellEdit::Value(String::new()), cx);
+        assert_eq!(editor.pending.change_count(), 1);
+    });
+}
+
+#[gpui::test]
+async fn set_empty_string_on_an_added_cell_records_an_empty_string(cx: &mut TestAppContext) {
+    let session = FakeSession::new(false);
+    let (editor, cx) = loaded_editor(cx, session.clone(), &keyed_tree(), Environment::Local).await;
+    editor.update_in(cx, |editor, _window, cx| {
+        editor.add_row(cx);
+        editor.select_cell(2, 1, cx);
+        editor.edit_active_cell(CellEdit::Value(String::new()), cx);
+        let id = editor
+            .pending
+            .inserts()
+            .next()
+            .map(|(id, _)| id)
+            .expect("an insert row");
+        assert_eq!(
+            editor.pending.edit_for(&CellTarget::Inserted(id), "status"),
+            Some(&CellEdit::Value(String::new()))
+        );
+    });
+}
