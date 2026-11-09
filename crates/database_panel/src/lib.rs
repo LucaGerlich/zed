@@ -715,15 +715,9 @@ pub fn init(cx: &mut App) {
                 let provider_clone = provider_for_workspace.clone();
                 let connection = match connection_panel::PanelServices::open() {
                     Ok(services) => {
-                        let connection = cx.new(|cx| {
-                            ConnectionPanel::new(
-                                workspace_weak,
-                                provider_clone,
-                                services,
-                                window,
-                                cx,
-                            )
-                        });
+                        let connection =
+                            cx.new(|cx| ConnectionPanel::new(workspace_weak, services, window, cx));
+                        provider_clone.set_connection_panel(connection.downgrade());
                         workspace.add_panel(connection.clone(), window, cx);
                         Some(connection)
                     }
@@ -970,11 +964,7 @@ fn is_sql_buffer(language_name: Option<&str>, extension: Option<&str>, has_file:
     sql_language || sql_extension || scratch
 }
 
-fn is_sql_editor(editor: &Editor, cx: &App) -> bool {
-    let Some(buffer) = editor.buffer().read(cx).as_singleton() else {
-        return false;
-    };
-    let buffer = buffer.read(cx);
+pub(crate) fn buffer_is_sql(buffer: &language::Buffer) -> bool {
     let language_name = buffer.language().map(|language| language.name());
     let extension = buffer.file().and_then(|file| file.path().extension());
     is_sql_buffer(
@@ -982,6 +972,13 @@ fn is_sql_editor(editor: &Editor, cx: &App) -> bool {
         extension,
         buffer.file().is_some(),
     )
+}
+
+fn is_sql_editor(editor: &Editor, cx: &App) -> bool {
+    let Some(buffer) = editor.buffer().read(cx).as_singleton() else {
+        return false;
+    };
+    buffer_is_sql(buffer.read(cx))
 }
 
 /// The message shown when a run command resolves to no statements.
@@ -5435,6 +5432,7 @@ mod tests {
         assert!(is_sql_buffer(None, Some("pgsql"), true));
         assert!(is_sql_buffer(None, None, false));
         assert!(!is_sql_buffer(Some("Python"), Some("py"), true));
+        assert!(!is_sql_buffer(Some("Rust"), Some("rs"), true));
         assert!(!is_sql_buffer(None, None, true));
         assert!(!is_sql_buffer(Some("Python"), None, false));
     }

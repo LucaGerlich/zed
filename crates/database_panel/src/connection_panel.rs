@@ -1,6 +1,5 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::rc::Rc;
 use std::sync::Arc;
 
 use anyhow::Context as _;
@@ -27,7 +26,6 @@ use pgblade_core::storage::{LegacyPassword, StorageManager};
 use pgblade_postgres::PostgresDriver;
 
 use crate::ResultPanel;
-use crate::SqlCompletionProvider;
 use crate::connection_form::{
     FormPrefill, SaveIdentity, TargetFields, parse_connection_url, parse_port, password_for_test,
     resolve_save_identity, ssl_mode_uses_root_cert, stored_root_cert, validate_target,
@@ -515,8 +513,6 @@ pub struct ConnectionPanel {
     error_message: Option<String>,
     // When editing an existing connection, holds the original ID
     editing_connection_id: Option<pgblade_core::connection::ConnectionId>,
-    // SQL completion provider shared with editors for inline completions
-    sql_completion_provider: Rc<SqlCompletionProvider>,
     // Connections whose keychain password was written by the user this session;
     // startup migration must not overwrite them with legacy values
     user_written_connection_ids: HashSet<pgblade_core::connection::ConnectionId>,
@@ -533,7 +529,6 @@ pub struct ConnectionPanel {
 impl ConnectionPanel {
     pub fn new(
         workspace: WeakEntity<Workspace>,
-        sql_completion_provider: Rc<SqlCompletionProvider>,
         services: PanelServices,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -656,7 +651,6 @@ impl ConnectionPanel {
             workspace,
             error_message: None,
             editing_connection_id: None,
-            sql_completion_provider,
             user_written_connection_ids: HashSet::new(),
             editor_bindings: HashMap::new(),
             active_editor: None,
@@ -1409,7 +1403,6 @@ impl ConnectionPanel {
                                     panel
                                         .connections
                                         .select_for_request(existing, selected_when_requested);
-                                    panel.sync_completion_items();
                                     cx.notify();
                                     return panel.finish_late_connect(connection_id, late);
                                 }
@@ -1436,7 +1429,6 @@ impl ConnectionPanel {
                                 selected_when_requested,
                             );
                             tracing::info!("database connection established");
-                            panel.sync_completion_items();
                             panel
                                 .expanded_nodes
                                 .insert(NodeKey::Connection(connection_id));
@@ -1748,7 +1740,6 @@ impl ConnectionPanel {
         }
         entry.schema_tree = Some(tree);
         entry.schema_error = None;
-        self.sync_completion_items();
         cx.notify();
     }
 
@@ -1769,25 +1760,7 @@ impl ConnectionPanel {
         }
         entry.schema_tree = None;
         entry.schema_error = Some(message.clone());
-        self.sync_completion_items();
         self.report_error(message, cx);
-    }
-
-    /// Points the shared SQL completion provider at the schema of the connection
-    /// the active editor runs on.
-    fn sync_completion_items(&self) {
-        let items = self
-            .completion_connection()
-            .and_then(|connection_id| self.schema_tree(connection_id))
-            .map(crate::sql_completion::build_completion_items)
-            .unwrap_or_default();
-        self.sql_completion_provider.set_items(items);
-    }
-
-    /// The connection completions come from: the active editor's resolved connection,
-    /// or the navigator's when no editor is active.
-    fn completion_connection(&self) -> Option<ConnectionId> {
-        self.connection_for_context(self.active_editor.clone())
     }
 
     /// Read-only lookup of the connection whose schema an editor's completions and context
@@ -1825,7 +1798,6 @@ impl ConnectionPanel {
             return;
         }
         self.active_editor = editor;
-        self.sync_completion_items();
         cx.notify();
     }
 
@@ -1892,7 +1864,6 @@ impl ConnectionPanel {
                 ),
             }
         }
-        self.sync_completion_items();
         cx.notify();
     }
 
@@ -1908,7 +1879,6 @@ impl ConnectionPanel {
             self.bind_editor(new_key.clone(), Some(connection_id), cx);
         }
         self.active_editor = Some(new_key);
-        self.sync_completion_items();
         cx.notify();
     }
 
@@ -2409,7 +2379,6 @@ impl ConnectionPanel {
         self.close_connections(connection_id);
         self.show_form = false;
         self.ssh_enabled = false;
-        self.sync_completion_items();
         // Reload saved connections so the list is fresh
         self.reload_saved_connections(cx);
         tracing::info!(
@@ -2680,7 +2649,6 @@ impl ConnectionPanel {
         self.editor_bindings.retain(|_, bound| *bound != id);
         self.pending_actions.remove(&id);
         self.close_connections(id);
-        self.sync_completion_items();
         Self::delete_stored_password(id.credentials_url(), cx);
         cx.notify();
     }
@@ -2738,7 +2706,6 @@ impl ConnectionPanel {
         if !self.connections.select(connection_id) {
             return;
         }
-        self.sync_completion_items();
         cx.notify();
     }
 
