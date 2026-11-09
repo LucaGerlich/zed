@@ -650,6 +650,8 @@ impl UserConnection {
             TransactionEffect::RollbackToSavepoint | TransactionEffect::Chain if succeeded => {
                 self.transaction_failed.store(false, Ordering::SeqCst)
             }
+            // A failed chained commit is rolled back by the server and starts no new transaction
+            TransactionEffect::Chain => self.set_in_transaction(false),
             _ => {}
         }
     }

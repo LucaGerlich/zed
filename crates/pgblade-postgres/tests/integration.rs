@@ -2635,3 +2635,53 @@ fn chained_commit_and_rollback_keep_a_transaction_open() {
     assert!(!session.in_transaction());
     assert_eq!(count_rows(&runtime, &table), 1);
 }
+
+#[test]
+fn failed_chained_commit_leaves_no_transaction_open() {
+    let runtime = test_runtime();
+    if !require_test_db(&runtime) {
+        return;
+    }
+    let session = manual_session(&runtime);
+    let table = unique_table("t_manual_deferred_chain");
+    let _scratch = ScratchTable {
+        runtime: runtime.clone(),
+        name: table.clone(),
+    };
+    let admin = connect_with(&runtime, &test_profile());
+    runtime.block_on(async {
+        admin
+            .execute_user(
+                &format!(
+                    "CREATE TABLE {table} (id int CONSTRAINT {table}_uq UNIQUE DEFERRABLE INITIALLY DEFERRED)"
+                ),
+                500,
+            )
+            .await
+            .unwrap();
+    });
+    runtime.block_on(async {
+        session.execute_user("BEGIN", 500).await.unwrap();
+        session
+            .execute_user(&format!("INSERT INTO {table} VALUES (1)"), 500)
+            .await
+            .unwrap();
+        session
+            .execute_user(&format!("INSERT INTO {table} VALUES (1)"), 500)
+            .await
+            .unwrap();
+
+        // The deferred unique check fails inside COMMIT; Postgres rolls back and starts no chain.
+        assert!(session.execute_user("COMMIT AND CHAIN", 500).await.is_err());
+        assert!(!session.in_transaction());
+        assert!(!session.transaction_aborted());
+
+        // Statements run normally afterwards, in manual mode a fresh transaction.
+        session
+            .execute_user(&format!("INSERT INTO {table} VALUES (2)"), 500)
+            .await
+            .unwrap();
+    });
+    runtime.block_on(session.commit()).unwrap();
+    assert_eq!(count_rows(&runtime, &table), 1);
+}

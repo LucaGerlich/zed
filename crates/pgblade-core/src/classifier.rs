@@ -262,9 +262,13 @@ fn end_effect(words: &[String]) -> TransactionEffect {
     }
     match words.get(index).map(String::as_str) {
         Some("TO" | "PREPARED") => TransactionEffect::None,
-        Some("AND") => match words.get(index + 1).map(String::as_str) {
-            Some("CHAIN") => TransactionEffect::Chain,
-            _ => TransactionEffect::End,
+        Some("AND") => match (
+            words.get(index + 1).map(String::as_str),
+            words.get(index + 2).map(String::as_str),
+        ) {
+            (Some("CHAIN"), _) => TransactionEffect::Chain,
+            (Some("NO"), Some("CHAIN")) => TransactionEffect::End,
+            _ => TransactionEffect::None,
         },
         _ => TransactionEffect::End,
     }
@@ -343,6 +347,9 @@ fn reindex_command(tokens: &[Token]) -> Option<String> {
 fn option_is_disabled(value: Option<&Token>) -> bool {
     match value {
         Some(Token::Number(number, _)) => number == "0",
+        Some(Token::SingleQuotedString(text)) => {
+            matches!(text.to_ascii_uppercase().as_str(), "FALSE" | "OFF" | "0")
+        }
         Some(token) => matches!(token_word(token).as_deref(), Some("FALSE" | "OFF")),
         None => false,
     }
@@ -839,6 +846,71 @@ mod tests {
         assert_eq!(non_transactional_command("REINDEX TABLE database"), None);
         assert_eq!(non_transactional_command("REINDEX TABLE t"), None);
         assert_eq!(non_transactional_command("REINDEX INDEX i"), None);
+    }
+
+    #[test]
+    fn chained_end_statements_are_classified_regardless_of_case_comments_and_keyword() {
+        assert_eq!(
+            transaction_effect("commit and chain"),
+            TransactionEffect::Chain
+        );
+        assert_eq!(
+            transaction_effect("rollback work and chain"),
+            TransactionEffect::Chain
+        );
+        assert_eq!(
+            transaction_effect("COMMIT /* note */ AND CHAIN"),
+            TransactionEffect::Chain
+        );
+        assert_eq!(
+            transaction_effect("END AND CHAIN"),
+            TransactionEffect::Chain
+        );
+        assert_eq!(
+            transaction_effect("ABORT AND CHAIN"),
+            TransactionEffect::Chain
+        );
+        assert_eq!(
+            transaction_effect("ROLLBACK WORK AND CHAIN"),
+            TransactionEffect::Chain
+        );
+    }
+
+    #[test]
+    fn an_and_clause_other_than_chain_is_not_a_transaction_end() {
+        assert_eq!(
+            transaction_effect("COMMIT AND NO CHAIN"),
+            TransactionEffect::End
+        );
+        assert_eq!(transaction_effect("COMMIT AND"), TransactionEffect::None);
+        assert_eq!(
+            transaction_effect("COMMIT AND FOO"),
+            TransactionEffect::None
+        );
+        assert_eq!(
+            transaction_effect("ROLLBACK AND NO"),
+            TransactionEffect::None
+        );
+    }
+
+    #[test]
+    fn quoted_and_lowercase_reindex_concurrently_values_are_read_like_the_server() {
+        assert_eq!(
+            non_transactional_command("REINDEX (CONCURRENTLY 'false') TABLE t"),
+            None
+        );
+        assert_eq!(
+            non_transactional_command("REINDEX (CONCURRENTLY 'OFF') INDEX i"),
+            None
+        );
+        assert_eq!(
+            non_transactional_command("REINDEX (concurrently false) table t"),
+            None
+        );
+        assert_eq!(
+            non_transactional_command("reindex (concurrently 'true') table t").as_deref(),
+            Some("REINDEX CONCURRENTLY")
+        );
     }
 
     #[test]
