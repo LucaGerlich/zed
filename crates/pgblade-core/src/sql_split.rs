@@ -140,6 +140,7 @@ pub fn split_statements(source: &str) -> Vec<StatementSpan> {
     let mut has_content = false;
     let mut atomic_depth = 0usize;
     let mut paren_depth = 0usize;
+    let mut leading_word: Option<String> = None;
     let mut previous_word: Option<String> = None;
     let mut index = 0;
 
@@ -153,13 +154,19 @@ pub fn split_statements(source: &str) -> Vec<StatementSpan> {
             b'/' if bytes.get(index + 1) == Some(&b'*') => {
                 index = skip_block_comment(bytes, index);
             }
-            b';' if atomic_depth == 0 && paren_depth == 0 => {
+            // Only CREATE statements may hold semicolons inside parentheses (CREATE RULE ... DO ALSO
+            // (a; b)). Anywhere else an unbalanced `(` must not swallow the following statements.
+            b';' if atomic_depth == 0
+                && (paren_depth == 0 || leading_word.as_deref() != Some("CREATE")) =>
+            {
                 if has_content {
                     push_span(&mut spans, source, statement_start, index);
                 }
                 index = skip_trailing_comments(bytes, index + 1);
                 statement_start = index;
                 has_content = false;
+                paren_depth = 0;
+                leading_word = None;
                 previous_word = None;
             }
             _ => {
@@ -193,6 +200,9 @@ pub fn split_statements(source: &str) -> Vec<StatementSpan> {
                     _ => index += 1,
                 }
                 if let Some(word) = &word {
+                    if leading_word.is_none() {
+                        leading_word = Some(word.clone());
+                    }
                     if atomic_depth > 0 {
                         match word.as_str() {
                             "CASE" => atomic_depth += 1,
@@ -603,6 +613,25 @@ mod tests {
     fn semicolon_inside_parentheses_does_not_split() {
         let source = "CREATE RULE r AS ON INSERT TO t DO ALSO (INSERT INTO a VALUES (1); INSERT INTO b VALUES (2));";
         assert_eq!(texts(source), vec![&source[..source.len() - 1]]);
+    }
+
+    #[test]
+    fn unbalanced_open_parenthesis_does_not_swallow_following_statements() {
+        let source = "select count(*;\nselect 2;";
+        assert_eq!(texts(source), vec!["select count(*", "select 2"]);
+        assert_eq!(at(source, source.len()), Some("select 2"));
+        assert_eq!(
+            at(source, source.find("select 2").expect("second statement")),
+            Some("select 2")
+        );
+    }
+
+    #[test]
+    fn unbalanced_open_parenthesis_in_create_does_not_panic() {
+        assert_eq!(
+            texts("create table t (a int; select 2"),
+            vec!["create table t (a int; select 2"]
+        );
     }
 
     #[test]

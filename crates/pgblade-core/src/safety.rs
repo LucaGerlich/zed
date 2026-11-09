@@ -29,23 +29,36 @@ pub fn confirmation_needed(
         .filter(|statement| is_truncate(statement))
         .cloned()
         .collect();
-    if !truncates.is_empty() {
-        return Some(ConfirmationRequest {
-            reason: TRUNCATE_REASON.to_string(),
-            statements: truncates,
-        });
-    }
-
     let unbounded: Vec<String> = statements
         .iter()
         .filter(|statement| is_unbounded_write(statement))
         .cloned()
         .collect();
-    if !unbounded.is_empty() {
-        return Some(ConfirmationRequest {
-            reason: UNBOUNDED_WRITE_REASON.to_string(),
-            statements: unbounded,
-        });
+    match (truncates.is_empty(), unbounded.is_empty()) {
+        (false, true) => {
+            return Some(ConfirmationRequest {
+                reason: TRUNCATE_REASON.to_string(),
+                statements: truncates,
+            });
+        }
+        (true, false) => {
+            return Some(ConfirmationRequest {
+                reason: UNBOUNDED_WRITE_REASON.to_string(),
+                statements: unbounded,
+            });
+        }
+        (false, false) => {
+            let offending = statements
+                .iter()
+                .filter(|statement| truncates.contains(statement) || unbounded.contains(statement))
+                .cloned()
+                .collect();
+            return Some(ConfirmationRequest {
+                reason: format!("{TRUNCATE_REASON}; {UNBOUNDED_WRITE_REASON}"),
+                statements: offending,
+            });
+        }
+        (true, true) => {}
     }
 
     if environment.is_production() {
@@ -501,14 +514,25 @@ mod tests {
     }
 
     #[test]
-    fn truncate_takes_precedence_over_unbounded_write_reason() {
+    fn truncate_and_unbounded_write_are_listed_together_in_order() {
         let request = confirmation_needed(
-            &statements(&["DELETE FROM t", "TRUNCATE t"]),
+            &statements(&[
+                "UPDATE t SET x = 1",
+                "SELECT 1",
+                "TRUNCATE t",
+                "DELETE FROM u",
+            ]),
             Environment::Development,
         )
         .expect("batch needs confirmation");
-        assert_eq!(request.reason, TRUNCATE_REASON);
-        assert_eq!(request.statements, statements(&["TRUNCATE t"]));
+        assert_eq!(
+            request.reason,
+            format!("{TRUNCATE_REASON}; {UNBOUNDED_WRITE_REASON}")
+        );
+        assert_eq!(
+            request.statements,
+            statements(&["UPDATE t SET x = 1", "TRUNCATE t", "DELETE FROM u"])
+        );
     }
 
     #[test]
