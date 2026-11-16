@@ -3311,6 +3311,8 @@ impl Editor {
         self.custom_context_menu = Some(Box::new(f))
     }
 
+    // Upstream defines the same accessor in completions.rs for test builds only.
+    #[cfg(not(any(test, feature = "test-support")))]
     pub fn completion_provider(&self) -> Option<Rc<dyn CompletionProvider>> {
         self.completion_provider.clone()
     }
@@ -4902,10 +4904,7 @@ impl Editor {
         // Fill in the environmental variables from the tree-sitter captures
         let mut captured_task_variables = TaskVariables::default();
         for (capture_name, value) in tasks.extra_variables.clone() {
-            captured_task_variables.insert(
-                task::VariableName::Custom(capture_name.into()),
-                value.clone(),
-            );
+            captured_task_variables.insert(task::VariableName::Custom(capture_name.into()), value);
         }
         project.update(cx, |project, cx| {
             project.task_store().update(cx, |task_store, cx| {

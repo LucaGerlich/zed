@@ -216,3 +216,10 @@ Plan: `docs/pgblade-plans/m6-schema-polish.md`.
 - [x] Linux and Windows keymaps for the PgBlade actions
 - [x] Oversized files split (move-only): no file in the PgBlade crates exceeds 800 non-test lines
 - [x] User guide rewritten (`PGBLADE.md`); release `./script/clippy` clean; 907 tests passing
+
+## Phase 14: Upstream Zed merge (2026-11-16) -- COMPLETED
+- [x] Merged upstream Zed main (430a781076, 114 commits since d2a4fb6ded); Rust toolchain unchanged (1.98.1)
+- [x] Only conflict was `Cargo.lock`: took upstream's and let cargo add the PgBlade dependencies (same versions as before)
+- [x] Upstream added a test-only `Editor::completion_provider()`; ours is now compiled only outside test builds so the two never collide, and upstream's file stays untouched
+- [x] 907 tests passing, release `./script/clippy` clean, app starts cleanly
+- Known upstream log noise: starting Zed with a folder path logs "RefCell already borrowed … handling resize/move" once (new session-restore code, upstream #65463); the app keeps running
