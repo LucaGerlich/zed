@@ -32,7 +32,7 @@ Process
 - Worked on `pgblade-ide` in the main checkout (no worktree — a fresh worktree means a full Zed rebuild).
 - All subagents on the lightweight model, as you asked; the final whole-branch review was split into three focused reviews (security, session correctness, UI robustness) instead of one review on a stronger model.
 - Your `CLAUDE.md` "no Co-Authored-By" rule overrides the tool's attribution default; `docs/DEVELOPMENT_LOG.md` is treated as the audit file.
-- Upstream Zed was merged once (with your approval, 2026-11-08/09). No second merge in M6 — ask if you want one.
+- Upstream Zed was merged twice, each time at your request: 2026-11-08/09 (d2a4fb6ded) and 2026-11-16 (430a781076, see DEVELOPMENT_LOG phase 14).
 
 Behaviour
 - PostgreSQL 12 or newer is required (refused at connect time).
@@ -66,5 +66,4 @@ Behaviour
 
 ## Not done from the spec
 
-- Spec M6 "rebase on current Zed": one merge was done in M1; a fresh merge was not repeated.
 - DataGrip parity is the spec's workflow list, not every DataGrip feature: no visual query builder, interactive ER diagram editor (only a generated Mermaid diagram), data compare, or schema diff/migration tooling.
