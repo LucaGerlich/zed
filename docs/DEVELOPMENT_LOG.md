@@ -223,3 +223,8 @@ Plan: `docs/pgblade-plans/m6-schema-polish.md`.
 - [x] Upstream added a test-only `Editor::completion_provider()`; ours is now compiled only outside test builds so the two never collide, and upstream's file stays untouched
 - [x] 907 tests passing, release `./script/clippy` clean, app starts cleanly
 - Known upstream log noise: starting Zed with a folder path logs "RefCell already borrowed … handling resize/move" once (new session-restore code, upstream #65463); the app keeps running
+
+## Phase 15: Backup and handover (2026-12-30) -- COMPLETED
+- [x] `pgblade-ide` and `development` pushed to `github.com/LucaGerlich/zed`
+- [x] Decision ledgers of M1–M6 copied from the git-ignored `.superpowers/` folder to `docs/pgblade-plans/ledgers/`
+- [x] Handoff extended with the setup on a new machine, the upstream merge steps and the open next step

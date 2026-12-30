@@ -1,6 +1,6 @@
 # PgBlade IDE — handoff (2026-11-10)
 
-Branch `pgblade-ide`, local only (nothing pushed). Spec: `docs/pgblade-ide-spec.md`. Plans: `docs/pgblade-plans/m1…m6`. What was built, milestone by milestone: `docs/DEVELOPMENT_LOG.md` phases 8–13. User guide: `PGBLADE.md`.
+Branch `pgblade-ide`, pushed to `github.com/LucaGerlich/zed` on 2026-12-30. Spec: `docs/pgblade-ide-spec.md`. Plans: `docs/pgblade-plans/m1…m6`. What was built, milestone by milestone: `docs/DEVELOPMENT_LOG.md` phases 8–13. User guide: `PGBLADE.md`.
 
 ## State at handoff
 
@@ -20,13 +20,35 @@ cargo run -p zed
 
 Connect to `127.0.0.1:15432`, database/user/password `pgblade_test`. Useful things to try: `public.users` (1,000 rows) and `public.big_table` (200,000 rows) in the data editor; manual commit mode in the status bar; Cmd+Alt+Shift+O object search; `SELECT u. FROM users u` completion; EXPLAIN ANALYZE on a join; Export… of `big_table`.
 
+## Continue on a new machine
+
+`main` and `development` do not contain the IDE work, so clone the `pgblade-ide` branch:
+
+```bash
+git clone -b pgblade-ide https://github.com/LucaGerlich/zed.git pgblade
+```
+
+```bash
+cd pgblade && git remote add upstream https://github.com/zed-industries/zed.git
+```
+
+Install the prerequisites from `PGBLADE.md` (Xcode, Metal Toolchain, rustup, cmake, Docker for the test database), then follow "Try it" above. The first build compiles all of Zed.
+
+Not in the repository: connections saved in the app and their passwords (they stay in the app's local database and the system keychain) and the test containers. `script/pgblade-test-db start` and `start-ssl` recreate the containers and their data.
+
+To merge upstream Zed again: use a side branch, take upstream's `Cargo.lock` and let `cargo metadata` add the PgBlade dependencies back, start both test containers, then run the tests, `./script/clippy` and a start of the app. GPUI double-borrow crashes only show up when the app runs, not in unit tests.
+
+## Next step
+
+The goal after M1–M6 is an AI-first SQL editor. Nothing is designed or built yet. Zed already ships an agent panel, edit predictions, model providers (cloud and local) and MCP support to build on. The open question is which moments in real database work the AI should help with. Two more decisions are open: the product name, and whether it stays PostgreSQL-only.
+
 ## Not verified by a person
 
 All checks were automated (unit, gpui and integration tests, release lint, startup launches). Nobody has clicked through the UI. The things most worth a manual look: the EXPLAIN tree and structure view layout, column drag handles, the cell viewer modal, the copy/export menus, the quit prompt with an open transaction, and the error highlight colour.
 
 ## Decisions I made (rulings)
 
-The full list (≈70) is in the git-ignored ledgers `.superpowers/sdd/<milestone>/progress.md`. The ones you are most likely to want to revisit:
+The full list (≈70) is in `docs/pgblade-plans/ledgers/`, one file per milestone. The ones you are most likely to want to revisit:
 
 Process
 - Worked on `pgblade-ide` in the main checkout (no worktree — a fresh worktree means a full Zed rebuild).
